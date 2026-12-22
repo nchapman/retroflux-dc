@@ -2,7 +2,7 @@
 
 A Sega Dreamcast port targeting [Flycast](PLAN.md). Dreamcast leads the
 hardware rendering work, with PSX as the second consumer. Start with the
-[Linux recording checklist](suites/gameplay/README.md) for the first pilot.
+[Flycast replay guide](suites/gameplay/README.md) for the Mac pilot and Linux setup.
 
 Level 0: a synthetic moving bar and stereo tone, not a system emulator.
 `src/machine.rs` owns deterministic state, `src/lib.rs` adapts it to the

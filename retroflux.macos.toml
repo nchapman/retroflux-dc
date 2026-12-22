@@ -1,0 +1,15 @@
+version = 1
+
+[project]
+name = "retroflux-dc"
+system = "Sega Dreamcast"
+workspace = ".retroflux/macos"
+
+[reference]
+name = "flycast"
+revision = "6c97987589022eb883dcdc02c02ed69f1c44d247"
+sha256 = "cef171b09dc5e45f9780a05b89efbd8640058bbd408a7779fbfdfc9c2af915b6"
+
+[modes.ntsc]
+presets = "suites/gameplay/presets/ntsc.json"
+player = "model"

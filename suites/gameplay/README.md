@@ -6,9 +6,24 @@ reached the VMU screen, not gameplay. It did not test these exact options.
 
 ## macOS handoff
 
-The Mac path has passed synthetic OpenGL readback and Lab checks, not a
-Flycast pilot. **Stop after one reviewed self-replay.** No game emulation
-work or batch generation is needed for this handoff.
+**Blocked: unstable power-on replay.** Do not freeze, promote or extend this
+route until the divergence is understood. The private `drive-05` recording
+uses the model's `drive-02` and `drive-03` prefixes (1,440 and 3,360 frames).
+The model selected Cinnamon in Around Apple. The replay shows GO at 4,440,
+Drive engaged and the taxi accelerating by 4,560, then the taxi alongside a
+bus at 4,620. This 4,920-frame recording passed playtest's initial replay.
+
+During the `drive-06` steering extension, a fresh power-on preview diverged
+at **frame 4,604**, inside the unchanged prefix, before the new steering
+inputs. Lab did not identify the channel. Preserve the private recording and
+logs. Compare fresh workers at that frame with the same options, checking
+video, audio and AV metadata separately. Steering is unverified. There is
+no frozen lock, acceptance result or candidate comparison.
+
+Use [the Mac project](../../retroflux.macos.toml) for the Apple Silicon
+buildbot core. Keep the Linux binary and its trials separate. The Mac run
+used macOS 27.0.1, Apple M4 Max, desktop OpenGL 4.1 (Metal 91.7) and REIOS.
+Use standard GL Core, not order-independent transparency (GL 4.3).
 
 Use a trusted sibling SDK checkout at `ba259c18b45d70130eb466f9e8d1089bd0a406c7`
 with the Mac loader. From the port root in Bash:
@@ -21,16 +36,24 @@ mise run build:export
 mise run lab -- conformance --core target/release/libretroflux_dc_libretro.dylib
 ```
 
-Obtain a trusted Apple Silicon Flycast libretro build and authorized US CHD.
-Copy `retroflux.toml` to ignored `retroflux.macos.toml` once. In the copy,
-set the real Mac source revision and binary SHA-256, and add
-`workspace = ".retroflux/macos"` under `[project]`. Verify the preset options
-against that revision. Use the local paths from step 3 below with `.dylib`
-instead of `.so`. For the commands below, replace the `lab` function with
-`lab() { mise run lab -- --project retroflux.macos.toml --local retroflux.local.toml "$@"; }`
-and use `trial=.retroflux/macos/trials/drive-01`. Set `CORE` to the same Mac
-library. Use standard GL Core, not order-independent transparency (GL 4.3).
-Record the OS, GPU and observed API. Do not change the Linux pin.
+Use the trusted `.dylib` matching the Mac SHA-256 and the authorized US CHD.
+Follow step 3 below for local authorization. In the replay commands use:
+
+```bash
+ulimit -Sn 4096
+lab() { "$RETROFLUX_LAB" --project retroflux.macos.toml --local retroflux.local.toml "$@"; }
+CORE=.retroflux/macos/cores/flycast_libretro.dylib
+trial=.retroflux/macos/trials/drive-05
+```
+
+Do not use the Linux generation command on this build. `drive-01` stopped
+at frame 1: the resumed checkpoint branch disagreed on AV metadata. Project
+`generate` has no preview switch in this Lab revision. For new authorized
+recordings use standalone `playtest --player model --env-file ../retroflux/.env
+--preview replay --preview-jobs 8` with the plan's options, goal, choices,
+hold and both controller layouts. This replays every preview from power-on.
+Use fresh trial directories and `--prefix-input` for verified model prefixes
+to stay within the ten-minute playtest limit. Never ignore a replay mismatch.
 
 ## Linux recording host
 
@@ -71,7 +94,7 @@ and Retroflux frontend. The recording carries the pad layout, not options.
 Run from the project root in Bash:
 
 ```bash
-trial=.retroflux/trials/drive-01
+trial=${trial:-.retroflux/trials/drive-01}
 opts=() self=()
 while IFS= read -r option; do
   opts+=(--set-option "$option")

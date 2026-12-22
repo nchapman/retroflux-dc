@@ -2,7 +2,6 @@
 /.pi/
 .retroflux/
 retroflux.local.toml
-retroflux.macos.toml
 mise.local.toml
 .env
 .env.*

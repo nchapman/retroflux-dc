@@ -1,8 +1,9 @@
 # Dreamcast milestones
 
-- **Now:** ROM-free SDK machine and libretro export. Flycast source and
-  Linux binary identified. No Dreamcast execution, game coverage or replay
-  result yet.
+- **Now:** ROM-free SDK machine and libretro export. The Mac Flycast pilot
+  reached player-controlled acceleration but a power-on preview diverged at
+  frame 4,604. Resolve reference stability before freezing. The Rust core
+  does not yet execute Dreamcast software.
 - **First evidence:** [one reviewed drive](suites/gameplay/README.md) and
   an independent offline self-replay. In parallel, run an original SH-4
   program to a framebuffer write and test [GPU readback](PLAN.md).

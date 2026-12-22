@@ -7,7 +7,12 @@ runs in parallel with building the first power-on path.
 
 ## Source and behavior
 
-Read [Flycast at fbe185a](https://github.com/flyinghead/flycast/tree/fbe185a064750d94dea8d6a81657a1a89b49d1a9)
+The macOS recording reference is the [Flycast 6c97987 source](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247)
+corresponding to the Apple Silicon buildbot core. Its libretro implementation,
+option definitions in English and machine code sources match the earlier
+Linux probe revision. Keep their binary hashes and renderer results separate.
+
+For the Linux probe, read [Flycast at fbe185a](https://github.com/flyinghead/flycast/tree/fbe185a064750d94dea8d6a81657a1a89b49d1a9)
 by flyinghead and contributors (derived from Reicast). Its
 [license](https://github.com/flyinghead/flycast/blob/fbe185a064750d94dea8d6a81657a1a89b49d1a9/LICENSE)
 is GPL v2; `core/emulator.cpp` and `shell/libretro/libretro.cpp` specify
