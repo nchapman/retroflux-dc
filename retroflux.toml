@@ -1,0 +1,15 @@
+version = 1
+
+[project]
+name = "retroflux-dc"
+system = "Sega Dreamcast"
+
+# Linux x86-64 libretro build identified in Retroflux docs/clean-room.md.
+[reference]
+name = "flycast"
+revision = "fbe185a064750d94dea8d6a81657a1a89b49d1a9"
+sha256 = "98e2c354ce31af14f745d851785bdcd17c8d1950080e0e08f18e0ff8c90cd92d"
+
+[modes.ntsc]
+presets = "suites/gameplay/presets/ntsc.json"
+player = "model"

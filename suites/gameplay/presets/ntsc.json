@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "reference_options": [
+    "reicast_region=USA",
+    "reicast_hle_bios=enabled",
+    "reicast_internal_resolution=640x480",
+    "reicast_threaded_rendering=disabled",
+    "reicast_vblank_pacing=enabled",
+    "reicast_auto_skip_frame=disabled",
+    "reicast_frame_skipping=disabled",
+    "reicast_device_port1_slot1=VMU",
+    "reicast_digital_triggers=enabled"
+  ],
+  "cases": [
+    {
+      "id": "crazy-taxi-2",
+      "content": "roms/Crazy Taxi 2 (USA).chd",
+      "recording": "recordings/crazy-taxi-2.rfr",
+      "reference_controllers": [
+        "1=1",
+        "2=0",
+        "3=0",
+        "4=0"
+      ],
+      "goal": "Play Crazy Taxi 2. Wait through boot. Use Start at the title, B (Dreamcast A) to confirm VMU and menu prompts and select a city and driver. Release between presses. Once driving, A (Dreamcast B) selects Drive. Hold R2 to accelerate, steer toward a waiting passenger and coast with idle. Do not pause or enter options.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "down",
+        "a+r2",
+        "r2",
+        "lx=-20000+r2",
+        "lx=20000+r2"
+      ],
+      "decisions": 96,
+      "hold": 60,
+      "compare": "video,audio,av",
+      "fast": true
+    }
+  ]
+}

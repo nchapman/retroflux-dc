@@ -1,0 +1,7 @@
+# Starter declarations. Update when adding content, state, firmware or a license.
+id = "retroflux_dc"
+expected_name = "retroflux-dc"
+display_name = "Sega Dreamcast (retroflux-dc)"
+systemname = "Sega Dreamcast"
+supports_no_game = true
+savestate = false

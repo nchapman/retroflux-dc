@@ -1,0 +1,66 @@
+# Record one Dreamcast pilot
+
+The [NTSC preset](presets/ntsc.json) is a proposal, not a recording.
+The [Linux probe](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/clean-room.md#linux-hardware-playback)
+reached the VMU screen, not gameplay. It did not test these exact options.
+
+## Recording host
+
+1. Use Linux x86-64 with surfaceless Mesa EGL 1.5 and desktop GL Core
+   (3.3 or newer; prior probe: Intel Mesa 26.3.2, GL 4.6). Lab uses automatic
+   API negotiation, preferring GL. Log the actual API, GPU, driver, core
+   package and settings with the trial. Do not silently mix renderers.
+   The current macOS loader cannot accept Flycast's hardware request.
+2. Get the independently trusted Flycast libretro library identified in
+   [retroflux.toml](../../retroflux.toml). Compare its SHA-256 before use.
+   If unavailable, review a replacement build and its matching source before
+   changing the pin. A build from the same source need not hash identically.
+3. Copy [the example](../../retroflux.local.example.toml) to
+   `retroflux.local.toml`. Point content at a private directory containing
+   an authorized `Crazy Taxi 2 (USA).chd`. Keep it intact: Flycast requests
+   a full path. Use built-in REIOS and an empty system/save environment.
+   Confirm A1 has a fresh VMU. Assign A through D explicitly, not just
+   `single_pad`: the last assignment triggers expansion discovery.
+4. Review the options against the pinned `shell/libretro/libretro_core_options.h`
+   and `option.cpp`. The preset disables threaded rendering and frame skip,
+   requests vblank pacing, and maps digital R2 to throttle. Verify these
+   settings on the actual core; source defaults are not replay evidence.
+
+## Generate, inspect and watch
+
+Use only an approved decision service authorized to see game screenshots.
+Set the private decision URL in the shell. Do not use an offline player.
+
+```sh
+lab() { mise run lab -- --local retroflux.local.toml "$@"; }
+lab suite generate --mode ntsc --trial drive-01 --case crazy-taxi-2 \
+  --player model --endpoint "${DECISION_URL:?approved endpoint required}"
+lab suite inspect --trial drive-01
+```
+
+Watch in a graphical Linux session with the same trusted library (`CORE`)
+and Retroflux frontend. The recording carries the pad layout, not options.
+Run from the project root in Bash:
+
+```bash
+trial=.retroflux/trials/drive-01
+opts=()
+while read -r option; do opts+=(--set-option "$option"); done < <(
+  python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["reference_options"], sep="\n")' "$trial/plan.json"
+)
+retroflux run --core "$CORE" "${opts[@]}" \
+  --replay-input "$trial/recordings/crazy-taxi-2.rfr" \
+  "$trial/roms/Crazy Taxi 2 (USA).chd"
+```
+
+Require visible player-controlled acceleration and steering after the driver
+selection. Record the observed event and step. Title screens, attract mode and
+VMU prompts do not count. Retry a failed pilot in a fresh trial. If fresh
+replays differ in video, audio or timing, save the first difference and stop;
+check VMU state, clock, rendering and frame pacing before changing scope.
+
+Only after review, run `lab suite freeze --trial drive-01` in the same shell.
+Reproduce it offline on the reference before scaling up. Follow the
+[project guide](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/projects.md#prepare-a-new-trial)
+to promote it separately. Self-replay is not candidate parity. Keep private
+inputs, binaries, credentials, saves and trial files out of Git.

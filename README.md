@@ -1,0 +1,65 @@
+# Retroflux DC
+
+A Sega Dreamcast port targeting [Flycast](PLAN.md). Dreamcast leads the
+hardware rendering work, with PSX as the second consumer. Start with the
+[Linux recording checklist](suites/gameplay/README.md) for the first pilot.
+
+Level 0: a synthetic moving bar and stereo tone, not a system emulator.
+`src/machine.rs` owns deterministic state, `src/lib.rs` adapts it to the
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/CORE_SDK.md),
+and `libretro/` exports the same implementation. No ROM or reference required.
+
+Install mise and a C compiler/linker (on Linux also install `pkg-config`,
+`libasound2-dev` and `libudev-dev`). Review `mise.toml`, then run:
+
+```sh
+mise trust
+mise install
+mise tasks
+mise run check
+mise run build:export
+```
+
+Run `mise run lab -- suite list` to see gameplay suites. The first Lab run
+builds the pinned release with Cargo and caches it across projects. No global
+install or sibling checkout is needed. For a trusted development build, set
+`RETROFLUX_LAB` to its executable path.
+
+The SDK and Lab are pinned together. Keep `Cargo.lock` under version control.
+See [quality checks](docs/quality.md) for coverage, dependency audits,
+advisory lints and ROM-free benchmark comparisons.
+`mise run build:export` builds the locked workspace in release mode. Try the
+export with the Retroflux frontend on PATH (Linux: use `.so`):
+
+```sh
+retroflux run --core target/release/libretroflux_dc_libretro.dylib --headless --frames 60
+```
+
+Exercise the built library and generate its RetroArch metadata with the
+pinned Lab (Linux: use `.so`):
+
+```sh
+core=target/release/libretroflux_dc_libretro.dylib
+mise run lab -- conformance --core "$core"
+mise run lab -- core-info --core "$core" --metadata libretro/core-info.toml --output-dir target
+```
+
+Update the declarations as your core changes. These commands execute native
+code in-process and do not qualify a release or prove RetroArch support.
+
+Read [PLAN.md](PLAN.md) and [ROADMAP.md](ROADMAP.md) before implementing devices.
+Once suites are configured, `mise run doctor:public` checks public plans and
+pins without local files. CI skips this step while there are no suites; the
+task itself fails on an empty project. Neither CI nor `check` proves parity.
+
+For acceptance, copy `retroflux.local.example.toml` to `retroflux.local.toml`
+and review every path before authorizing it. After `build:export`, run
+`mise run doctor` to check local readiness without loading cores.
+`mise run verify` rebuilds the candidate and runs all frozen acceptance suites.
+Keep binaries, firmware, content, saves, recordings and credentials private.
+Loading a core runs native code; use only trusted libraries.
+See [gameplay verification](suites/gameplay/README.md) for project commands.
+
+[NOTICE-Retroflux](NOTICE-Retroflux) covers the starter material. See the
+[port plan](PLAN.md) for Flycast attribution and licensing. Neither a Flycast
+binary nor game content is included.

@@ -1,0 +1,5 @@
+# Linux x86-64. Copy to retroflux.local.toml and review before use.
+[paths]
+reference = "/absolute/path/to/flycast_libretro.so"
+candidate = "target/release/libretroflux_dc_libretro.so"
+content = "/absolute/path/to/private/dreamcast"

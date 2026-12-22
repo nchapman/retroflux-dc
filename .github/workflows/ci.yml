@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: ROM-free Linux checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux audio and input dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: '2026.10.11'
+          cache: false
+
+      - run: mise run check
+      - name: Report native coverage
+        run: |
+          mise exec -- rustup component add llvm-tools-preview
+          mise exec -- cargo install --locked --version 0.9.1 cargo-llvm-cov
+          mise run coverage
+      - run: mise run build:export
+      - name: Exercise the ROM-free export and validate its metadata
+        run: |
+          core=target/release/libretroflux_dc_libretro.so
+          mise run lab -- conformance --core "$core"
+          mise run lab -- core-info --core "$core" --metadata libretro/core-info.toml --output-dir target
+
+      - name: Detect configured project suites
+        id: project
+        shell: python
+        run: |
+          import os, tomllib
+          with open("retroflux.toml", "rb") as manifest:
+              suites = tomllib.load(manifest).get("suites", {})
+          if suites == {}:
+              print("::notice::No project suites configured; public plan checks skipped.")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("configured=true", file=output)
+
+      - name: Validate public plans and pins with the pinned Lab
+        if: steps.project.outputs.configured == 'true'
+        run: mise run doctor:public

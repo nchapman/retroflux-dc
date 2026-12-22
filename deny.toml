@@ -1,0 +1,26 @@
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+
+[licenses]
+include-dev = true
+allow = ["MIT", "Apache-2.0", "ISC", "Zlib", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
+exceptions = [
+    { crate = "triple_buffer", allow = ["MPL-2.0"] },
+]
+
+# No distribution license chosen. This also skips unpublished SDK crates;
+# review both before distribution. Do not treat this check as clearance.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions-include-dev = true
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/nchapman/retroflux.git"]
+required-git-spec = "rev"
