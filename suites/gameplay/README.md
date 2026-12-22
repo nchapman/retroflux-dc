@@ -10,7 +10,11 @@ reached the VMU screen, not gameplay. It did not test these exact options.
    (3.3 or newer; prior probe: Intel Mesa 26.3.2, GL 4.6). Lab uses automatic
    API negotiation, preferring GL. Log the actual API, GPU, driver, core
    package and settings with the trial. Do not silently mix renderers.
-   The current macOS loader cannot accept Flycast's hardware request.
+   The pinned Lab revision predates macOS OpenGL support. To evaluate a
+   newer Mac build, use a separate trial with a trusted macOS Flycast
+   library and its own digest. Confirm standard OpenGL Core rendering
+   (not the 4.3 transparency path) and repeatability before recording.
+   Do not substitute the Mac binary for this Linux reference.
 2. Get the independently trusted Flycast libretro library identified in
    [retroflux.toml](../../retroflux.toml). Compare its SHA-256 before use.
    If unavailable, review a replacement build and its matching source before
