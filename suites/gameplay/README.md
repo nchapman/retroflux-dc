@@ -15,10 +15,39 @@ bus at 4,620. This 4,920-frame recording passed playtest's initial replay.
 
 During the `drive-06` steering extension, a fresh power-on preview diverged
 at **frame 4,604**, inside the unchanged prefix, before the new steering
-inputs. Lab did not identify the channel. Preserve the private recording and
-logs. Compare fresh workers at that frame with the same options, checking
-video, audio and AV metadata separately. Steering is unverified. There is
-no frozen lock, acceptance result or candidate comparison.
+inputs. The original error did not name a channel. Steering is unverified.
+There is no frozen lock, acceptance result or candidate comparison.
+
+### Why the Mac pilot is blocked
+
+Offline probes used the same 4,920 recorded inputs, not new gameplay. Of
+374 power-on traces (six serial, 368 with parallel workers, including 48
+varying the worker time zone), two differed from the serial baseline. Each
+had one different video frame: 4,576 or 4,602. At 4,602 the red component of
+pixel (258, 172) changed from 91 to 90. All audio and AV metadata matched.
+This doesn't establish that parallelism is necessary for the failure.
+
+To isolate boot variation, capture Flycast state after 4,499, then restore
+that **same state** in independent initialized workers. Compare those workers
+with each other, not against uninterrupted playback: restore itself changes
+the first video observation at 4,500. In 512 fresh diagnostic restores, two
+showed transient differences after that boundary:
+
+- **4,604:** one pixel on the bus at (543, 185), top-left origin, changed
+  from RGB (28, 27, 29) to (28, 26, 29). All 4,096 4 KiB system RAM page
+  hashes, PCM bytes and AV metadata matched a control restore. Frame 4,605
+  matched again.
+- **4,580:** two pixels changed by one blue level each in another worker.
+
+Two reads of each rendered image (packed BGRA and RGBA bytes) agreed on RGB.
+The variation is present in the framebuffer, not just the Lab comparison.
+The original rejected preview didn't retain pixels, so its exact delta is
+unknown. Don't mask low bits, use a tolerance or retry until green. Preserve
+the private evidence. Next compare draw inputs and texture data in Flycast's
+`core/rend/gles/gldraw.cpp` and `gles.cpp` before attributing the difference
+to Flycast or the Apple driver. Restores are diagnostic only, not acceptance.
+
+### Mac setup
 
 Use [the Mac project](../../retroflux.macos.toml) for the Apple Silicon
 buildbot core. Keep the Linux binary and its trials separate. The Mac run
