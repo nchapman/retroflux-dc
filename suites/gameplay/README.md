@@ -43,9 +43,44 @@ Two reads of each rendered image (packed BGRA and RGBA bytes) agreed on RGB.
 The variation is present in the framebuffer, not just the Lab comparison.
 The original rejected preview didn't retain pixels, so its exact delta is
 unknown. Don't mask low bits, use a tolerance or retry until green. Preserve
-the private evidence. Next compare draw inputs and texture data in Flycast's
-`core/rend/gles/gldraw.cpp` and `gles.cpp` before attributing the difference
-to Flycast or the Apple driver. Restores are diagnostic only, not acceptance.
+the private evidence. Restores are diagnostic only, not acceptance.
+
+### Source-build isolation
+
+The diagnostic build used [Flycast 6c97987](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),
+Release, `LIBRETRO=ON`, `USE_VULKAN=OFF`, `USE_LUA=OFF`. It is not the
+buildbot binary. Capture its own state after 4,499. Restore that state after
+one startup step in each fresh process and replay through 4,700. The clean
+and instrumented controls matched. The private probes wrapped libretro's
+resolved GL calls below `core/rend/gles/gldraw.cpp` and `gles.cpp`.
+
+Across 512 restores (eight workers at a time), all per-frame command
+fingerprints matched the control, including draw order, geometry and index
+buffer uploads, texture data and sampler settings, shader sources, uniform
+values and tracked GL state. Three runs each differed on one video frame:
+4,588 (one pixel), 4,657 (two) and 4,679 (one). Each changed component
+moved by one level. Audio and AV metadata matched throughout.
+
+**The same discrepancy occurs without running the game.** After identical
+startup and restore, a second probe replaced emulation inside `retro_run`
+with playback of a single private GL command stream for 4,500–4,700.
+The stream includes uploaded bytes, object bindings, draws and presentation
+boundaries. The player checked generated object IDs. Only video is compared
+in this experiment; it generates no game audio. Of 512 independent playbacks,
+510 matched all images and two differed for one frame each:
+
+| Step | Pixel (x, y) | RGB change |
+| --- | --- | --- |
+| 4,555 | (147, 154) | (205, 192, 187) → (206, 192, 187) |
+| 4,576 | (606, 189) | (10, 14, 16) → (10, 13, 16) |
+
+At 4,576 the **entire alternate frame hash** matched the earlier buildbot
+power-on discrepancy. Different guest execution isn't needed to reproduce
+it. This isolates the failure to rendering the submitted work on this GL
+path, not necessarily an Apple driver bug: undefined GL inputs or state,
+shader precision and driver behavior still need to be distinguished. Next
+reduce the 4,576 draw affecting that pixel and check its resources and shader
+before changing the reference. Keep exact comparison and the Linux pin intact.
 
 ### Mac setup
 
