@@ -16,6 +16,7 @@
       "id": "crazy-taxi-2",
       "content": "roms/Crazy Taxi 2 (USA).chd",
       "recording": "recordings/crazy-taxi-2.rfr",
+      "candidate_controllers": ["1=1", "2=0", "3=0", "4=0"],
       "reference_controllers": [
         "1=1",
         "2=0",
