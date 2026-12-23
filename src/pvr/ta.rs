@@ -77,6 +77,7 @@ pub(super) struct Material {
 }
 #[derive(Clone, Default)]
 pub(super) struct Triangle {
+    pub continues_strip: bool,
     pub m: Material,
     pub v: [Vertex; 3],
 }
@@ -104,6 +105,7 @@ struct Parser {
     face: [Attr; 2],
     strip: Vec<Vertex>,
     odd: bool,
+    continues_strip: bool,
     clip: [u32; 4],
 }
 impl Ta {
@@ -167,6 +169,7 @@ impl Parser {
             0 => {
                 self.header = None;
                 self.strip.clear();
+                self.continues_strip = false;
                 return match self.list.take().unwrap_or(id) {
                     n @ 0..=3 => 1 << (7 + n),
                     4 => 1 << 21,
@@ -176,6 +179,7 @@ impl Parser {
             1 => self.clip = [w[4] & 63, w[5] & 31, w[6] & 63, w[7] & 31],
             4 | 5 => {
                 self.strip.clear();
+                self.continues_strip = false;
                 self.odd = false;
                 let list = *self.list.get_or_insert(id);
                 if list > 4 {
@@ -218,13 +222,16 @@ impl Parser {
                         if let [a, b, c] = self.strip[..] {
                             pass.triangles.push(Triangle {
                                 m,
+                                continues_strip: self.continues_strip,
                                 v: if self.odd { [b, a, c] } else { [a, b, c] },
                             });
+                            self.continues_strip = true;
                             self.odd = !self.odd;
                             self.strip.remove(0);
                         }
                         if pcw & (1 << 28) != 0 {
                             self.strip.clear();
+                            self.continues_strip = false;
                             self.odd = false;
                         }
                     }
@@ -273,6 +280,7 @@ impl Parser {
         if m.list & 1 != 0 {
             pass.triangles.push(Triangle {
                 m,
+                continues_strip: false,
                 v: [v[0], v[1], v[2]],
             });
             return;
@@ -290,8 +298,12 @@ impl Parser {
         d.attr[0] = self.face[0];
         d.attr[0].uv =
             std::array::from_fn(|i| plane(a.attr[0].uv[i], b.attr[0].uv[i], c.attr[0].uv[i]));
-        for v in [[d, c, a], [a, c, b]] {
-            pass.triangles.push(Triangle { m, v });
+        for (continues_strip, v) in [(false, [d, c, a]), (true, [a, c, b])] {
+            pass.triangles.push(Triangle {
+                m,
+                v,
+                continues_strip,
+            });
         }
     }
 }
@@ -473,6 +485,17 @@ impl Pvr {
         let mut d = c;
         d.x = b.x;
         d.attr[0].uv[0] = b.attr[0].uv[0];
-        [Triangle { m, v: [a, b, c] }, Triangle { m, v: [c, b, d] }]
+        [
+            Triangle {
+                m,
+                continues_strip: false,
+                v: [a, b, c],
+            },
+            Triangle {
+                m,
+                continues_strip: true,
+                v: [c, b, d],
+            },
+        ]
     }
 }

@@ -132,7 +132,7 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   sampler reached 0.5 rather than 0.1874. The linear path
   estimates the major axis from the two derivatives and their diagonals,
   then averages two packed bilinear samples. Diagonal scale (11/16),
-  length precision (1/64) and offset precision (1/256) are approximations,
+  and the capped tap scale (steps of 1/256 of the major vector) are approximations,
   not a claim of exact GPU behavior. Sweeping the short component of a
   single (3, y) gradient from 0 through 1.5 to 3 yielded effective major
   lengths near 3, 3.27 and 4.25. Two linear segments approximate the
@@ -147,6 +147,19 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   `rend/TexCache.cpp` before interpolating two adjacent levels. As in
   `rend/gles/gldraw.cpp`, punch-through and nearest filtering do not
   blend mip levels.
+- The Mac GL fragment-depth shader can group blended strip triangles
+  into one derivative quad. A 5×5 square at (0.1, 0.1) sampled a black
+  RGB565 column surrounded by white. With U constant on the first triangle
+  and advanced by nine texels at the last vertex, pixel (2, 2) returned
+  0.503910 red with source-alpha blending. Replacement blending, duplicate
+  vertices with distinct indices, or separate draws returned zero. Moving
+  U by 5–12 texels reproduced the ramp from averaging opposite quad edges,
+  not the individual row/column derivatives returned by dFdx/dFdy.
+  Model this for fully covered quads spanning adjacent strip triangles in
+  both submission and tile draw order. This is not a general model of GPU
+  primitive grouping. Checkpoint v6 stores the strip connection on each
+  triangle and the parser's continuation flag between vertices. Earlier
+  checkpoint layouts are rejected; persistent A1 storage is unchanged.
 - The GL3 vertex shader projects Gouraud colors by reciprocal W. The fragment
   shader divides by that depth and modulates with the texture. Diagnostic
   shader readback showed the compiled product one float step above the raw

@@ -656,6 +656,70 @@ fn mipmapped_linear_filter_uses_both_levels_and_the_footprint_aspect() {
 }
 
 #[test]
+fn blended_strip_gradients_cross_only_shared_index_edges() {
+    // Mac GL draws two triangles with a depth-writing shader. Moving the
+    // fourth U by nine texels tilts only the second UV plane.
+    for (blend, split, red) in [(true, false, 128), (true, true, 0), (false, false, 0)] {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+        for i in [0, 2] {
+            v[0x40000 + i * 2..0x40002 + i * 2].copy_from_slice(&0xf800u16.to_le_bytes());
+        }
+        let tsp = if blend {
+            (4 << 29) | (5 << 26) | (2 << 22) | (1 << 20)
+        } else {
+            REPLACE
+        };
+        send(
+            &mut p,
+            &mut v,
+            [0x80000008, 7 << 29, tsp | 0x2020, 0x0c008000, 0, 0, 0, 0],
+        );
+        let ids: &[u32] = if split {
+            &[0, 1, 2, 2, 1, 3]
+        } else {
+            &[0, 1, 2, 3]
+        };
+        for (n, &id) in ids.iter().enumerate() {
+            // Restore between primitives, before the parser knows whether
+            // the next packet completes an adjacent triangle.
+            if n == 3 {
+                p = snapshot::restore(&p);
+            }
+            let last = id == 3 || (split && n == 2);
+            let x = 0.1 + 5. * (id & 1) as f32;
+            let y = 0.1 + 5. * (id >> 1) as f32;
+            let u = if id == 3 { 10.5f32 } else { 1.5 };
+            send(
+                &mut p,
+                &mut v,
+                [
+                    if last { 0xf0000000 } else { 0xe0000000 },
+                    x.to_bits(),
+                    y.to_bits(),
+                    1f32.to_bits(),
+                    (u / 128.).to_bits(),
+                    0.0625f32.to_bits(),
+                    0xffffffff,
+                    0,
+                ],
+            );
+        }
+        send(&mut p, &mut v, [0; 8]);
+        // The queued triangles must retain that decision independently.
+        p = snapshot::restore(&p);
+        render(&mut p, &mut v);
+        let image = p.image().unwrap();
+        assert_eq!(
+            image.pixels[2 * image.width + 2] >> 16 & 255,
+            red,
+            "blend={blend} split={split}"
+        );
+    }
+}
+
+#[test]
 fn linear_minification_spreads_two_samples_along_the_major_axis() {
     // GL 4.1, RGB565 red neighbors around black, 2x anisotropy. Place
     // pixel (0,0) at the center of the black texel for each footprint.

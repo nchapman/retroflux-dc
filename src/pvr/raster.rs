@@ -85,6 +85,7 @@ impl UvPlane {
 
 struct Primitive<'a> {
     t: &'a Triangle,
+    submission: usize,
     points: [Point; 3],
     area: f32,
     coverage: [CoverageEdge; 3],
@@ -120,6 +121,7 @@ impl<'a> Primitive<'a> {
         ];
         Some(Self {
             t,
+            submission: 0,
             points,
             area,
             coverage,
@@ -349,7 +351,12 @@ impl Pvr {
             let limit = f32::from_bits(self.read(0x78));
             let mut prims: Vec<_> = bg
                 .chain(&pass.triangles)
-                .filter_map(|t| Primitive::new(t, limit))
+                .enumerate()
+                .filter_map(|(submission, t)| {
+                    let mut prim = Primitive::new(t, limit)?;
+                    prim.submission = submission;
+                    Some(prim)
+                })
                 .collect();
             prims.sort_by(|a, b| {
                 let rank = |p: &Primitive| match p.t.m.list {
@@ -422,8 +429,18 @@ impl Render<'_> {
             for (i, bin) in bins.iter_mut().enumerate() {
                 let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
                 let (draws, volumes) = bin.split_at(mid);
-                for prim in draws {
-                    self.draw(pass, prim, volumes, i * 32, y);
+                for (k, prim) in draws.iter().enumerate() {
+                    let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
+                        draws.get(n).copied().filter(|p| {
+                            let (first, second) = if p.submission < prim.submission {
+                                (*p, *prim)
+                            } else {
+                                (*prim, *p)
+                            };
+                            second.t.continues_strip && first.submission + 1 == second.submission
+                        })
+                    });
+                    self.draw(pass, prim, volumes, [i * 32, y], adjacent);
                 }
                 bin.clear();
             }
@@ -434,8 +451,8 @@ impl Render<'_> {
         pass: &Pass,
         prim: &Primitive,
         volumes: &[&Primitive],
-        tx: usize,
-        ty: usize,
+        [tx, ty]: [usize; 2],
+        adjacent: [Option<&Primitive>; 2],
     ) {
         let m = prim.t.m;
         let (mode, write) = depth_state(m, pass.autosort);
@@ -465,7 +482,7 @@ impl Render<'_> {
                     }
                 }
                 let tsp = m.tsp[second];
-                let mut src = self.shade(prim, second, attr, z, [x, y]);
+                let mut src = self.shade(prim, second, attr, z, [x, y], adjacent);
                 if m.list == 4 {
                     if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
                         continue;
@@ -499,6 +516,7 @@ impl Render<'_> {
         attr: Attr,
         z: f32,
         pixel: [usize; 2],
+        adjacent: [Option<&Primitive>; 2],
     ) -> Color {
         let m = prim.t.m;
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
@@ -523,7 +541,7 @@ impl Render<'_> {
         }
         let bump = tcw >> 27 & 7 == 4;
         if m.pcw & 8 != 0 {
-            let filter = prim.filter(index, attr.uv, z, pixel);
+            let filter = prim.filter(index, attr.uv, z, pixel, adjacent);
             let mut tex = filter.sample(attr.uv, |uv, lod| {
                 self.p.sample(self.vram, tsp, tcw, uv, lod)
             });

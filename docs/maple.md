@@ -30,7 +30,7 @@ initial values, not an embedded copy of Flycast's compressed image.
   happen in the device.
 - A2 implements identification, condition and auto-stop readback, motor
   specifications, reset/kill acknowledgements and vibration commands. Checkpoint
-  v5 includes the remaining motor cycles and rejects older layouts. The SDK
+  v6 retains the remaining motor cycles introduced in v5. The SDK
   sends strong-motor changes at field boundaries. Unlike upstream wall time,
   guest time drives expiry and decay so pauses and restore are deterministic.
   A reference trace at field 1,703 showed a 12-byte vibration command followed

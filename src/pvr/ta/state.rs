@@ -14,7 +14,11 @@ record!(Attr { uv, color, offset }
 record!(Vertex { x, y, z, attr });
 record!(Material { pcw, isp, tsp, tcw, list, clip }
     check |m| m.list <= 4 && matches!(m.pcw >> 29, 4 | 5) && valid_clip(m.clip) => invalid("TA material"));
-record!(Triangle { m, v });
+record!(Triangle {
+    m,
+    v,
+    continues_strip
+});
 record!(Ta { contexts, current, pass, parser }
     check |ta| ta.pass < (u32::MAX / 24) as usize && (ta.current.is_some() || (ta.contexts.is_empty() && ta.pass == 0))
     => invalid("TA context"));
@@ -105,6 +109,7 @@ impl Field for Parser {
             + self.header.size()
             + self.face.size()
             + self.odd.size()
+            + self.continues_strip.size()
             + self.clip.size()
             + 4
             + self.partial.len()
@@ -118,6 +123,7 @@ impl Field for Parser {
             header,
             face,
             odd,
+            continues_strip,
             clip,
             partial,
             strip,
@@ -126,6 +132,7 @@ impl Field for Parser {
         header.save(w)?;
         face.save(w)?;
         odd.save(w)?;
+        continues_strip.save(w)?;
         clip.save(w)?;
         save_vec(partial, w)?;
         save_vec(strip, w)
@@ -136,10 +143,12 @@ impl Field for Parser {
         self.header.load(r)?;
         self.face.load(r)?;
         self.odd.load(r)?;
+        self.continues_strip.load(r)?;
         self.clip.load(r)?;
         load_vec(&mut self.partial, 0..=63, r)?;
         load_vec(&mut self.strip, 0..=2, r)?;
         if !valid_clip(self.clip)
+            || (self.continues_strip && self.strip.len() != 2)
             || self.list.is_some_and(|n| n > 7)
             || self.header.map(|m| m.list) != self.list.filter(|&n| n <= 4)
             || (!self.strip.is_empty()

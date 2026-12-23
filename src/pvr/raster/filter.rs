@@ -8,7 +8,14 @@ pub(super) struct Filter {
 }
 
 impl Primitive<'_> {
-    pub(super) fn filter(&self, index: usize, uv: [f32; 2], z: f32, pixel: [usize; 2]) -> Filter {
+    pub(super) fn filter(
+        &self,
+        index: usize,
+        uv: [f32; 2],
+        z: f32,
+        pixel: [usize; 2],
+        adjacent: [Option<&Primitive>; 2],
+    ) -> Filter {
         let m = self.t.m;
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
         if tsp & 0x6000 == 0 {
@@ -31,7 +38,12 @@ impl Primitive<'_> {
             });
             [du, dv, slope(u.z, v.z, w.z)]
         });
-        let [dx, dy] = quad_gradients(dx, dy, pixel);
+        let shared = if tsp >> 26 != 8 && adjacent.iter().any(Option::is_some) {
+            self.shared_gradients(index, pixel, size, adjacent)
+        } else {
+            None
+        };
+        let [dx, dy] = shared.unwrap_or_else(|| quad_gradients(dx, dy, pixel));
         let (axis, major, minor) = footprint(dx, dy);
         if major <= 1. || !major.is_finite() {
             return Filter::default();
@@ -50,13 +62,54 @@ impl Primitive<'_> {
         };
         let ratio = (major / minor.max(1.)).clamp(1., 2.);
         let radius = 0.25 * ratio * (ratio - 1.);
-        let length = (major * 64.).floor() / 64.;
-        let offset =
-            [0, 1].map(|i| (axis[i] * radius / length * 256.).round() / 256. * level / size[i]);
+        // At the anisotropy cap the ramp probe steps in multiples of
+        // the major vector / 256. Keep the tap coordinates fractional
+        // until bilinear sampling quantizes each endpoint independently.
+        let mut scale = radius * level / major;
+        if ratio == 2. && level == 1. {
+            scale = (scale * 256.).round() / 256.;
+        }
+        let offset = [0, 1].map(|i| axis[i] * scale / size[i]);
         Filter {
             offset,
             lod: level.log2(),
         }
+    }
+
+    // With fragment depth writes the Mac driver can coalesce blended
+    // strip triangles sharing two vertex indices, but not replacement
+    // draws. Only use mixed gradients for a fully covered fragment quad.
+    fn shared_gradients(
+        &self,
+        index: usize,
+        pixel: [usize; 2],
+        size: [f32; 2],
+        adjacent: [Option<&Primitive>; 2],
+    ) -> Option<[[f32; 2]; 2]> {
+        let [x, y] = pixel.map(|n| (n & !1) as f32 + 0.5);
+        let mut shared = false;
+        let mut at = |x, y| {
+            let sample = |p: &Primitive| {
+                let (weights, depth) = p.sample(x, y)?;
+                Some(p.interpolate(index, weights, depth).uv)
+            };
+            sample(self).or_else(|| {
+                shared = true;
+                adjacent.into_iter().flatten().find_map(sample)
+            })
+        };
+        let (a, b, c, d) = (
+            at(x, y)?,
+            at(x + 1., y)?,
+            at(x, y + 1.)?,
+            at(x + 1., y + 1.)?,
+        );
+        // Implicit texture projection averages opposite edges. Explicit
+        // dFdx/dFdy instead return the individual row/column differences.
+        shared.then(|| {
+            [1., -1.]
+                .map(|sign| [0, 1].map(|i| ((d[i] - a[i]) + sign * (b[i] - c[i])) * 0.5 * size[i]))
+        })
     }
 }
 

@@ -10,7 +10,7 @@ pub(super) fn encode(p: &Pvr) -> Vec<u8> {
     bytes
 }
 
-fn restore(p: &Pvr) -> Pvr {
+pub(super) fn restore(p: &Pvr) -> Pvr {
     let bytes = encode(p);
     let mut reader = Reader::new(&bytes[..]);
     let mut q = Pvr::default();
