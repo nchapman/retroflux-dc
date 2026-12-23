@@ -11,6 +11,9 @@ use std::{env, fs, path::Path};
 
 #[path = "../tests/probes/chd.rs"]
 mod chd;
+#[cfg(feature = "hardware")]
+#[path = "../tests/probes/tile.rs"]
+mod tile;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Pair = Parity<Core, LibretroSession>;
@@ -19,7 +22,7 @@ type Pair = Parity<Core, LibretroSession>;
     unsafe_code,
     reason = "Open only our freshly built sibling SDK export in this ABI test"
 )]
-fn start(path: &Path, root: &Path) -> Result<Pair> {
+fn start(path: &Path, root: &Path, compute: bool) -> Result<Pair> {
     let library = env::current_exe()?
         .parent()
         .and_then(Path::parent)
@@ -34,14 +37,33 @@ fn start(path: &Path, root: &Path) -> Result<Pair> {
     // Only one session is live, on this thread, and close deinitializes callbacks.
     let plugin = unsafe { LibretroCore::open_reusable(library)? };
     Ok(Parity::start(native, |host| {
-        plugin.start(
+        let session = plugin.start_with_options(
             host,
             Some(path),
             Directories {
                 system: root.join("system"),
                 save: root.join("save"),
             },
-        )
+            if compute {
+                [("retroflux_dc_renderer".into(), "compute".into())].into()
+            } else {
+                Default::default()
+            },
+        )?;
+        if compute {
+            let requested = [("retroflux_dc_renderer".into(), "compute".into())].into();
+            session
+                .validate_options(&requested)
+                .expect("build export with hardware enabled");
+            assert_eq!(
+                session
+                    .option_preferences()
+                    .get("retroflux_dc_renderer")
+                    .map(String::as_str),
+                Some("compute")
+            );
+        }
+        Ok(session)
     })?)
 }
 
@@ -62,7 +84,7 @@ fn controller_disc() -> Vec<u8> {
         (0xa05f805c, 0x101c0f),
         (0xa05f8044, 5),
         (0xa05f80e8, 0),
-        (0xa05f6c04, 0x0c008500),
+        (0xa05f6c04, 0x0c008540),
         (0xa05f6c14, 1),
     ] {
         constant(&mut words, 1, address);
@@ -70,6 +92,12 @@ fn controller_disc() -> Vec<u8> {
         words.push(0x2122);
     }
     constant(&mut words, 1, 0xa05f6c18);
+    // One read-before-write transaction at boot. Switch MDSTAR to the
+    // controller-only loop after both VMU replies have reached guest RAM.
+    words.extend([0x2122, 0x6012, 0x2008, 0x8bfc]);
+    constant(&mut words, 5, 0xa05f6c04);
+    constant(&mut words, 6, 0x0c008500);
+    words.push(0x2562);
     constant(&mut words, 3, 0xac008608);
     constant(&mut words, 4, 0xa5000000);
     words.extend([
@@ -80,11 +108,16 @@ fn controller_disc() -> Vec<u8> {
     }
     let command: [u32; 4] = [0x80000001, 0x0c008600, 0x01002009, 0x01000000];
     ip[0x500..0x510].copy_from_slice(&command.map(u32::to_le_bytes).concat());
+    let card: [u32; 11] = [
+        2, 0x0c008800, 0x0200010b, 0x02000000, 0x07000000, 0x80000003, 0x0c008640, 0x0300010c,
+        0x02000000, 0x07000200, 0xdeadbeef,
+    ];
+    ip[0x540..0x56c].copy_from_slice(&card.map(u32::to_le_bytes).concat());
     image
 }
 
 fn retail(path: &Path, root: &Path, frames: usize) -> Result<()> {
-    let mut pair = start(path, root)?;
+    let mut pair = start(path, root, false)?;
     let mut audible = 0;
     let mut changes = 0;
     let mut previous = None;
@@ -131,9 +164,11 @@ fn main() -> Result<()> {
             .unwrap_or(420);
         return retail(&fs::canonicalize(path)?, temp.path(), frames);
     }
+    #[cfg(feature = "hardware")]
+    tile::compare(temp.path())?;
     let path = temp.path().join("pad.chd");
     fs::write(&path, controller_disc())?;
-    let mut pair = start(&path, temp.path())?;
+    let mut pair = start(&path, temp.path(), false)?;
     let mut save = pair.battery()?;
     assert_eq!(save.len(), 128 << 10);
     save[0] ^= 0x55;
@@ -154,15 +189,21 @@ fn main() -> Result<()> {
         if i == 3 {
             pair.reset(LibretroSession::reset)?;
         }
+        let before = save[7 * 512..8 * 512].to_vec();
         let output = pair.step(buttons(&[(0, key)]))?;
         assert!(!output.video.is_empty() && !output.audio.is_empty());
         let vram = pair.memory(Channel::Vram, |s, h| {
             s.read_memory(h, MemoryRegion::VideoRam)
         })?;
         assert_eq!(&vram[..2], &(!mask).to_le_bytes(), "pad frame {i}");
-        pair.memory(Channel::System, |s, h| {
+        let ram = pair.memory(Channel::System, |s, h| {
             s.read_memory(h, MemoryRegion::SystemRam)
         })?;
+        if i == 0 || i == 3 {
+            assert_eq!(&ram[0x880c..0x8a0c], before, "guest A1 read");
+            assert_eq!(&ram[0x8640..0x8644], &[7, 0, 1, 0], "guest A1 write ACK");
+            save[7 * 512 + 256..7 * 512 + 260].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        }
         assert!(pair.battery()? == save);
         let checkpoint = pair.checkpoint()?;
         if i == 0 {
@@ -170,15 +211,21 @@ fn main() -> Result<()> {
         }
     }
     pair.close(LibretroSession::close)?;
-    let mut fresh = start(&path, temp.path())?;
+    let mut fresh = start(&path, temp.path(), false)?;
     fresh.restore_battery(&save)?;
+    // Cold boot must see the guest's write before importing any checkpoint.
+    fresh.step(buttons(&[]))?;
+    let ram = fresh.memory(Channel::System, |s, h| {
+        s.read_memory(h, MemoryRegion::SystemRam)
+    })?;
+    assert_eq!(&ram[0x880c..0x8a0c], &save[7 * 512..8 * 512]);
     fresh.restore(&state)?;
     fresh.step(buttons(&[]))?;
     assert!(fresh.battery()? == save);
     fresh.checkpoint()?;
     fresh.close(LibretroSession::close)?;
     println!(
-        "SDK/export matched: controller DMA, video, audio, AV, RAM, VRAM, A1, reset, fresh-session cross-restore"
+        "SDK/export matched: controller DMA, video, audio, AV, RAM, VRAM, guest A1 read/write, reset, cold boot and fresh-session cross-restore"
     );
     Ok(())
 }

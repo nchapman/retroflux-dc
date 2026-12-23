@@ -2,6 +2,7 @@
 // Original device stimuli. All register handlers, arbitration, scheduling and
 // transfers run in the pinned Flycast translation units, not this driver.
 #include "emulator.h"
+#include "cfg/option.h"
 #include "hw/aica/aica_if.h"
 #include "hw/holly/holly_intc.h"
 #include "hw/holly/sb.h"
@@ -16,7 +17,16 @@
 #include <cstdlib>
 #include <cstring>
 
-u32 CCN[18], INTC[5], DMAC[17], TMU[12];
+// Select Flycast's fixed RTC epoch; never load or save host settings.
+namespace config {
+Option<bool> GGPOEnable("GGPO", true, "network");
+bool loadBool(const std::string&, const std::string&, bool) { std::abort(); }
+void saveBool(const std::string&, const std::string&, bool) { std::abort(); }
+bool isTransient(const std::string&, const std::string&) { std::abort(); }
+void deleteEntry(const std::string&, const std::string&) { std::abort(); }
+}
+
+u32 CCN[18], INTC[5], DMAC[17], RTC[16], TMU[12];
 settings_t settings;
 Emulator emu;
 void Emulator::requestReset() { std::abort(); }
@@ -31,6 +41,7 @@ static_assert(SH4_TIMESLICE == 448, "update the trace protocol before changing t
 static Sh4RCB storage;
 alignas(256) static u8 ram[1 << 24], video[1 << 23], wave[1 << 21];
 constexpr u32 R = 0xc000100, V = 0x4000200, W = 0x800300;
+constexpr u32 A = 0x710000, C = 0xffc80000;
 constexpr u32 D = 0xffa00000, I = 0xffd00000, T = 0xffd80000;
 
 static void reset(const char *name) {
@@ -47,12 +58,15 @@ static void reset(const char *name) {
     aica::sbReset(true);
     dmac.reset();
     intc.reset();
+    rtc.reset();
     tmu.reset();
 }
 
 template<typename U = u32> static void put(u32 a, u32 v) {
     std::printf("w%zu %x %x\n", sizeof(U), a, v);
     if (a >> 16 == T >> 16) tmu.write<U>(a, v);
+    else if (a >> 16 == C >> 16) rtc.write<U>(a, v);
+    else if (a >> 16 == A >> 16) aica::writeRtcReg<U>(a, v);
     else if (a >> 16 == I >> 16) intc.write<U>(a, v);
     else if (a >> 16 == D >> 16) dmac.write<U>(a, v);
     else if (a >> 16 == 0x5f) sb_WriteMem(a, v);
@@ -62,6 +76,8 @@ template<typename U = u32> static void put(u32 a, u32 v) {
 template<typename U = u32> static void get(u32 a) {
     u32 v;
     if (a >> 16 == T >> 16) v = tmu.read<U>(a);
+    else if (a >> 16 == C >> 16) v = rtc.read<U>(a);
+    else if (a >> 16 == A >> 16) v = aica::readRtcReg<U>(a);
     else if (a >> 16 == I >> 16) v = intc.read<U>(a);
     else if (a >> 16 == D >> 16) v = dmac.read<U>(a);
     else if (a >> 16 == 0x5f) v = sb_ReadMem(a);
@@ -88,10 +104,160 @@ static void irq(bool advance = false) {
     std::printf("%s %x %x\n", advance ? "slice" : "irq", level, taken ? CCN_INTEVT : 0);
 }
 
+// Compress long runs only after verifying every slice is interrupt-free.
+static void quiet(u32 slices) {
+    for (u32 i = 0; i < slices; ++i)
+        if (UpdateSystem_INTC()) std::abort();
+    std::printf("quiet %x 0\n", slices);
+}
+
+static void clocks() {
+    reset("sh4_rtc");
+    for (int offset = 0; offset < 64; offset += 4) {
+        if (offset == 28) {
+            get<u16>(C + offset);
+            put<u16>(C + offset, 0x2024);
+            get<u16>(C + offset);
+        } else {
+            get<u8>(C + offset);
+            put<u8>(C + offset, 0xff);
+            get<u8>(C + offset);
+        }
+    }
+    put<u16>(I + 4, 15);
+    irq(true);
+    get<u8>(C + 4);
+    get<u8>(C + 60);
+
+    reset("rtc_gate");
+    aica::resetRtc(true);
+    put<u16>(A + 8, 1);
+    get<u16>(A + 8);
+    put(A + 4, 0x1234abcd);
+    get(A + 4);
+    put<u16>(A + 4, 0xcdef);
+    put(A, 0xface7654);
+    put<u16>(A + 4, 0);
+    put<u16>(A, 0);
+    get(A);
+    get(A + 4);
+    get<u8>(A);
+    get<u8>(A + 4);
+    put<u8>(A + 8, 3);
+    put<u8>(A + 4, 0x42);
+    put<u8>(A + 8, 2);
+    put<u8>(A, 0x67);
+    get<u16>(A);
+    get<u16>(A + 4);
+    irq();
+
+    reset("rtc_rollover");
+    aica::resetRtc(true);
+    put<u16>(I + 4, 15);
+    put<u8>(C + 4, 0x59);
+    put<u8>(C + 56, 0x99);
+    put<u16>(A + 8, 1);
+    put<u16>(A + 4, 0xffff);
+    put<u16>(A, 3);
+    for (u32 second : {1, 2}) {
+        quiet(second * SH4_MAIN_CLOCK / SH4_TIMESLICE - sh4_sched_now64() / SH4_TIMESLICE);
+        if (second == 2) {
+            put<u16>(A + 8, 1);
+            put<u16>(A + 4, 0xffff);
+            put<u16>(A, 0xffff);
+        }
+        get<u16>(A);
+        get<u16>(A + 4);
+        irq(true);
+        get<u16>(A);
+        get<u16>(A + 4);
+        get<u8>(C + 4);
+        get<u8>(C + 56);
+    }
+}
+
 static void timer(unsigned ch, u32 count, u32 reload, u16 control = 0x20) {
     put(T + 8 + ch * 12, reload);
     put(T + 12 + ch * 12, count);
     put<u16>(T + 16 + ch * 12, control);
+}
+
+static void timer_edges() {
+    reset("rtc_spacing");
+    put<u8>(C + 4, 0x56);
+    put<u8>(C + 5, 0x12);
+    get<u8>(C + 5);
+    get<u8>(C + 4);
+    get<u8>(C + 0x104);
+    put<u16>(C + 0xff1c, 0x1999);
+    get<u16>(C + 28);
+
+    reset("timer_spacing");
+    timer(0, 0, 64);
+    put<u8>(T + 5, 1);
+    get<u8>(T + 4);
+    put<u8>(T + 0x104, 0xff);
+    get<u8>(T + 4);
+    irq(true);
+    get(T + 0x10c);
+    get<u16>(T + 16);
+
+    reset("intc_spacing");
+    put<u16>(I + 4, 0x7000);
+    put<u16>(I + 6, 0x3000);
+    get<u16>(I + 6);
+    get<u16>(I + 0x104);
+    put<u16>(T + 16, 0x120);
+    irq();
+    put<u16>(I + 0x104, 0);
+    irq();
+
+    reset("timer_zero_reload");
+    put<u16>(I + 4, 0xf000);
+    timer(0, 0, 0, 0);
+    put<u8>(T + 4, 1);
+    irq();
+    irq(true);
+    get(T + 12);
+    get<u16>(T + 16);
+    put<u8>(T + 4, 0);
+    put<u16>(T + 16, 0x120);
+    irq();
+    put<u16>(T + 16, 0x100);
+    irq();
+    put<u16>(T + 16, 0x20);
+    irq(true);
+    put<u8>(T + 4, 1);
+    for (int i = 0; i < 2; ++i) {
+        irq(true);
+        get(T + 12);
+        put<u16>(T + 16, 0x20);
+        irq();
+    }
+
+    reset("timer_reprogram");
+    put<u16>(I + 4, 0x8700);
+    timer(0, 2, 4, 0x23);
+    timer(1, 1, 3, 0x24);
+    put<u8>(T + 4, 3);
+    for (int i = 0; i < 19; ++i) {
+        irq(true);
+        get(T + 12);
+        get(T + 24);
+        if (i == 2) put<u16>(T + 16, 0x22); // change divisor mid-count
+        if (i == 3) {
+            put(T + 8, 100);
+            put(T + 12, 7);
+            put<u16>(T + 16, 0x21);
+            irq();
+        }
+        if (i == 5) put<u8>(T + 4, 2);
+        if (i == 6) {
+            put<u16>(T + 16, 0x21);
+            irq();
+        }
+    }
+    get<u16>(T + 28);
 }
 
 static void timers() {
@@ -282,6 +448,47 @@ static void sound(u32 length, bool reverse = false) {
     irq();
 }
 
+static void pending_order() {
+    reset("pending_remap");
+    put(D + 64, 1);
+    manual(3, R + 4, 1, 0x5435);
+    timer(2, 1, 100);
+    put<u8>(T + 4, 4);
+    sound(160);
+    irq(true);
+    get<u16>(T + 40);
+    put<u16>(I + 4, 0x40);
+    irq();
+    irq(true);
+    get(SB_ISTNRM_addr);
+    put<u16>(I + 12, 0x600);
+    irq();
+    put<u16>(I + 4, 0x60);
+    irq();
+    put<u16>(I + 12, 0x700);
+    irq();
+    put<u16>(I + 12, 0);
+    irq();
+    put<u16>(T + 40, 0x100);
+    irq();
+    put(SB_IML4NRM_addr, 1 << 15);
+    put(SB_IML2NRM_addr, 1 << 15);
+    put(SB_IML6NRM_addr, 0);
+    irq();
+    put(SB_IML4NRM_addr, 0);
+    irq();
+    put<u16>(I + 12, 0x200);
+    irq();
+    put<u16>(T + 40, 0x120);
+    irq();
+    put(SB_ISTNRM_addr, 1 << 15);
+    irq();
+    put<u16>(T + 40, 0x20);
+    irq();
+    put(D + 60, 1);
+    irq();
+}
+
 static void audio() {
     reset("timer_and_sound");
     put<u16>(I + 4, 0x7000);
@@ -356,9 +563,13 @@ int main() {
     aica::sbInit();
     dmac.init();
     intc.init();
+    rtc.init();
     tmu.init();
+    clocks();
     timers();
+    timer_edges();
     transfers();
     graphics();
     audio();
+    pending_order();
 }

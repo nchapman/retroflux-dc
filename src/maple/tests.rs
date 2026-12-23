@@ -23,6 +23,23 @@ fn transact(m: &mut Maple, target: u8, cmd: u8, payload: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn flycast_selection_uses_lowest_bit_or_defaults_to_main_device() {
+    let mut m = Maple::default();
+    for target in 0..=255u8 {
+        let mut ram = [0u8; 256];
+        ram[..12].copy_from_slice(&words(&[0x8000_0000, RAM + 64, 1 | u32::from(target) << 8]));
+        m.start_dma(&ram, RAM, false).unwrap();
+        assert!(!m.finish_dma(&mut ram));
+        // maple_if.cpp getPort falls through to port 5 even for an empty mask.
+        match (0..6).find(|bit| target & (1 << bit) != 0).unwrap_or(5) {
+            0 => assert_eq!(ram[71], 14, "VMU target {target}"),
+            5 => assert_eq!(ram[71], 1, "pad target {target}"),
+            _ => assert_eq!(ram[64..68], [0xff; 4], "missing target {target}"),
+        }
+    }
+}
+
+#[test]
 fn discovery_and_command_classes() {
     let mut m = Maple::default();
     for (id, source, functions, name, power) in [

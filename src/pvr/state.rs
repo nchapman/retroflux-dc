@@ -51,6 +51,8 @@ impl Field for Pvr {
             ta,
             yuv_ready,
             yuv,
+            #[cfg(feature = "hardware")]
+                hardware: _,
         } = self;
         regs.save(w)?;
         line.save(w)?;
@@ -63,6 +65,8 @@ impl Field for Pvr {
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        #[cfg(feature = "hardware")]
+        self.hardware.invalidate();
         self.regs.load(r)?;
         if self.read(0) != 0x17fd11db
             || self.read(4) != 17

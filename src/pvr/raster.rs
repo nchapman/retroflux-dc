@@ -1,5 +1,10 @@
-//! Software tile replay. All render-local storage is disposable; the pending
+//! Tile replay. All render-local storage is disposable; the pending
 //! packed target and guest VRAM are the only images crossing a time boundary.
+#[cfg(feature = "hardware")]
+mod hardware;
+#[cfg(feature = "hardware")]
+pub(super) use hardware::Hardware;
+
 use super::{
     Pvr, Surface,
     ta::{Attr, Color, Material, Pass, Triangle, Vertex, pack, unpack},
@@ -116,6 +121,16 @@ impl<'a> Primitive<'a> {
         attr
     }
 }
+fn depth_state(m: Material, autosort: bool) -> (u32, bool) {
+    let sorted = m.list == 2 && autosort;
+    let mode = if sorted || m.list == 4 {
+        6
+    } else {
+        m.isp >> 29
+    };
+    let write = !sorted && (m.list == 4 || m.isp & (1 << 26) == 0);
+    (mode, write)
+}
 fn depth_test(mode: u32, z: f32, old: f32) -> bool {
     match mode {
         0 => false,
@@ -169,25 +184,20 @@ fn shadowed(volumes: &[&Primitive<'_>], list: u32, x: f32, y: f32, z: f32) -> bo
 struct Render<'a> {
     p: &'a Pvr,
     vram: &'a [u8],
-    target: Surface,
-    depth: Vec<f32>,
-    secondary: Vec<u32>,
+    target: &'a mut Surface,
+    depth: &'a mut [f32],
+    secondary: &'a mut [u32],
 }
 impl Pvr {
-    pub(super) fn render(&self, vram: &[u8], passes: Vec<Pass>) -> Surface {
-        let target = Surface::new(self);
+    pub(super) fn render(&mut self, vram: &[u8], passes: Vec<Pass>) -> Surface {
+        let mut target = Surface::new(self);
         let count = target.width * target.height;
-        let mut job = Render {
-            p: self,
-            vram,
-            target,
-            depth: vec![0.; count],
-            secondary: vec![0; count],
-        };
+        let mut depth = Vec::new();
+        let mut secondary = Vec::new();
         let background = self.background(vram);
         for (index, pass) in passes.iter().enumerate() {
             if index > 0 && !pass.keep_z {
-                job.depth.fill(0.);
+                depth.fill(0.);
             }
             let bg = background.iter().take(if index == 0 { 2 } else { 0 });
             let limit = f32::from_bits(self.read(0x78));
@@ -211,10 +221,23 @@ impl Pvr {
                     }
                 })
             });
-            job.tiles(pass, &prims);
+            #[cfg(feature = "hardware")]
+            if passes.len() == 1 && self.try_hardware(vram, pass, &prims, &mut target) {
+                break;
+            }
+            depth.resize(count, 0.);
+            secondary.resize(count, 0);
+            Render {
+                p: self,
+                vram,
+                target: &mut target,
+                depth: &mut depth,
+                secondary: &mut secondary,
+            }
+            .tiles(pass, &prims);
         }
-        job.target.resolve(self, vram);
-        job.target
+        target.resolve(self, vram);
+        target
     }
     fn fog(&self, z: f32) -> f32 {
         let d = self.read(0xb8);
@@ -244,7 +267,7 @@ impl Render<'_> {
                     .take(r.div_ceil(32))
                     .skip(l / 32)
                 {
-                    if prim.visible(i * 32, y, &self.target) {
+                    if prim.visible(i * 32, y, self.target) {
                         bin.push(prim);
                     }
                 }
@@ -268,12 +291,7 @@ impl Render<'_> {
         ty: usize,
     ) {
         let m = prim.t.m;
-        let sorted = m.list == 2 && pass.autosort;
-        let mode = if sorted || m.list == 4 {
-            6
-        } else {
-            m.isp >> 29
-        };
+        let (mode, write) = depth_state(m, pass.autosort);
         let volume_list = if m.list == 2 && !pass.shared { 3 } else { 1 };
         let [l, t, r, b] = prim.bounds;
         for y in ty.max(t)..(ty + 32).min(b) {
@@ -311,7 +329,7 @@ impl Render<'_> {
                     &mut self.target.pixels[pixel]
                 };
                 *dest = pack(blend(src, unpack(*dest), tsp));
-                if !sorted && (m.list == 4 || m.isp & (1 << 26) == 0) {
+                if write {
                     self.depth[pixel] = z;
                 }
             }

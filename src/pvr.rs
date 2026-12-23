@@ -21,6 +21,8 @@ pub(crate) struct Pvr {
     ta: Ta,
     yuv: Vec<u8>,
     yuv_ready: bool,
+    #[cfg(feature = "hardware")]
+    hardware: raster::Hardware,
 }
 
 impl Default for Pvr {
@@ -34,6 +36,8 @@ impl Default for Pvr {
             ta: Ta::default(),
             yuv: Vec::new(),
             yuv_ready: false,
+            #[cfg(feature = "hardware")]
+            hardware: Default::default(),
         };
         for (addr, value) in [
             (0, 0x17fd11db),

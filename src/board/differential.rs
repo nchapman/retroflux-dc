@@ -31,7 +31,7 @@ fn observe(board: &mut Board, op: &str, addr: u32, value: u32) -> Result<Option<
 
 #[test]
 fn flycast_board_trace() {
-    assert_eq!(TRACE.lines().count(), 615, "incomplete board trace");
+    assert_eq!(TRACE.lines().count(), 898, "incomplete board trace");
     let mut cases = 0;
     let mut differences = Vec::new();
     let mut rows = TRACE.lines().enumerate().peekable();
@@ -52,11 +52,21 @@ fn flycast_board_trace() {
             let first = number();
             let second = number();
             assert!(fields.next().is_none(), "trailing data: {row}");
-            if op == "slice" {
-                cycles += SLICE;
-            }
-            let difference = observe(&mut board, op, first, second)
-                .unwrap_or_else(|fault| Some(format!("bus fault {fault:?}")));
+            // The RTC runs for seconds. Replay every quiet slice, including
+            // IRQ selection, rather than advancing across possible deadlines.
+            let (count, op, first) = if op == "quiet" {
+                assert!(first > 0 && second == 0);
+                (first, "slice", 0)
+            } else {
+                (1, op, first)
+            };
+            let difference = (0..count).find_map(|_| {
+                if op == "slice" {
+                    cycles += SLICE;
+                }
+                observe(&mut board, op, first, second)
+                    .unwrap_or_else(|fault| Some(format!("bus fault {fault:?}")))
+            });
             if let Some(detail) = difference {
                 differences.push(format!(
                     "{name} line {} tick {cycles} [{row}]: {detail}",
@@ -66,7 +76,7 @@ fn flycast_board_trace() {
             }
         }
     }
-    assert_eq!(cases, 17, "missing board case");
+    assert_eq!(cases, 26, "missing board case");
     assert!(
         differences.is_empty(),
         "{} of {cases} Flycast board cases differed:\n{}",

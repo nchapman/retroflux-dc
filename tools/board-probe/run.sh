@@ -24,7 +24,7 @@ esac
 "${CXX:-clang++}" -std=c++17 -O1 -fno-strict-aliasing -fwrapv -ffp-contract=off \
     -ffunction-sections -fdata-sections "$strip" -DTARGET_NO_REC \
     -I. -Ideps -Ideps/glm -Ideps/nowide/include "$here/probe.cpp" \
-    hw/sh4/interpr/sh4_interpreter.cpp hw/sh4/sh4_{core_regs,interrupts,sched,mem}.cpp hw/sh4/modules/{dmac,intc,tmu}.cpp \
+    hw/sh4/interpr/sh4_interpreter.cpp hw/sh4/sh4_{core_regs,interrupts,sched,mem}.cpp hw/sh4/modules/{dmac,intc,rtc,tmu}.cpp \
     hw/mem/addrspace.cpp hw/holly/{sb,holly_intc}.cpp hw/aica/aica_if.cpp \
     hw/pvr/pvr_sb_regs.cpp -o "$tmp/probe"
 "$tmp/probe" > "$tmp/first"

@@ -746,3 +746,6 @@ fn full_viewport_user_clip_is_disabled_and_culling_respects_strip_parity() {
     render(&mut p, &mut v);
     assert!(p.scanout(&v).pixels.iter().all(|&c| c == 0xfff80000));
 }
+
+#[cfg(feature = "hardware")]
+mod hardware;

@@ -127,6 +127,15 @@ fn single_math_comparisons_and_fused_mac() {
 }
 
 #[test]
+fn flycast_fneg_toggles_the_encoded_word_even_in_double_mode() {
+    let mut cpu = Cpu::default();
+    cpu.set_fpscr(1 << 19);
+    cpu.fr[2..4].copy_from_slice(&[0x3ff0_0000, 1]);
+    run(&mut cpu, 0xf34d);
+    assert_eq!(cpu.fr[2..4], [0x3ff0_0000, 0x8000_0001]);
+}
+
+#[test]
 fn double_arithmetic_uses_even_high_word_and_preserves_precision() {
     let mut cpu = Cpu::default();
     cpu.set_fpscr(1 << 19);

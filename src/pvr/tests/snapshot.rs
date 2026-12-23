@@ -2,7 +2,7 @@ use super::*;
 use crate::snapshot::Field;
 use retroflux_state::{Reader, Writer};
 
-fn encode(p: &Pvr) -> Vec<u8> {
+pub(super) fn encode(p: &Pvr) -> Vec<u8> {
     let mut bytes = vec![0; p.size()];
     let mut writer = Writer::new(&mut bytes[..]);
     p.save(&mut writer).unwrap();

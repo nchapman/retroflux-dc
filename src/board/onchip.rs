@@ -42,6 +42,21 @@ impl Default for OnChip {
     }
 }
 
+// Flycast's RTC, INTC and TMU RegisterBank decoders use the low byte
+// within the selected module and reject even byte accesses between slots.
+fn register_index(addr: u32) -> Option<usize> {
+    let offset = match addr >> 16 {
+        0xffc8 | 0xffd0 | 0xffd8 => {
+            if addr & 3 != 0 {
+                return None;
+            }
+            addr & 0xff
+        }
+        _ => addr & 0xffff,
+    };
+    Some(offset as usize / 4)
+}
+
 impl OnChip {
     pub(super) fn read(&self, addr: u32) -> u32 {
         if addr == 0xff80_0030 {
@@ -63,10 +78,15 @@ impl OnChip {
             0xffe8 => &self.scif,
             _ => return 0,
         };
-        block.get((addr as usize & 65535) / 4).copied().unwrap_or(0)
+        register_index(addr)
+            .and_then(|i| block.get(i))
+            .copied()
+            .unwrap_or(0)
     }
     pub(super) fn write(&mut self, addr: u32, value: u32) {
-        let i = (addr as usize & 65535) / 4;
+        let Some(i) = register_index(addr) else {
+            return;
+        };
         match addr >> 16 {
             0xff80 if i < 19 && i != 10 => {
                 const MASK: [u32; 19] = [

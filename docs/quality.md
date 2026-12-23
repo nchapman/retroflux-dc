@@ -1,9 +1,37 @@
 # Checking retroflux-dc
 
-The starter machine in `src/machine.rs` generates a moving bar. The SDK
-adapter in `src/lib.rs` owns host callbacks; `libretro/` exports it. Replace
-the fixture and the no-content benchmark together. Document the CPU, bus,
-clock, cartridge, state codec and option owners as you add them.
+CHDs use [Dreamcast](../src/system.rs) through [one adapter](../src/frontend.rs)
+for native sessions and the libretro export. The SH-4 issues instructions on
+the [board](../src/board.rs); every 448 guest cycles the scheduler advances
+devices and samples pending interrupts. [Snapshots](../src/system/state.rs)
+bind the guest image to its content. Host A1 storage is imported separately.
+Only no-content sessions use the moving bar.
+
+## Machine checks
+
+- `mise run test:parity` builds the sibling export and runs an original CHD.
+  Check [controller DMA and cold A1 persistence](maple.md), normalized video,
+  PCM, AV mode, RAM, VRAM and byte-identical states across reset and restore.
+  Pass `-- /absolute/path/to/disc.chd 420` for the neutral retail comparison.
+- `mise run test:hardware` requires a physical adapter. In addition to
+  [compute tests](pvr-hardware.md), a guest uploads an asymmetric texture,
+  submits a strip via store queue 0 and enters sleep. The direct machine must
+  count one GPU draw. Native software and the compute-configured export must
+  agree on repeated images, VRAM and states through reset and restore.
+  Software remains the default; builds with `hardware` expose startup option
+  `retroflux_dc_renderer=compute`.
+- `cargo run --release --locked --example boot -- "$DISC" 421` checks reset,
+  IP and program entry, fresh restore and 421 intervals **after** entry.
+  Add `--features hardware` before `--` to compare VRAM and scanout with a
+  second software machine at every interval. Both local discs matched in
+  this window but recorded **zero compute draws**; those workloads exercised
+  fallback, not GPU equivalence.
+- `mise run bench:sh4` times integer and memory guest loops separately.
+  The bar benchmarks below measure host overhead, not Dreamcast throughput.
+- See [SH-4](sh4-probe.md), [board](board-probe.md), [drive](gdrom.md),
+  [ARM7 and AICA](sound-probe.md), [voices](aica.md) and [PowerVR](pvr.md)
+  for device-level reproduction. [Gameplay](../suites/gameplay/README.md)
+  remains blocked before freezing; there is no acceptance lock digest.
 
 ## Public checks
 
@@ -74,7 +102,7 @@ comparisons, keep captures private, and treat work counts as leads, not time.
 
 ## Extending the fixture
 
-- The [adapter](../src/lib.rs) decodes and validates the one-byte column
+- The [adapter](../src/frontend.rs) decodes and validates the one-byte column
   before committing it. Pin exact bytes, reject invalid values, and replay
   after a checkpoint as in [the headless tests](../tests/headless.rs).
   Keep host-owned battery data out of snapshots.

@@ -1,8 +1,10 @@
 # Dreamcast milestones
 
-**Next: deliver the SH-4 processor integrated with the machine.** The current
-SDK and libretro fixture draws a bar and plays a tone. It does not execute
-Dreamcast software. Start with the [port plan](PLAN.md), not a recording.
+**Next: close whole-machine compatibility gaps.** The [shared machine](src/system.rs)
+boots retail CHDs through REIOS. The bar and tone remain a no-content fixture
+only. See [verification](docs/quality.md) for repeatable checks and the
+[port plan](PLAN.md) for scope. Device comparisons and SDK/export agreement
+are not gameplay acceptance.
 
 ## 1. SH-4 and initial machine integration
 

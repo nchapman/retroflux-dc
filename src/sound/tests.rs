@@ -1,3 +1,5 @@
+mod differential;
+
 use super::Sound;
 use crate::snapshot::Field;
 

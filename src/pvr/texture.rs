@@ -41,6 +41,16 @@ fn morton(x: usize, y: usize, side: usize) -> usize {
     ((x / side + y / side) * side * side) | (spread(x % side) << 1) | spread(y % side)
 }
 
+#[test]
+fn twiddle_interleaves_all_ten_coordinate_bits() {
+    for bit in 0..10 {
+        assert_eq!(morton(1 << bit, 0, 1024), 2 << (2 * bit));
+        assert_eq!(morton(0, 1 << bit, 1024), 1 << (2 * bit));
+    }
+    assert_eq!(morton(1023, 1023, 1024), 1024 * 1024 - 1);
+    assert_eq!(morton(512, 0, 512), 512 * 512);
+}
+
 impl Pvr {
     pub(super) fn sample(&self, vram: &[u8], tsp: u32, tcw: u32, uv: [f32; 2], lod: f32) -> Color {
         let fmt = tcw >> 27 & 7;

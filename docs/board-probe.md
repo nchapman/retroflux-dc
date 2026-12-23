@@ -30,11 +30,26 @@ reads and writes, block transfers use `WriteMemBlock_nommu_dma`. No substitute
 timer, IRQ arbiter, transfer loop or completion calculation produces the
 expectations. Unused TA, narrow PVR write and emulator reset hooks abort.
 
-The fixture contains **17 independent cases, 293 writes, 244 reads and 61 IRQ
-observations**, including 18 scheduler slices. It covers:
+For the two AICA RTC cases the driver calls `aica::resetRtc(true)` and uses
+`readRtcReg`/`writeRtcReg` as in `sb_mem.cpp`. It selects Flycast's fixed
+`GGPOEnable` epoch without loading settings or starting netplay. The workload
+sets both halves before observing the clock; it does not compare initial host
+time. Flycast's `DreamcastSecond` callback runs on the SH-4 scheduler, not a
+probe clock. The separate on-chip SH-4 RTC uses `RTCRegisters`.
 
-- Three TMU channels, prescalers, stopping/resuming, zero, overshoot, reload,
-  sticky underflow, priority changes and tied sources.
+The **898-line fixture** contains **26 independent cases, 398 writes, 357
+reads and 892,971 IRQ observations**: 68 immediate, 47 individual slices and
+892,856 more slices in two compressed runs. It covers:
+
+- AICA RTC write gating, byte/halfword/word accesses, low-half carry and
+  full 32-bit wrap across consecutive second deadlines. All 16 SH-4 RTC
+  slots, reset values, masks, read-only counter and lack of clock or alarm
+  activity in the sampled interval.
+- RTC, TMU and INTC low-byte register aliases and ignored accesses between
+  four-byte slots.
+- Three TMU channels, all five internal prescalers, live divisor/count
+  changes, stopping/resuming, zero reload, overshoot, sticky underflow,
+  interrupt masking, priority changes and tied sources.
 - Manual DMAC widths (byte through 32-byte blocks), increment, decrement,
   fixed endpoints, forward overlap, programming order, completion, interrupt
   ties and pending state after CHCR writes.
@@ -44,13 +59,17 @@ observations**, including 18 scheduler slices. It covers:
   before IRQ, repeated start-register reads, exact slice deadlines and
   arbitration between TMU, DMAC and Holly. In `three_way_tie`, pending level-6
   DMTE1 is superseded by TMU0 when both timer and G2 mature. Clearing TMU0
-  exposes DMTE1 again, then clearing DMTE1 exposes Holly.
+  exposes DMTE1 again, then clearing DMTE1 exposes Holly. `pending_remap`
+  reprioritizes latched TMU2, DMTE3 and sound DMA while changing Holly masks
+  across levels 6, 4 and 2, then acknowledges sources independently.
 
 These are **ordered observations at the board interface**, not a trace of
 internal memory beats or proof of callback order within one slice. They do not
 exercise instruction dispatch, MMU/cache paths, full address decoding, actual
 AICA synthesis, rendering, unrelated scheduled devices, save states, real
-hardware or gameplay. In particular the isolated scheduler can defer a deadline
+hardware or gameplay. The probe uses native-width on-chip accesses; it
+never tests unsupported TMU clocks, RTC host initialization, or sub-slice
+interrupt timing. In particular the isolated scheduler can defer a deadline
 exactly on a boundary if no other device caused an earlier scheduler tick.
 
 ## Trace protocol and diagnosis
@@ -72,11 +91,17 @@ resumes only at a fresh reset. No expected failures or tolerances.
   retaining the updated scheduler countdown and device state, and measures
   level by raising SR.IMASK until `SRdecode()` suppresses delivery. This avoids
   inventing an interrupt handler or acknowledging sources on observation.
+- `quiet count 0` encodes `count` consecutive `slice 0 0` observations. The
+  driver aborts if `UpdateSystem_INTC()` delivers any IRQ. Rust likewise
+  advances and checks each slice separately, reporting the first bad tick.
 
 Reference details useful when reducing a failure:
 
 | Case | Reference observation | Upstream reason |
 | --- | --- | --- |
+| `rtc_rollover` | `0003ffff` becomes `00040000`, then `ffffffff` becomes zero | Changing the low half just before the second deadline does not restart the scheduled callback. |
+| `rtc_spacing`, `timer_spacing`, `intc_spacing` | `ffc80005` reads zero; `ffd80104` aliases TSTR | `RegisterBank` rejects non-slot addresses and masks offsets to eight bits. |
+| `timer_zero_reload` | Level 15 event `400` when UNIE is set on a stopped timer with UNF set | `UpdateTMUCounts` updates pending and mask independently of TSTR. |
 | `fixed_block` | `0c000124` repeats `40302010` | `WriteCHCR` expands a block into eight longwords; fixed addressing applies per longword. |
 | `enable_last` | `0c000104` remains zero | DMAOR is a masked storage register; writing it does not invoke `WriteCHCR`. |
 | `dma_ack` | Level 9 event `640` survives CHCR=0, then clears on CHCR=1 | The pending and mask updates in `WriteCHCR` are conditional on TE clear, DE and DME set. |
@@ -89,11 +114,11 @@ Reference details useful when reducing a failure:
 flyinghead and contributors, derived from Reicast. Repository license: GNU
 GPL v2. The compiled files under `core/hw/` have no separate license notice:
 `sh4/interpr/sh4_interpreter.cpp`, `sh4/sh4_{core_regs,interrupts,sched,mem}.cpp`,
-`sh4/modules/{dmac,intc,tmu}.cpp`, `mem/addrspace.cpp`,
+`sh4/modules/{dmac,intc,rtc,tmu}.cpp`, `mem/addrspace.cpp`,
 `holly/{sb,holly_intc}.cpp`, `aica/aica_if.cpp` and `pvr/pvr_sb_regs.cpp`.
 Included `core/emulator.h` and `hw/sh4/sh4_cache.h` are Copyright 2020,
-`serialize.h` 2021, `hw/hwreg.h` and `hw/sh4/sh4_cycles.h` 2023 flyinghead,
-GPL-2.0-or-later, without warranty. `log/Log.h` is Copyright 2009 Dolphin
+`serialize.h` and `cfg/option.h` 2021, `hw/hwreg.h` and `hw/sh4/sh4_cycles.h`
+2023 flyinghead, GPL-2.0-or-later, without warranty. `log/Log.h` is Copyright 2009 Dolphin
 Emulator Project (GPLv2+); Nowide `cstdlib.hpp` Copyright 2012 Artyom Beilis
 (Tonkikh), Boost Software License 1.0; GLM Copyright 2005– G-Truc Creation
 (MIT option). No upstream sources, binaries or tables are included here.

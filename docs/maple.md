@@ -59,12 +59,12 @@ initial values, not an embedded copy of Flycast's compressed image.
 
 ## Verification boundary
 
-For a standalone test from the project root, without board wiring:
-
-```sh
-(cd src && echo 'mod maple;' | rustc --edition=2024 --test - -o ../target/maple-tests)
-target/maple-tests
-```
+Run `cargo test --locked --lib maple::` for device tests and
+`mise run test:parity` for a guest program driving MDSTAR, MDEN and MDST
+through both frontends. It reads block 7 before writing phase 2, checks
+the DMA acknowledgement and battery bytes, and verifies the original read
+on reset and a cold boot with only the host save imported. The same program
+publishes active-low controller replies to guest VRAM.
 
 A temporary ROM-free comparison compiled the pinned controller and VMU
 command handlers, `RawDma`, console input conversion, `maple_DoDma` and

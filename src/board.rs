@@ -45,7 +45,7 @@ pub(crate) struct Board {
     mmu: Mmu,
     chip: OnChip,
     holly: Holly,
-    pvr: crate::pvr::Pvr,
+    pub(crate) pvr: crate::pvr::Pvr,
     pub(crate) drive: crate::gdrom::Drive,
     pub(crate) maple: crate::maple::Maple,
     maple_delay: u32,

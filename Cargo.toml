@@ -29,15 +29,18 @@ name = "native_retroflux_dc"
 [features]
 diagnostics = ["dep:retroflux-trace"]
 profile = []
+hardware = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 blake3 = "1.8"
 chd = { version = "0.4", features = ["verify_block_crc"] }
+pollster = { version = "0.4", optional = true }
 retroflux-cpu.workspace = true
 retroflux-dsp.workspace = true
 retroflux-state.workspace = true
 retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "wgsl"], optional = true }
 
 [dev-dependencies]
 retroflux-compare = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }

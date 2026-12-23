@@ -145,8 +145,25 @@ impl Dreamcast {
         } else {
             Self::from_program(&self.program).expect("validated program")
         };
+        #[cfg(feature = "hardware")]
+        fresh.board.pvr.inherit_renderer(&self.board.pvr);
         fresh.load_vmu(self.vmu());
         *self = fresh;
+    }
+
+    /// Request compute rasterization for supported PowerVR passes.
+    ///
+    /// # Errors
+    /// Returns the adapter or device error if initialization fails.
+    #[cfg(feature = "hardware")]
+    pub fn enable_hardware(&mut self) -> Result<(), String> {
+        self.board.pvr.enable_hardware()
+    }
+
+    /// Completed GPU draws since device initialization, reset or restore.
+    #[cfg(feature = "hardware")]
+    pub fn hardware_draws(&self) -> u64 {
+        self.board.pvr.hardware_draws()
     }
 
     /// Update port A using active-high Dreamcast button bits and full-range axes.

@@ -1,0 +1,54 @@
+ea00001a  b boot (0x70)
+00800000  slot base
+00802800  common registers
+0000c200  PCM16 loop, key on and execute
+00000f04  initial direct send
+000001f8  timer A: divide by two, eight increments
+00000000  unused vector
+e5918500  FIQ: ldr r8, [r1, #0x500]   ; interrupt level L
+e5828010  str r8, [r2, #16]
+e2899001  add r9, r9, #1             ; banked service counter
+e5829014  str r9, [r2, #20]
+e5928000  ldr r8, [r2]               ; host pitch
+e5808018  str r8, [r0, #24]
+e5908018  ldr r8, [r0, #24]          ; read programmed pitch back
+e5828018  str r8, [r2, #24]
+e5928004  ldr r8, [r2, #4]           ; host pan/send
+e5808024  str r8, [r0, #36]
+e5928008  ldr r8, [r2, #8]           ; replace two live PCM samples
+e583800c  str r8, [r3, #12]
+e3a08040  mov r8, #64
+e58180a4  str r8, [r1, #0xa4]        ; SCIRE, not MCIRE
+e5815090  str r5, [r1, #0x90]        ; reload timer A
+e3a08001  mov r8, #1
+e5818504  str r8, [r1, #0x504]       ; accept via M
+e3a08020  mov r8, #32
+e58180b8  str r8, [r1, #0xb8]        ; main CPU notification
+e25ef004  subs pc, lr, #4
+00000000  padding
+e51f0074  boot: ldr r0, [pc, #-0x74]
+e51f1074  ldr r1, [pc, #-0x74]
+e3a02b01  mov r2, #0x400             ; shared mailbox
+e3a03b02  mov r3, #0x800             ; PCM base
+e3a0400f  mov r4, #15
+e5c14000  strb r4, [r1]              ; master volume
+e5803004  str r3, [r0, #4]
+e3a04020  mov r4, #32
+e580400c  str r4, [r0, #12]          ; loop end
+e3a04060  mov r4, #96
+e5804028  str r4, [r0, #40]          ; bypass filter and EG
+e58140b4  str r4, [r1, #0xb4]        ; MCIEB: timer A + notification
+e51f4098  ldr r4, [pc, #-0x98]
+e5804024  str r4, [r0, #36]
+e51f40a4  ldr r4, [pc, #-0xa4]
+e5804000  str r4, [r0]               ; key on
+e3a04040  mov r4, #64
+e58140a8  str r4, [r1, #0xa8]
+e58140b0  str r4, [r1, #0xb0]        ; level 5
+e581409c  str r4, [r1, #0x9c]        ; SCIEB
+e51f50b4  ldr r5, [pc, #-0xb4]
+e5815090  str r5, [r1, #0x90]
+e321f013  msr cpsr_c, #0x13          ; enable FIQ
+e2866001  loop: add r6, r6, #1
+e582600c  str r6, [r2, #12]          ; progress visible every slice
+eafffffc  b loop
