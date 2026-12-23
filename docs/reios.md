@@ -42,6 +42,13 @@ ISO root, and enters **guest code** at `ac008300`. The game is loaded at
   board's NOR, not a second backing store. Boot reads factory data and the
   newest allocated, CRC-valid system settings record. SYSINFO_INIT clears the
   settings portion. The board owns initial formatting, RTC/identity and saves.
+- The offline user partition also carries the default browser, dial-up and
+  broadband configuration. These are fixed guest records, not host accounts.
+  A Mac diagnostic read IDs 0x80–0xea through Flycast `ReadBlock` in ascending
+  order after `fixUpDCFlash`. The 107 complete records (64 bytes each) have
+  FNV-1a-32 `2758481a`; the Rust retail flash test checks that fingerprint,
+  physical order and the allocation bitmap. The diagnostic build matched the
+  pinned core on video/audio/AV for 1,704 frames.
 
 ## Scope and checks
 

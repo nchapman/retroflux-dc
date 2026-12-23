@@ -187,6 +187,9 @@ impl Board {
                 }
                 0x5f6800..=0x5f7cff => self.holly.read(addr & 0xffff),
                 0x5f8000..=0x5f9fff if size == 4 => self.pvr.read(addr),
+                // The offline US modem exposes one ID byte per 32-bit slot:
+                // country, then Rockwell 33.6k. Register accesses start at +0x400.
+                0x600000..=0x6003ff => [2, 0x10][(off >> 2) & 1],
                 0x700000..=0x707fff => self.sound.read(addr, size),
                 0x710000..=0x71000b => self.holly.read_rtc(addr & 15),
                 0x800000..=0xffffff => get(&self.sound.wave, off & 0x1f_ffff, size),

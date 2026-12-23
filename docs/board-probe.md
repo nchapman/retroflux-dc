@@ -108,6 +108,25 @@ Reference details useful when reducing a failure:
 | `sound_pending_read` | ADST reads `1`, then `0` with the sound IRQ pending | `Read_SB_ADST` uses a read-side latch. |
 | `sound_slice_boundary` | No IRQ at 896 cycles; level 6 event `320` at 1,344 | `UpdateSystem_INTC` ticks the scheduler on a **negative**, not zero, countdown. |
 
+## Offline modem discovery
+
+Outside the ROM-free trace, an instrumented Mac build read one byte each
+at `00600000` and `00600004` during a 1,704-frame pilot and matched the
+pinned build throughout. The Dreamcast route in `hw/holly/sb_mem.cpp` and
+`ModemReadMem_A0_006` in `hw/modem/modem.cpp` expose US country code 2 and
+Rockwell 33.6k type `0x10` in alternating longword slots below `00600400`.
+`us_modem_identification_repeats_only_in_the_read_only_id_window` checks
+width, mirrors, writes and bounds. Calling the pinned handler at each byte
+offset 0–7 returned 2 at all four offsets in the first slot and 16 at all
+four in the second, including aligned halfword and longword reads. It ignores
+the low two address bits and access size. This is distinct from operand-cache
+hits: `sh4_cache.h` fills a device line with longword reads and then extracts
+the requested lanes, so cached byte +1 is zero while direct +1 is 2.
+This is discovery only, not dialing,
+network access or an implementation of the modem's data registers. The modem
+source is based on nullDC nullExtDev, Copyright 2018 skmp, flyinghead,
+Reicast GPL-2.0-or-later, without warranty.
+
 ## Source and notices
 
 [Flycast 6c97987589022eb883dcdc02c02ed69f1c44d247](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),

@@ -55,6 +55,27 @@ fn aica_timer_and_gdrom_command_share_external_interrupt_lines() {
 }
 
 #[test]
+fn us_modem_identification_repeats_only_in_the_read_only_id_window() {
+    let mut board = Board::default();
+    for base in [0x0060_0000, 0xa060_0000, 0x0260_03f8] {
+        for lane in 0..4 {
+            assert_eq!(board.read8(base + lane).unwrap(), 2);
+            assert_eq!(board.read8(base + 4 + lane).unwrap(), 0x10);
+        }
+        board.write32(base, u32::MAX).unwrap();
+        assert_eq!(board.read16(base + 2).unwrap(), 2);
+        assert_eq!(board.read32(base + 4).unwrap(), 0x10);
+    }
+    assert_eq!(board.read32(0x0060_0400).unwrap(), 0);
+    assert_eq!(board.read32(0x0060_0800).unwrap(), 0);
+    // The operand cache fills from longword reads, not four byte reads.
+    board.write32(CCN + 0x1c, 1).unwrap();
+    assert_eq!(board.read8(0x0060_0000).unwrap(), 2);
+    assert_eq!(board.read8(0x0060_0001).unwrap(), 0);
+    assert_eq!(board.read8(0xa060_0001).unwrap(), 2);
+}
+
+#[test]
 fn retail_power_on_has_valid_us_factory_and_partition_records() {
     let mut b = Board::retail(crate::gdrom::Drive::default());
     let mut read = |offset: u32, n: u32| {
@@ -76,6 +97,24 @@ fn retail_power_on_has_valid_us_factory_and_partition_records() {
     let settings = read(0x1c040, 64);
     assert_eq!(&settings[..10], &[5, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
     assert_eq!(read(0x1ffc0, 1)[0] & 128, 0);
+}
+
+#[test]
+fn retail_flash_contains_the_complete_offline_browser_profile() {
+    let mut board = Board::retail(crate::gdrom::Drive::default());
+    // FNV-1a over Flycast ReadBlock results, including each block ID and CRC.
+    let mut hash = 2_166_136_261u32;
+    for id in 0x80u32..=0xea {
+        let base = 0xa021_c080 + (id - 0x80) * 64;
+        assert_eq!(board.read16(base).unwrap(), id as u16);
+        for i in 0..64 {
+            let byte = board.read8(base + i).unwrap();
+            hash = (hash ^ u32::from(byte)).wrapping_mul(16_777_619);
+        }
+    }
+    assert_eq!(hash, 0x2758_481a);
+    // 108 allocated records, including the system settings block.
+    assert_eq!(board.read32(0xa021_ffcc).unwrap(), 0xffff_0f00);
 }
 
 fn maple_poll() -> Board {
