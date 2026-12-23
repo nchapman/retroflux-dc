@@ -335,3 +335,21 @@ fn missing_device_has_no_wire_cost_and_long_transfers_are_capped() {
     assert!(!m.finish_dma(&mut ram));
     assert_eq!(ram[6156..6668], m.vmu()[..512]);
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_separates_maple_requests_from_published_replies() {
+    let mut m = Maple::default();
+    let mut ram = [0; 128];
+    ram[..12].copy_from_slice(&words(&[0x8000_0000, RAM + 64, 0x2009]));
+    crate::profile::take();
+    m.start_dma(&ram, RAM, false).unwrap();
+    let counts = std::collections::BTreeMap::from(crate::profile::take());
+    assert_eq!(counts["dc.maple.descriptors"], 1);
+    assert_eq!(counts["dc.maple.commands"], 1);
+    assert_eq!(counts["dist.dma.bytes.maple_reply"], 0);
+    assert!(!m.finish_dma(&mut ram));
+    let counts = std::collections::BTreeMap::from(crate::profile::take());
+    assert_eq!(counts["dc.maple.commands"], 0);
+    assert_eq!(counts["dist.dma.bytes.maple_reply"], 16);
+}

@@ -4,6 +4,7 @@ mod filter;
 mod groups;
 #[cfg(feature = "hardware")]
 mod hardware;
+mod rows;
 #[cfg(feature = "hardware")]
 pub(super) use hardware::Hardware;
 
@@ -201,17 +202,13 @@ impl<'a> Primitive<'a> {
         }
         Some((weights, z))
     }
-    fn visible(&self, x: usize, y: usize, target: &Surface) -> bool {
+    fn visible(&self, x: usize, y: usize, [width, height]: [usize; 2]) -> bool {
         let [left, top, right, bottom] = self.bounds;
         if x + 32 <= left || y + 32 <= top || x >= right || y >= bottom {
             return false;
         }
         let [a, b, c, d] = self.t.m.clip;
-        if a == 0
-            && b == 0
-            && (c as usize + 1) * 32 >= target.width
-            && (d as usize + 1) * 32 >= target.height
-        {
+        if a == 0 && b == 0 && (c as usize + 1) * 32 >= width && (d as usize + 1) * 32 >= height {
             return true;
         }
         let (u, v) = ((x / 32) as u32, (y / 32) as u32);
@@ -222,9 +219,10 @@ impl<'a> Primitive<'a> {
             _ => true,
         }
     }
+    #[inline(always)]
     fn interpolate(&self, index: usize, weights: [f32; 2], z: f32) -> Attr {
-        let v = self.t.v;
-        let [a, b, c] = v.map(|p| p.attr[index]);
+        let v = &self.t.v;
+        let [a, b, c] = v.each_ref().map(|p| &p.attr[index]);
         // TA Z already holds reciprocal W. Flat shading uses the last vertex
         // even on reversed strip triangles; UVs always vary across the primitive.
         // Evaluate the plane relative to the first vertex, as for depth.
@@ -233,13 +231,13 @@ impl<'a> Primitive<'a> {
         let t = weights[0] * v[1].z / z;
         let u = weights[1] * v[2].z / z;
         let vary = |x, y, w| x + t * (y - x) + u * (w - x);
-        let mut attr = c;
+        let mut attr = *c;
         attr.uv = std::array::from_fn(|i| vary(a.uv[i], b.uv[i], c.uv[i]));
         if self.t.m.pcw & 2 != 0 {
             // GL interpolates base color multiplied by reciprocal W.
             // Leave it projected until the fragment's shading mode is known.
             attr.color = std::array::from_fn(|i| {
-                let [x, y, w] = v.map(|p| p.attr[index].color[i] * p.z);
+                let [x, y, w] = v.each_ref().map(|p| p.attr[index].color[i] * p.z);
                 x + weights[0] * (y - x) + weights[1] * (w - x)
             });
             attr.offset = std::array::from_fn(|i| vary(a.offset[i], b.offset[i], c.offset[i]));
@@ -377,7 +375,10 @@ fn shadowed(volumes: &[&Primitive<'_>], list: u32, x: f32, y: f32, z: f32) -> bo
 struct Render<'a> {
     p: &'a Pvr,
     vram: &'a [u8],
-    target: &'a mut Surface,
+    size: [usize; 2],
+    pixels: &'a mut [u32],
+    #[cfg(feature = "profile")]
+    work: [u64; 2],
     depth: &'a mut [f32],
     secondary: &'a mut [u32],
 }
@@ -426,12 +427,17 @@ impl Pvr {
             }
             depth.resize(count, 0.);
             secondary.resize(count, 0);
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::PvrTriangles, prims.len() as u64);
             Render {
                 p: self,
                 vram,
-                target: &mut target,
+                size: [target.width, target.height],
+                pixels: &mut target.pixels,
                 depth: &mut depth,
                 secondary: &mut secondary,
+                #[cfg(feature = "profile")]
+                work: [0; 2],
             }
             .tiles(pass, &prims);
         }
@@ -452,47 +458,42 @@ impl Pvr {
     }
 }
 impl Render<'_> {
-    fn tiles(&mut self, pass: &Pass, prims: &[Primitive]) {
-        // Bin a row at a time to bound temporary storage even for full-screen strips.
-        let mut bins = vec![Vec::new(); self.target.width / 32];
-        for y in (0..self.target.height).step_by(32) {
-            for prim in prims {
-                let [l, t, r, b] = prim.bounds;
-                if y >= b || y + 32 <= t {
-                    continue;
-                }
-                for (i, bin) in bins
-                    .iter_mut()
-                    .enumerate()
-                    .take(r.div_ceil(32))
-                    .skip(l / 32)
-                {
-                    if prim.visible(i * 32, y, self.target) {
-                        bin.push(prim);
-                    }
+    fn row(&mut self, y: usize, pass: &Pass, prims: &[Primitive]) {
+        let mut bins = vec![Vec::new(); self.size[0] / 32];
+        for prim in prims {
+            let [l, t, r, b] = prim.bounds;
+            if y >= b || y + 32 <= t {
+                continue;
+            }
+            for (i, bin) in bins
+                .iter_mut()
+                .enumerate()
+                .take(r.div_ceil(32))
+                .skip(l / 32)
+            {
+                if prim.visible(i * 32, y, self.size) {
+                    bin.push(prim);
                 }
             }
-            for (i, bin) in bins.iter_mut().enumerate() {
-                let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
-                let (draws, volumes) = bin.split_at(mid);
-                groups::visit(draws, [i * 32, y], |draws| {
-                    for (k, prim) in draws.iter().enumerate() {
-                        let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
-                            draws.get(n).copied().filter(|p| {
-                                let (first, second) = if p.submission < prim.submission {
-                                    (*p, *prim)
-                                } else {
-                                    (*prim, *p)
-                                };
-                                second.t.continues_strip
-                                    && first.submission + 1 == second.submission
-                            })
-                        });
-                        self.draw(pass, prim, volumes, [i * 32, y], adjacent);
-                    }
-                });
-                bin.clear();
-            }
+        }
+        for (i, bin) in bins.iter_mut().enumerate() {
+            let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
+            let (draws, volumes) = bin.split_at(mid);
+            groups::visit(draws, [i * 32, y], |draws| {
+                for (k, prim) in draws.iter().enumerate() {
+                    let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
+                        draws.get(n).copied().filter(|p| {
+                            let (first, second) = if p.submission < prim.submission {
+                                (*p, *prim)
+                            } else {
+                                (*prim, *p)
+                            };
+                            second.t.continues_strip && first.submission + 1 == second.submission
+                        })
+                    });
+                    self.draw(pass, prim, volumes, [i * 32, y], adjacent);
+                }
+            });
         }
     }
     fn draw(
@@ -518,7 +519,7 @@ impl Render<'_> {
         ];
         for y in ty.max(t)..(ty + 32).min(b) {
             for x in tx.max(l)..(tx + 32).min(r) {
-                let pixel = y * self.target.width + x;
+                let pixel = (y - ty) * self.size[0] + x;
                 let (sx, sy) = (x as f32 + 0.5, y as f32 + 0.5);
                 let Some((weights, z)) = prim.sample(sx, sy) else {
                     continue;
@@ -549,6 +550,11 @@ impl Render<'_> {
                         attr.color = planes.color.each_ref().map(|p| p.at(x, y, 1.));
                     }
                 }
+                #[cfg(feature = "profile")]
+                {
+                    self.work[0] += 1;
+                    self.work[1] += u64::from(m.pcw & 8 != 0);
+                }
                 let mut src = self.shade(prim, second, attr, fragment_z, [x, y], adjacent);
                 if m.list == 4 {
                     if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
@@ -567,7 +573,7 @@ impl Render<'_> {
                 let dest = if tsp & 1 << 24 != 0 {
                     &mut self.secondary[pixel]
                 } else {
-                    &mut self.target.pixels[pixel]
+                    &mut self.pixels[pixel]
                 };
                 *dest = pack(blend(src, unpack(*dest), tsp));
                 if write {

@@ -474,3 +474,21 @@ fn pinned_register_and_pio_trace() {
     }
     assert_eq!(trace, include_str!("trace.txt"));
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_separates_sector_read_ahead_from_pio_consumption() {
+    let image = Image::new();
+    let mut d = image.gdi();
+    crate::profile::take();
+    packet(&mut d, &[0x31, 0x20, 0, 0xb0, 0x5e, 0, 0, 2]);
+    let counts = std::collections::BTreeMap::from(crate::profile::take());
+    assert_eq!(counts["dc.gdrom.ata_commands"], 1);
+    assert_eq!(counts["dc.gdrom.packets"], 1);
+    assert_eq!(counts["dc.media.sectors_read"], 2);
+    assert_eq!(counts["dc.gdrom.pio_words"], 0);
+    assert_eq!(data(&mut d, 8), [1; 8]);
+    let counts = std::collections::BTreeMap::from(crate::profile::take());
+    assert_eq!(counts["dc.media.sectors_read"], 0);
+    assert_eq!(counts["dc.gdrom.pio_words"], 4);
+}

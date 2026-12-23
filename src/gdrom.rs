@@ -245,6 +245,8 @@ impl Drive {
         self.finish();
     }
     fn ata(&mut self, command: u8) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GdromAtaCommands, 1);
         self.error &= !4;
         self.status &= DSC;
         if !matches!(self.sense[0], 0 | 6 | 11) {
@@ -337,6 +339,8 @@ impl Drive {
         if self.phase != Phase::Pio {
             return 0;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GdromPioWords, 1);
         let bytes = &self.buffer[self.pos..];
         let word = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or(0)]);
         self.pos += 2;
@@ -374,6 +378,8 @@ impl Drive {
         }
     }
     fn packet(&mut self, p: [u8; 12]) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GdromPackets, 1);
         let offset = p[2] as usize;
         let len = p[4] as usize;
         let allocation = u16::from_be_bytes([p[3], p[4]]) as usize;

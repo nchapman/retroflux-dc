@@ -50,10 +50,14 @@ impl Maple {
 
     /// Append a wire reply, or a timeout word if there is no responder.
     fn respond(&mut self, bus: u32, frame: &[u8]) -> bool {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::MapleCommands, 1);
         let [cmd, target, sender, _] = frame[..4].try_into().unwrap();
         let slot = (target & 0x3f).trailing_zeros();
         let out = &mut self.pending.bytes;
         if bus != 0 || (2..5).contains(&slot) {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::MapleTimeouts, 1);
             out.extend([0xff; 4]);
             return false;
         }

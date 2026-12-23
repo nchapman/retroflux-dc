@@ -134,7 +134,7 @@ impl Scene {
             let y = tile * 32 / target.width * 32;
             self.bins[tile * 4..][..4].copy_from_slice(&(offset as u32).to_le_bytes());
             for (i, prim) in prims.iter().enumerate() {
-                if prim.visible(x, y, target) {
+                if prim.visible(x, y, [target.width, target.height]) {
                     if offset > tiles + MAX_LINKS {
                         return None;
                     }

@@ -236,3 +236,16 @@ fn restore_rejects_impossible_clock_state() {
         );
     }
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_executed_arm_blocks_including_overshoot() {
+    let mut s = counter();
+    s.write(0x2c00, 1, 0);
+    crate::profile::take();
+    s.advance(TICK * 3, || [0; 2]);
+    let counts = std::collections::BTreeMap::from(crate::profile::take());
+    assert_eq!(counts["dc.arm7.blocks"], 65);
+    assert_eq!(counts["dc.arm7.cycles"], 65 * 24);
+    assert_eq!(counts["dc.aica.mixes"], 3);
+}

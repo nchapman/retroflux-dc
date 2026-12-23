@@ -51,6 +51,8 @@ impl Maple {
         let limit = addr + RAM_SIZE as u32;
         while addr < limit {
             let header = word(ram, addr)?;
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::MapleDescriptors, 1);
             addr += 4;
             let bus = (header >> 16) & 3;
             match (header >> 8) & 7 {
@@ -116,6 +118,8 @@ impl Maple {
             }
             ram[pos..pos + split].copy_from_slice(&data[..split]);
             ram[..data.len() - split].copy_from_slice(&data[split..]);
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::DmaMapleBytes, data.len() as u64);
         }
         self.abort_dma();
         overrun

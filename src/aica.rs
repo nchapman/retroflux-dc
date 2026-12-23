@@ -270,6 +270,11 @@ impl Aica {
                 self.write(reg, 4, word.into(), wave);
             }
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(
+            crate::profile::Counter::DmaAicaBytes,
+            u64::from(command & 0x7ffc),
+        );
         self.transferring = false;
         self.regs[DMA] &= !1;
         self.raise(16);
@@ -303,6 +308,8 @@ impl Aica {
     /// Run after the ARM budget for one tick. External input is stereo CD-DA.
     pub(crate) fn sample(&mut self, external: [i16; 2], wave: &mut [u8]) {
         check_wave(wave);
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::AicaMixes, 1);
         self.timers();
         let mut mix = [0; 2];
         self.effects.inputs.fill(0);

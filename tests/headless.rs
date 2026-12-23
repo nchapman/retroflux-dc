@@ -132,3 +132,68 @@ fn observed_step_reports_the_display_store_without_changing_output() {
 fn synthetic_core_rejects_files() {
     assert!(TestHost::<Core>::load(Content::Bytes(&[0])).is_err());
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_machine_work_on_the_executing_thread() {
+    use native_retroflux_dc::{Dreamcast, profile};
+
+    let mut dc = Dreamcast::from_program(&0x001b_u16.to_le_bytes()).unwrap(); // SLEEP
+    profile::take();
+    dc.run_cycles(448 * 32).unwrap();
+    std::thread::spawn(|| assert!(profile::take().iter().all(|(_, n)| *n == 0)))
+        .join()
+        .unwrap();
+    let rows = profile::take();
+    let counts: std::collections::BTreeMap<_, _> = rows.into_iter().collect();
+    assert_eq!(counts.len(), rows.len());
+    assert_eq!(counts["dc.system.slices"], 32);
+    assert_eq!(counts["dc.sh4.instructions"], 1);
+    assert_eq!(counts["dc.bus.reads"], 0); // Instruction fetch isn't a data read.
+    assert_eq!(counts["dc.bus.writes"], 0);
+    assert!(counts["dc.sh4.sleep_cycles"] > 0);
+    assert_eq!(counts["dc.aica.mixes"], 3);
+    assert_eq!(counts["dc.aica.mixes"], dc.drain_audio().count() as u64);
+    assert_eq!(counts["dc.aica.voice_steps"], 0);
+    assert_eq!(counts["dc.arm7.blocks"], 0);
+    assert_eq!(counts["dc.frames"], 0); // No SDK frame was submitted.
+    assert!(profile::take().iter().all(|(_, n)| *n == 0));
+}
+
+#[cfg(feature = "profile")]
+#[path = "probes/chd.rs"]
+mod chd;
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_sdk_frame_includes_boot_media_and_delivered_audio() {
+    use native_retroflux_dc::profile;
+    use retroflux_sdk::NativeSession;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("boot.chd");
+    std::fs::write(&path, chd::disc()).unwrap();
+    let session = NativeSession::<Core>::load_path(&path, &[], &[]).unwrap();
+    let mut host = TestHost::<Core>::from_session(
+        session,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    profile::take();
+    host.run_frames(1).unwrap();
+    let counts = std::collections::BTreeMap::from(profile::take());
+    assert_eq!(counts["dc.frames"], 1);
+    assert_eq!(counts["dc.sh4.cycles"], 3_343_424);
+    assert_eq!(counts["dc.aica.samples"], host.audio.samples().len() as u64);
+    assert_eq!(counts["dc.aica.mixes"], counts["dc.aica.samples"]);
+    assert!(counts["dc.bus.reads"] > 0);
+    assert!(counts["dc.bus.writes"] > 0);
+    assert!(counts["dc.reios.traps"] > 0);
+    assert!(counts["dc.media.sectors_read"] > counts["dc.media.hunks_decoded"]);
+    assert!(counts["dc.media.hunks_decoded"] > 0);
+    host.run_frames(1).unwrap();
+    let counts = std::collections::BTreeMap::from(profile::take());
+    assert_eq!(counts["dc.frames"], 1);
+    assert_eq!(counts["dc.media.sectors_read"], 0);
+}

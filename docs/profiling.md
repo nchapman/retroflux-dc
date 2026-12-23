@@ -1,0 +1,128 @@
+# Dreamcast work counters
+
+Use a separate `--features profile` build to explain **work**, not host
+cost. Time the same route in an uninstrumented release build. Check the
+replay digest and frame range before combining the passes. Never enable
+`profile` in a normal export. See [the ROM-free capture example](quality.md#profiling-without-release-overhead)
+for a two-pass capture and Lab report. The example exercises the bar, not
+the console. To exercise the actual SDK boot path with an original CHD:
+
+```sh
+cargo test --locked --features profile --test headless profile_sdk_frame
+```
+
+## Recorded gameplay
+
+Run on an otherwise idle host using a trusted disc and existing recording.
+Choose a **new** directory under the ignored `target/` tree. Start with a
+clean working tree for a revision suitable for sharing.
+
+```sh
+mise run profile -- "$DISC" "$RFR" target/drive-profile
+mise run lab -- profile explain --input target/drive-profile/capture.json \
+    --case ntsc/replay --first 4501 --frames 420 --counter dc.pvr.pixels
+```
+
+Open `index.html` locally. The example checks the disc identity, controller
+layout, input checksum and length, then makes three fresh power-on passes:
+
+1. An uninstrumented native release measures SDK steps with counting sinks.
+2. That build replays untimed with Lab's normalized output capture.
+3. A separate profile build collects work counters during the same untimed
+   verification. A mismatch discards the combined result.
+
+The pinned SDK's `bench::replay_digest` accepts only byte-backed or empty
+content. For CHD paths the `retroflux.dc.profile.v1` digest covers initial AV,
+every presentation (including skipped steps), PCM, current AV and configuration
+count, then serialized state, system RAM, battery and RTC. It is **not** the
+SDK benchmark digest. Compare only like captures. The named route covers
+the whole recording from frame one; the example supports 1–100,000 frames,
+subject to Lab's JSON size limits. Identity and timing series must match
+before merging. One trial is exploratory, not a paired performance verdict.
+
+Repeatable Rust output is a useful regression baseline even when an external
+renderer is unstable. It cannot establish reference parity. Keep frozen-suite
+verification separate. For old/new export diagnosis run Lab `diff` with the
+two release libraries, the same `--replay-input`, the complete `--frames`
+count and `--first-per-channel`. Do not use the candidate as the acceptance
+reference.
+
+## Capture boundary
+
+On the stepping thread, call `native_retroflux_dc::profile::take()` once to
+discard setup, verification and pre-roll. Then drain once after **each**
+measured SDK step. Append every `(name, count)` to its series, including
+zeros. `take()` returns a fixed array, resets only that thread and never
+alters a checkpoint. Two machines on one thread share the interval. Worker
+threads must return their work to the stepping thread before it drains.
+
+Lab reads **capture JSON**, not report JSON. For example, to inspect which
+frames moved data from the drive in a console capture:
+
+```sh
+mise run lab -- profile breakdown --input target/capture.json --counter dist.dma.bytes.gdrom
+```
+
+Keep captures private. Use one nonnegative safe integer per measured frame;
+omit unavailable series rather than fabricating zeros. A `dist.` group
+partitions events by its final name component. Don't add independent groups
+together or interpret a share of events as a share of frame time.
+
+## What counts
+
+[The registry](../src/profile.rs) defines names and order. The first two
+rows, `dist.bar.direction.{forward,reverse}`, count one direction per
+no-content step. Console steps don't enter either bucket.
+
+- `dc.frames`, `dc.sh4.cycles` and `dc.aica.samples` are recorded by the
+  SDK adapter after a field and audio submission, even without a new image.
+  Cycles include overshoot and sleep; samples are stereo pairs. Direct
+  `Dreamcast` execution records device work but not these three rows.
+- `dc.system.slices` counts 448-cycle scheduler advances. `dc.sh4.sleep_cycles`
+  counts cycles skipped while asleep. `dc.reios.traps` counts BIOS dispatches,
+  `dc.tmu.underflows` sampled timer underflows. `dc.mmu.utlb_lookups` includes
+  failed searches and instruction refills; `dc.mmu.itlb_fills` counts successful
+  fills only.
+- `dc.sh4.instructions` counts execution dispatches, including delay slots but
+  excluding folded branch trampolines. `dc.bus.{reads,writes}` counts board
+  data access attempts, including faults and BIOS accesses. A doubleword is
+  one access. Instruction fetches and direct DMA copies are excluded.
+- `dc.arm7.blocks` counts sound CPU block dispatches and `dc.arm7.cycles`
+  charges executed work including overshoot, not the nominal budget.
+  `dc.aica.mixes` counts generated stereo pairs before buffering. `voice_steps`
+  counts active slots rendered, `adpcm_decodes` individual predictor updates
+  including lookahead, and `dsp_steps` complete passes with a populated program.
+- `dc.maple.descriptors` counts parsed headers including control entries.
+  `commands` counts frames sent to the responder; `timeouts` is the subset
+  with no device. Submission and reply publication can fall in different frames.
+- `dc.gdrom.ata_commands` and `packets` count distinct protocol layers;
+  `pio_words` counts 16-bit data reads in the PIO phase. `cdda_sectors` counts
+  active playback sectors including silence substituted on read errors.
+  `dc.media.sectors_read` counts successful sector deliveries across BIOS,
+  packets and audio, including read-ahead. `dc.media.hunks_decoded` counts
+  successful CHD cache fills, not hits or physical disk reads.
+- `dist.dma.bytes.*` counts transferred payload bytes by engine: `manual`
+  (SH-4), `channel2` (texture or TA), `sort` (linked TA packets), `pvr`,
+  `sound` (G2), `aica_internal` (including clears), `gdrom` (drive DMA to
+  RAM) and `maple_reply` (published replies including timeout words).
+  Count bytes when copied, not at interrupt delivery. Exclude rejected bytes,
+  descriptors, Maple requests, PIO and BIOS copies. Each transfer counts once,
+  not once per endpoint.
+- `dc.pvr.triangles`, `dc.pvr.pixels` and `dc.pvr.samples` describe software
+  rasterization: prepared triangles, fragments reaching shading, and the
+  textured subset. These aren't unique displayed pixels or individual filter
+  taps. Hardware passes bypass these counts.
+
+## Adding hooks
+
+Register one variant and stable name in `src/profile.rs`. Gate the hook,
+including any extra arithmetic or storage, at the actual work site:
+
+```rust
+#[cfg(feature = "profile")]
+crate::profile::add(crate::profile::Counter::CpuInstructions, 1);
+```
+
+`add` takes a `u64` amount. Prefer an existing batch length where it measures
+completed work exactly. Do not infer work from a requested transfer length
+when it can abort partway through.

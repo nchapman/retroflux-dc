@@ -111,6 +111,8 @@ impl Cache {
             if written != self.data.len() {
                 return Err(invalid("short CHD hunk"));
             }
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::MediaHunksDecoded, 1);
             self.index = Some(index);
         }
         let offset = (frame % per_hunk) as usize * FRAME;
@@ -443,6 +445,8 @@ impl Disc {
             _ => return Err(invalid("unsupported sector conversion")),
         };
         out.copy_from_slice(&storage[start..start + out.len()]);
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::MediaSectorsRead, 1);
         Ok(())
     }
 }

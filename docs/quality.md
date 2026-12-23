@@ -106,6 +106,7 @@ at boundary cases. A matching digest is not a hardware correctness test.
 
 ## Profiling without release overhead
 
+For a recorded CHD route, use [the gameplay profile task](profiling.md).
 The [synthetic profile example](../examples/profile.rs) uses separate
 release builds to time steps and count work. Generate a capture with no ROM:
 

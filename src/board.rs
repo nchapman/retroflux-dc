@@ -256,8 +256,38 @@ impl Board {
         }
     }
 
+    // P1 and P2 bypass translation even with AT set. Ordinary P0 accesses
+    // bypass it only with AT clear; leave on-chip RAM, queues, faults and
+    // translated pages to the MMU, including all exception bookkeeping.
+    #[inline]
+    fn direct_mapping(&self, addr: u32) -> bool {
+        match addr >> 29 {
+            4 | 5 => self.mmu.privileged,
+            0..=3 => addr < 0x7c00_0000 && self.mmu.read(0x10) & 1 == 0,
+            _ => false,
+        }
+    }
+
+    fn ram_opcode(&self, phys: u32) -> u16 {
+        debug_assert_eq!(phys & 1, 0);
+        let words = self.ram.as_chunks::<2>().0;
+        u16::from_le_bytes(words[(phys as usize & 0xff_ffff) >> 1])
+    }
+
+    #[inline]
+    fn map_data(&mut self, addr: u32, size: usize, access: Access) -> Result<(u32, u32), Fault> {
+        if addr as usize & (size - 1) == 0 && self.direct_mapping(addr) {
+            return Ok((addr & 0x1fff_ffff, 8));
+        }
+        self.mmu.translate(addr, size, access)
+    }
+
     fn read(&mut self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
-        let mapped = self.mmu.translate(addr, size, access)?;
+        let mapped = if access == Access::Read {
+            self.map_data(addr, size, access)?
+        } else {
+            self.mmu.translate(addr, size, access)?
+        };
         Ok(self.read_mapped(addr, size, access, mapped))
     }
     fn read_mapped(
@@ -268,13 +298,12 @@ impl Board {
         (phys, policy): (u32, u32),
     ) -> u32 {
         if let Some(index) = self.caches.index(self.mmu.ccr(), addr, policy, access) {
-            self.fill(index, phys);
-            return self.caches.read(index, phys, size);
+            return self.read_cached(index, phys, size);
         }
         self.load(phys, size)
     }
     fn write(&mut self, addr: u32, size: usize, value: u32) -> Result<(), Fault> {
-        let mapped = self.mmu.translate(addr, size, Access::Write)?;
+        let mapped = self.map_data(addr, size, Access::Write)?;
         self.write_mapped(addr, size, value, mapped)
     }
     fn write_mapped(
@@ -322,18 +351,26 @@ fn put(mem: &mut [u8], i: usize, size: usize, value: u32) {
 
 impl Bus for Board {
     fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusReads, 1);
         Ok(self.read(addr, 1, Access::Read)? as u8)
     }
     fn read16(&mut self, addr: u32) -> Result<u16, Fault> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusReads, 1);
         Ok(self.read(addr, 2, Access::Read)? as u16)
     }
     fn read32(&mut self, addr: u32) -> Result<u32, Fault> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusReads, 1);
         self.read(addr, 4, Access::Read)
     }
     // An SH-4 doubleword performs one translation, followed by two bus
     // beats. Check each beat against its own cache line and device bank.
     fn read64(&mut self, addr: u32) -> Result<u64, Fault> {
-        let (phys, policy) = self.mmu.translate(addr, 4, Access::Read)?;
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusReads, 1);
+        let (phys, policy) = self.map_data(addr, 4, Access::Read)?;
         let lo = self.read_mapped(addr, 4, Access::Read, (phys, policy));
         let hi = self.read_mapped(
             addr.wrapping_add(4),
@@ -344,7 +381,9 @@ impl Bus for Board {
         Ok(u64::from(lo) | (u64::from(hi) << 32))
     }
     fn write64(&mut self, addr: u32, value: u64) -> Result<(), Fault> {
-        let (phys, policy) = self.mmu.translate(addr, 4, Access::Write)?;
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusWrites, 1);
+        let (phys, policy) = self.map_data(addr, 4, Access::Write)?;
         self.write_mapped(addr, 4, value as u32, (phys, policy))?;
         self.write_mapped(
             addr.wrapping_add(4),
@@ -354,12 +393,18 @@ impl Bus for Board {
         )
     }
     fn write8(&mut self, addr: u32, value: u8) -> Result<(), Fault> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusWrites, 1);
         self.write(addr, 1, value.into())
     }
     fn write16(&mut self, addr: u32, value: u16) -> Result<(), Fault> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusWrites, 1);
         self.write(addr, 2, value.into())
     }
     fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusWrites, 1);
         self.write(addr, 4, value)
     }
     fn peek_code(&self, addr: u32) -> Option<u16> {
@@ -377,25 +422,19 @@ impl Bus for Board {
         {
             return Some(self.caches.read(index, phys, 2) as u16);
         }
-        Some(get(&self.ram, phys as usize & 0xff_ffff, 2) as u16)
+        Some(self.ram_opcode(phys))
     }
+    #[inline]
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
         // Direct RAM needs neither TLB bookkeeping nor device dispatch.
         // Recheck every fetch: the previous instruction may
         // have changed CCR, MMUCR or privilege, including in a delay slot.
         let phys = addr & 0x1fff_ffff;
-        if phys & 0x1c00_0001 == 0x0c00_0000
-            && match addr >> 29 {
-                0..=3 => self.mmu.read(0x10) & 1 == 0,
-                4 | 5 => self.mmu.privileged,
-                _ => false,
-            }
-        {
+        if phys & 0x1c00_0001 == 0x0c00_0000 && self.direct_mapping(addr) {
             if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch) {
-                self.fill(index, phys);
-                return Ok(self.caches.read(index, phys, 2) as u16);
+                return Ok(self.read_cached(index, phys, 2) as u16);
             }
-            return Ok(get(&self.ram, phys as usize & 0xff_ffff, 2) as u16);
+            return Ok(self.ram_opcode(phys));
         }
         Ok(self.read(addr, 2, Access::Fetch)? as u16)
     }
@@ -436,5 +475,38 @@ impl Bus for Board {
             _ => return Err(Fault::Illegal),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    #[test]
+    fn direct_data_translation_matches_mmu_on_segment_and_alignment_boundaries() {
+        let mut board = Board::default();
+        for privileged in [true, false] {
+            board.mmu.privileged = privileged;
+            for at in [0, 1] {
+                board.mmu.write(0x10, at);
+                for area in 0..8 {
+                    for offset in [0, 1, 2, 0x0c00_0000, 0x1bff_fffc, 0x1c00_0000, 0x1fff_fffc] {
+                        let addr = area << 29 | offset;
+                        for size in [1, 2, 4] {
+                            for access in [Access::Read, Access::Write] {
+                                let mut reference = board.mmu.clone();
+                                assert_eq!(
+                                    board.map_data(addr, size, access),
+                                    reference.translate(addr, size, access)
+                                );
+                                for reg in [0, 12, 16] {
+                                    assert_eq!(board.mmu.read(reg), reference.read(reg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

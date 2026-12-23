@@ -690,3 +690,19 @@ fn doubleword_translation_increments_urc_once_per_instruction() {
     assert_eq!(b.read32(CCN + 16).unwrap(), 0x801);
     assert_eq!(b.read32(RAM + 8).unwrap(), 0xaabb_ccdd);
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_only_dma_beats_before_an_address_error() {
+    let mut b = Board::default();
+    b.write32(DMA, RAM).unwrap();
+    b.write32(DMA + 4, 0x0fff_fffc).unwrap();
+    b.write32(DMA + 8, 2).unwrap();
+    b.write32(DMA + 0x40, 1).unwrap();
+    crate::profile::take();
+    b.write32(DMA + 12, 0x5435).unwrap();
+    assert_eq!(b.read32(DMA + 8).unwrap(), 1);
+    let counts = std::collections::BTreeMap::from(crate::profile::take());
+    assert_eq!(counts["dist.dma.bytes.manual"], 4);
+    assert_eq!(counts["dist.dma.bytes.channel2"], 0);
+}

@@ -125,6 +125,8 @@ impl Drive {
                 ram[offset..offset + size].copy_from_slice(&self.buffer[self.pos..self.pos + size]);
                 self.pos += size;
                 self.dma.addr += size as u32;
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::DmaGdromBytes, size as u64);
                 self.dma.done += size as u32;
                 budget -= size;
             }

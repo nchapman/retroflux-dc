@@ -135,7 +135,10 @@ impl Dreamcast {
             let pc = self.cpu.pc;
             let elapsed =
                 if self.cpu.sleeping {
-                    self.requested.min(self.next_slice) - self.ticks
+                    let idle = self.requested.min(self.next_slice) - self.ticks;
+                    #[cfg(feature = "profile")]
+                    crate::profile::add(crate::profile::Counter::CpuSleepCycles, idle);
+                    idle
                 } else {
                     u64::from(self.cpu.step_decoded(&mut self.board).map_err(|fault| {
                         format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks)
@@ -148,6 +151,8 @@ impl Dreamcast {
             if self.ticks >= self.next_slice {
                 // SPG_LOAD, SPG_CONTROL and the pixel divider can restart
                 // the field mid-step. Observe the final mode of each slice.
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::SystemSlices, 1);
                 let field_end = self.board.advance_slice(SLICE as u32);
                 self.board
                     .clock_bios(SLICE as u32)

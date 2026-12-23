@@ -1,4 +1,6 @@
 //! Ratio-one SH-4 issue timing. See docs/sh4-timing.md for scope and provenance.
+//! Dispatch reference: Flycast 6c97987, core/hw/sh4/interpr/sh4_interpreter.cpp
+//! and sh4_opcode_list.cpp (flyinghead and contributors, GPL v2).
 
 mod observations;
 
@@ -7,10 +9,55 @@ use observations::{CLASSES, PAGES, WORDS};
 const CONTROL: u8 = 0;
 const MOVE: u8 = 1;
 
-fn class(op: u16) -> usize {
-    let word = usize::from(op);
-    let page = usize::from(PAGES[word / 64]);
-    usize::from(WORDS[page * 64 + word % 64])
+const fn class(op: u16) -> u8 {
+    let word = op as usize;
+    let page = PAGES[word / 64] as usize;
+    WORDS[page * 64 + word % 64]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Handler {
+    Alu,
+    Transfer,
+    Control,
+    Fpu,
+}
+
+#[derive(Clone, Copy)]
+struct Decode {
+    timing: u8,
+    handler: Handler,
+}
+
+// Like Flycast's OpPtr/OpDesc, key dispatch and timing by the fetched word,
+// not the PC. Use the checked decoders to build both bytes at compile time;
+// reserved words still go through the FPU or control illegal-opcode paths.
+static DECODE: [Decode; 65536] = {
+    let mut table = [Decode {
+        timing: 0,
+        handler: Handler::Control,
+    }; 65536];
+    let mut i = 0;
+    while i < table.len() {
+        let op = i as u16;
+        let timing = class(op);
+        let handler = if op >= 0xf000 {
+            Handler::Fpu
+        } else if super::Cpu::alu_name(op).is_some() {
+            Handler::Alu
+        } else if super::Cpu::transfer_name(op).is_some() {
+            Handler::Transfer
+        } else {
+            Handler::Control
+        };
+        table[i] = Decode { timing, handler };
+        i += 1;
+    }
+    table
+};
+
+pub(super) fn handler(op: u16) -> Handler {
+    DECODE[usize::from(op)].handler
 }
 
 #[cfg(test)]
@@ -41,7 +88,8 @@ impl Timing {
 
     /// Charge a completed instruction. A paired instruction can cost zero.
     pub(super) fn charge(&mut self, op: u16) -> u32 {
-        let (issue, unit, memory) = CLASSES[class(op)];
+        let timing = DECODE[usize::from(op)].timing;
+        let (issue, unit, memory) = CLASSES[usize::from(timing)];
         let paired = self.pending_unit != CONTROL
             && unit != CONTROL
             && (unit == MOVE || unit != self.pending_unit);

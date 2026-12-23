@@ -69,6 +69,8 @@ impl Board {
         result
     }
     pub(super) fn dispatch_bios(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BiosTraps, 1);
         self.with_bios(|bios, bus| bios.trap(cpu, bus))
     }
     pub(crate) fn clock_bios(&mut self, cycles: u32) -> Result<(), Fault> {

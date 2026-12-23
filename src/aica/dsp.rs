@@ -109,6 +109,8 @@ impl Effects {
         if self.populated == 0 {
             return;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::AicaDspSteps, 1);
         let mut pipe = Pipeline::default();
         for pc in 0..128 {
             let start = 0x3400 / 2 + 8 * pc;

@@ -115,6 +115,8 @@ impl Sound {
         while (elapsed < budget || (BLOCK && elapsed == budget)) && !bus.aica.arm_reset() {
             let fiq = bus.aica.fiq();
             let cost = if BLOCK {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::ArmBlocks, 1);
                 self.arm.run_block(&mut bus, fiq)
             } else {
                 self.arm.step(&mut bus, fiq)
@@ -127,6 +129,8 @@ impl Sound {
                 budget = budget.max(elapsed + if BLOCK { cost } else { 6 } + 50);
                 bus.signalled = false;
             }
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::ArmCycles, cost.into());
             elapsed += cost;
         }
         self.overshoot = elapsed.saturating_sub(budget);

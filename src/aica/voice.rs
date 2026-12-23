@@ -39,6 +39,8 @@ impl Default for Predictor {
 
 impl Predictor {
     fn decode(mut self, code: u8) -> Self {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::AicaAdpcmDecodes, 1);
         let magnitude = i32::from(code & 7);
         let delta = ((self.width * (2 * magnitude + 1)) >> 3).min(32767);
         self.value = (self.value + if code & 8 == 0 { delta } else { -delta }).clamp(-32768, 32767);
@@ -148,6 +150,8 @@ impl Voice {
         if !self.active {
             return;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::AicaVoiceSteps, 1);
         let a = (self.current * (1024 - self.fraction)) >> 10;
         let b = (self.next * self.fraction) >> 10;
         let sample = i64::from(self.filter.apply((a + b) << 4, r));

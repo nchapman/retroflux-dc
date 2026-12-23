@@ -76,6 +76,8 @@ impl Board {
                     let value = self.load(from + offset, width);
                     self.store(to + offset, width, value);
                 }
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::DmaManualBytes, size.into());
                 src = step(src, ctrl >> 12, size);
                 dst = step(dst, ctrl >> 14, size);
             }
@@ -159,6 +161,8 @@ impl Board {
         } else {
             self.submit_ta(dst, src, length as usize);
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::DmaChannel2Bytes, length.into());
         self.chip.dma[11] |= COMPLETE;
         self.chip.dma[10] = 0;
         self.holly.set(0x6804, 0);
@@ -210,6 +214,8 @@ impl Board {
             }
             budget -= count.max(1);
             self.submit_ta(0x1000_0000, src, count * 32);
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::DmaSortBytes, (count * 32) as u64);
             link = next;
         }
         self.holly.set(0x6810, table.wrapping_add(32));
@@ -221,12 +227,20 @@ impl Board {
         if self.holly.reg(base + 12) != 0 {
             std::mem::swap(&mut src, &mut dst);
         }
+        #[cfg(feature = "profile")]
+        let channel = if base == 0x7c00 {
+            crate::profile::Counter::DmaPvrBytes
+        } else {
+            crate::profile::Counter::DmaSoundBytes
+        };
         for i in (0..length).step_by(4) {
             if !memory(src + i) || !memory(dst + i) {
                 return false;
             }
             let value = self.load(src + i, 4);
             self.store(dst + i, 4, value);
+            #[cfg(feature = "profile")]
+            crate::profile::add(channel, 4);
         }
         true
     }

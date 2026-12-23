@@ -13,7 +13,7 @@ mod timing;
 mod transfer;
 
 use control::Flow;
-use timing::Timing;
+use timing::{Handler, Timing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -188,14 +188,24 @@ impl Cpu {
         Ok(op)
     }
 
+    #[inline(always)]
     fn execute(&mut self, bus: &mut impl Bus, op: u16) -> Result<Flow, Fault> {
-        if op >= 0xf000 {
-            if self.sr & 0x8000 != 0 && Self::fpu_name(op).is_some() {
-                return Err(Fault::Disabled);
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuInstructions, 1);
+        match timing::handler(op) {
+            Handler::Alu => {
+                self.alu(op);
             }
-            self.fpu(op, bus)?;
-        } else if !self.alu(op) && !self.transfer(op, bus)? {
-            return self.control(op, bus);
+            Handler::Transfer => {
+                self.transfer(op, bus)?;
+            }
+            Handler::Control => return self.control(op, bus),
+            Handler::Fpu => {
+                if self.sr & 0x8000 != 0 && Self::fpu_name(op).is_some() {
+                    return Err(Fault::Disabled);
+                }
+                self.fpu(op, bus)?;
+            }
         }
         Ok(Flow::Next)
     }

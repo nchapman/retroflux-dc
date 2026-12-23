@@ -27,13 +27,13 @@ impl Primitive<'_> {
         let height = if mip { width } else { (8 << (tsp & 7)) as f32 };
         let size = [width, height];
         let [a, b, c] = self.points;
-        let [u, v, w] = self.t.v;
+        let [u, v, w] = &self.t.v;
         // Derivatives of projected UV relative to this sample, normalized
         // by its depth. The last component is the relative change in depth.
         let [dx, dy] = [[c.y - a.y, a.y - b.y], [a.x - c.x, b.x - a.x]].map(|[s, t]| {
             let slope = |p, q, r| ((q - p) * s + (r - p) * t) / (self.area * z);
             let [du, dv] = [0, 1].map(|i| {
-                let relative = |p: Vertex| (p.attr[index].uv[i] - uv[i]) * p.z;
+                let relative = |p: &Vertex| (p.attr[index].uv[i] - uv[i]) * p.z;
                 size[i] * slope(relative(u), relative(v), relative(w))
             });
             [du, dv, slope(u.z, v.z, w.z)]
@@ -75,16 +75,21 @@ impl Primitive<'_> {
         adjacent: [Option<&Primitive>; 2],
     ) -> Option<[[f32; 2]; 3]> {
         let [x, y] = pixel.map(|n| (n & !1) as f32 + 0.5);
-        let mut shared = false;
-        let mut at = |x, y| {
+        // Interior quads need no helper-lane interpolation. Check coverage
+        // first, before evaluating four complete projected UVs.
+        if self.covers(x, y)
+            && self.covers(x + 1., y)
+            && self.covers(x, y + 1.)
+            && self.covers(x + 1., y + 1.)
+        {
+            return None;
+        }
+        let at = |x, y| {
             let sample = |p: &Primitive| {
                 let (weights, depth) = p.sample(x, y)?;
                 Some(p.interpolate(index, weights, depth).uv)
             };
-            sample(self).or_else(|| {
-                shared = true;
-                adjacent.into_iter().flatten().find_map(sample)
-            })
+            sample(self).or_else(|| adjacent.into_iter().flatten().find_map(sample))
         };
         let (a, b, c, d) = (
             at(x, y)?,
@@ -92,7 +97,7 @@ impl Primitive<'_> {
             at(x, y + 1.)?,
             at(x + 1., y + 1.)?,
         );
-        shared.then(|| [b, c, d].map(|corner| [0, 1].map(|i| (corner[i] - a[i]) * size[i])))
+        Some([b, c, d].map(|corner| [0, 1].map(|i| (corner[i] - a[i]) * size[i])))
     }
 }
 

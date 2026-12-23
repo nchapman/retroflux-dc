@@ -425,3 +425,17 @@ fn snapshot_rejects_invalid_prescaler_and_oversized_or_truncated_audio() {
             .is_err()
     );
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_active_voices_and_populated_dsp_only() {
+    let mut r = timed_voice(256, 8);
+    crate::profile::take();
+    r.render(8);
+    r.set(0x3404, 0xb180);
+    r.render(4);
+    let counts = std::collections::BTreeMap::from(crate::profile::take());
+    assert_eq!(counts["dc.aica.voice_steps"], 12);
+    assert_eq!(counts["dc.aica.dsp_steps"], 4);
+    assert!(counts["dc.aica.adpcm_decodes"] > 0);
+}

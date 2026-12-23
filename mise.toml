@@ -19,6 +19,11 @@ description = "Build the native core and libretro candidate in target/release"
 depends = ["lock"]
 run = "cargo build --release --locked --workspace"
 
+[tasks.profile]
+description = "Capture verified native timings and work counters: CHD RFR NEW_DIRECTORY"
+depends = ["lock"]
+run = "sh tools/profile-replay.sh"
+
 [tasks."bench:suite"]
 description = "Build and time one frozen suite; pass --suite NAME after --"
 depends = ["build:export"]

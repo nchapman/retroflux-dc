@@ -179,6 +179,8 @@ impl Mmu {
 
     fn lookup(&mut self, addr: u32, write: bool) -> Result<Entry, Fault> {
         let control = self.registers[MMUCR];
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::UtlbLookups, 1);
         let next = ((control >> 10) + 1) & 63;
         let boundary = (control >> 18) & 63;
         self.registers[MMUCR] = (control & !0xfc00) | if next == boundary { 0 } else { next << 10 };
@@ -212,6 +214,8 @@ impl Mmu {
                 .find(|&i| (age ^ NEWEST[i]) & PAIRS[i] == PAIRS[i])
                 .unwrap_or(0);
             self.instruction[slot] = self.lookup(addr, false)?;
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::ItlbFills, 1);
             slot
         };
         let age = (age & !PAIRS[index]) | NEWEST[index];

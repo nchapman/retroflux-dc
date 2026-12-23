@@ -158,6 +158,8 @@ impl OnChip {
             if ticks <= timer[1] {
                 timer[1] -= ticks;
             } else {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::TimerUnderflows, 1);
                 timer[2] |= 0x100;
                 // Flycast reloads at the sampling deadline and folds in
                 // the negative count. A late callback clamps at zero rather

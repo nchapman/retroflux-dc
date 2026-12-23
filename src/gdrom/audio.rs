@@ -177,6 +177,8 @@ impl Drive {
             for (sample, pair) in samples.iter_mut().zip(raw.as_chunks::<2>().0) {
                 *sample = i16::from_le_bytes(*pair);
             }
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GdromCddaSectors, 1);
             self.audio.current += 1;
             if self.audio.current < self.audio.end {
                 return;

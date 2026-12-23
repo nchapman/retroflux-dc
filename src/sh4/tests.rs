@@ -16,6 +16,16 @@ fn every_word_has_exactly_the_expected_dispatch() {
             Cpu::fpu_name(op).is_some(),
             control,
         ];
+        let selected = match timing::handler(op) {
+            Handler::Alu => 0,
+            Handler::Transfer => 1,
+            Handler::Fpu => 2,
+            Handler::Control => 3,
+        };
+        assert_eq!(claims[selected], timing::defined(op), "{op:04x}");
+        if !timing::defined(op) {
+            assert_eq!(cpu.execute(&mut bus, op), Err(Fault::Illegal), "{op:04x}");
+        }
         assert_eq!(
             claims.into_iter().filter(|v| *v).count(),
             usize::from(super::timing::defined(op)),
@@ -42,6 +52,27 @@ fn program_at(pc: u32, words: &[u16]) -> (Cpu, Board) {
 }
 
 const CODE: u32 = START + 0x10000;
+
+#[test]
+fn dispatch_and_timing_follow_the_cached_word_until_invalidation() {
+    let (mut cpu, mut board) = program_at(CODE, &[0xe201]); // MOV #1,R2
+    cpu.r[0] = CODE + 32;
+    board.write32(cpu.r[0], 42).unwrap();
+    board.write32(0xff00_001c, 0x100).unwrap();
+    assert_eq!(cpu.step_decoded(&mut board), Ok(1));
+    assert_eq!(cpu.r[2], 1);
+
+    board.write16(CODE | 0x2000_0000, 0x6202).unwrap(); // MOV.L @R0,R2 via P2
+    cpu.pc = CODE;
+    cpu.r[2] = 0;
+    assert_eq!(cpu.step_decoded(&mut board), Ok(1));
+    assert_eq!(cpu.r[2], 1);
+
+    board.write32(0xff00_001c, 0x900).unwrap();
+    cpu.pc = CODE;
+    assert_eq!(cpu.step_decoded(&mut board), Ok(2));
+    assert_eq!(cpu.r[2], 42);
+}
 
 #[test]
 fn decoded_conditionals_charge_the_folded_exit_on_both_paths() {

@@ -102,12 +102,21 @@ impl Board {
         }
     }
     #[inline]
-    pub(super) fn fill(&mut self, index: usize, phys: u32) {
-        if !self.caches.hit(index, phys) {
-            self.refill(index, phys);
+    pub(super) fn read_cached(&mut self, index: usize, phys: u32, size: usize) -> u32 {
+        get(self.fill(index, phys), (phys & 31) as usize, size)
+    }
+    // Return the line we just checked so hits need no second lookup. Keep
+    // eviction and device dispatch out of the instruction fetch hot path.
+    #[inline]
+    pub(super) fn fill(&mut self, index: usize, phys: u32) -> &[u8; 32] {
+        if self.caches.hit(index, phys) {
+            &self.caches.0[index].data
+        } else {
+            self.refill(index, phys)
         }
     }
-    fn refill(&mut self, index: usize, phys: u32) {
+    #[inline(never)]
+    fn refill(&mut self, index: usize, phys: u32) -> &[u8; 32] {
         self.write_back(index);
         let mut line = Line {
             address: (phys & TAG) | VALID,
@@ -124,6 +133,7 @@ impl Board {
             }
         }
         self.caches.0[index] = line;
+        &self.caches.0[index].data
     }
     pub(super) fn prefetch(&mut self, addr: u32) {
         // A speculative miss must not set TEA or disturb the exception VPN.
