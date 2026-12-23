@@ -38,6 +38,33 @@ fn program(words: &[u16]) -> (Cpu, Board) {
 }
 
 #[test]
+fn decoder_block_cycles_match_the_pinned_counter() {
+    let mut cpu = Cpu::default();
+    let mut board = Board::default();
+    for row in include_str!("../../tools/sh4-probe/blocks.txt").lines() {
+        let (words, cycles) = row.split_once(" cycles=").unwrap();
+        let mut end = START;
+        for word in words.split_whitespace() {
+            board
+                .write16(end, u16::from_str_radix(word, 16).unwrap())
+                .unwrap();
+            end += 2;
+        }
+        cpu.pc = START;
+        cpu.r[1] = START;
+        cpu.sr &= !1;
+        let mut cost = 0;
+        loop {
+            cost += cpu.step_decoded(&mut board).unwrap();
+            if !(START..end).contains(&cpu.pc) || cpu.pc == START {
+                break;
+            }
+        }
+        assert_eq!(cost, cycles.parse::<u32>().unwrap(), "{row}");
+    }
+}
+
+#[test]
 fn call_latches_target_and_publishes_link_after_slot() {
     let (mut cpu, mut board) = program(&[0x410b, 0x012a, 0x0009, 0x000b, 0x7201]);
     cpu.r[1] = START + 6;

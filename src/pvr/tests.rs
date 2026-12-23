@@ -48,6 +48,14 @@ fn reset_masks_and_command_ports() {
     }
 }
 #[test]
+fn ntsc_field_rates_match_libretro_av_reports() {
+    let (mut p, mut v) = setup();
+    assert_eq!(p.field_rate().to_bits(), 59.82662841352046_f64.to_bits());
+    regs(&mut p, &mut v, &[(0xd8, 0x20c0359), (0xd0, 0x150)]);
+    assert_eq!(p.field_rate().to_bits(), 59.94529991382863_f64.to_bits());
+}
+
+#[test]
 fn scanline_status_latches_only_at_scheduled_spg_callbacks() {
     let (mut p, mut v) = setup();
     let line = p.line_cycles();
@@ -60,6 +68,22 @@ fn scanline_status_latches_only_at_scheduled_spg_callbacks() {
     p.write(0xc8, 0x2000, &mut v);
     assert_eq!(p.advance(line, &mut v), 32);
     assert_eq!(p.read(0x10c), 22);
+}
+
+#[test]
+fn hblank_reprogramming_replaces_the_pending_callback_deadline() {
+    let (mut p, mut v) = setup();
+    let period = p.line_cycles();
+    p.advance(5 * period + 777, &mut v);
+    assert_eq!(p.read(0x10c), 1);
+    // An unchanged write must not disrupt the old timebase.
+    p.write(0xc8, p.read(0xc8), &mut v);
+    assert_eq!(p.cycles_to_field_end(), 258 * period - 777);
+    // The new line-3 comparison starts at the write, from latched line 1.
+    p.write(0xc8, 3, &mut v);
+    assert_eq!(p.advance(2 * period - 1, &mut v), 0);
+    assert_eq!(p.advance(1, &mut v), 32);
+    assert_eq!(p.read(0x10c), 3);
 }
 
 #[test]
@@ -376,6 +400,36 @@ fn render_deadline_latches_target_and_restore() {
     assert_eq!(word(&v, 0x30000), 0);
     assert_eq!(copy, v);
     assert_eq!(p.advance(1, &mut v), 0);
+}
+
+#[test]
+fn video_origin_shifts_the_picture_without_wrapping_or_mutating_vram() {
+    let (mut p, mut v) = setup();
+    // NTSC composite, 4x4 C888, shift left one and down two.
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0x44, 13),
+            (0xe8, 0),
+            (0x40, 0xabcdef),
+            (0xec, 0xa3),
+            (0xf0, 0x13),
+            (0x5c, 0x100c03),
+        ],
+    );
+    for i in 0..16 {
+        write_word(&mut v, i * 4, i as u32 + 1);
+    }
+    p.framebuffer_write(0);
+    p.advance(p.cycles_to_field_end(), &mut v);
+    let picture = p.image().unwrap();
+    assert_eq!(
+        &picture.pixels[8..12],
+        &[0xff000002, 0xff000003, 0xff000004, 0xffabcdef]
+    );
+    assert_eq!(picture.pixels[0], 0xffabcdef);
+    assert_eq!(word(&v, 0), 1);
 }
 
 #[test]

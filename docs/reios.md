@@ -34,8 +34,9 @@ ISO root, and enters **guest code** at `ac008300`. The game is loaded at
   Pause, stop and seek affect the next fetch, not already buffered samples.
   BIOS play accepts a 32-bit repeat count; packet play takes four bits. Exactly
   15 loops indefinitely. The BIOS and packet data cursors remain separate when
-  playback is inactive. State version 2 saves the transport once, along with the
-  board's partial PCM buffer and cursor; version 1 states are incompatible.
+  playback is inactive. State saves the transport once, along with the board's
+  partial PCM buffer and cursor. Version 3 adds decoder timing and presentation
+  buffers and rejects older states.
 - System, font, flash, both GD vectors and misc use the CPU bus. Flash is the
   board's NOR, not a second backing store. Boot reads factory data and the
   newest allocated, CRC-valid system settings record. SYSINFO_INIT clears the

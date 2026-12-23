@@ -3,13 +3,90 @@ use super::{Pvr, narrow, word};
 mod state;
 
 /// Native active picture, top row first, opaque 0xffRRGGBB.
+#[derive(Clone, Default)]
 pub(crate) struct Scanout {
+    pub(crate) rate: f64,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Vec<u32>,
 }
 
 impl Pvr {
+    // transform_matrix.cpp getVideoShift and gles/postprocess.cpp.
+    // Unit scale at 480 lines, 100% stretch. The display origin belongs to
+    // presentation, not guest addressing or feedback from VRAM.
+    pub(super) fn position(&self, mut frame: Scanout) -> Option<Scanout> {
+        // retro_resize_renderer ignores transient unprogrammed dimensions.
+        if frame.width < 4 || frame.height < 4 {
+            return None;
+        }
+        let load = self.read(0xd8);
+        let vga = self.read(0x44) & (1 << 23) != 0;
+        let origin = |addr, center| (self.read(addr) & 1023) as i32 - center;
+        let x = match load & 1023 {
+            857 => origin(0xec, if vga { 0xa8 } else { 0xa4 }),
+            863 => origin(0xec, 0xae),
+            _ => 0,
+        };
+        let y = match (load >> 16) & 1023 {
+            524 => origin(0xf0, if vga { 0x28 } else { 0x12 }),
+            262 => origin(0xf0, 0x11),
+            624 => origin(0xf0, 0x2d),
+            312 => origin(0xf0, 0x2e),
+            _ => 0,
+        };
+        let border = 0xff000000 | self.read(0x40);
+        shift(&mut frame.pixels, y * frame.width as i32, border);
+        if x != 0 {
+            for row in frame.pixels.chunks_exact_mut(frame.width) {
+                shift(row, x, border);
+            }
+        }
+        Some(frame)
+    }
+
+    pub(super) fn swap_display(&mut self, address: u32) {
+        if self.display.write_address == Some(address)
+            && let Some(frame) = self.display.queued.take()
+        {
+            self.display.image = Some(frame);
+        }
+    }
+
+    // The default libretro renderer presents the full-color TA output, not
+    // the packed, potentially interlaced framebuffer used for CPU readback.
+    pub(super) fn queue_display(&mut self, target: &Surface) {
+        if target.is_texture() {
+            return;
+        }
+        let ctrl = self.read(0x44);
+        let interlaced = self.read(0xd0) & 16 != 0;
+        let mut limit = if !interlaced && ctrl & (1 << 23) == 0 {
+            240
+        } else {
+            480
+        };
+        let scale = (self.read(0xf4) & 0xffff) as usize;
+        if !interlaced && !matches!(scale, 0 | 1024 | 1025) {
+            limit = limit * scale / 1024;
+        }
+        if ctrl & 2 != 0 {
+            limit /= 2;
+        }
+        let height = limit.min(target.height);
+        let pixels = target.pixels[..target.width * height]
+            .iter()
+            .map(|&p| p | 0xff000000)
+            .collect();
+        self.display.queued = self.position(Scanout {
+            width: target.width,
+            height,
+            pixels,
+            rate: self.field_rate(),
+        });
+        self.swap_display(self.read(0x50));
+    }
+
     pub(crate) fn scanout(&self, vram: &[u8]) -> Scanout {
         let control = self.read(0x44);
         let size = self.read(0x5c) as usize;
@@ -65,10 +142,23 @@ impl Pvr {
             }
         }
         Scanout {
+            rate: self.field_rate(),
             width,
             height,
             pixels,
         }
+    }
+}
+
+fn shift(pixels: &mut [u32], delta: i32, border: u32) {
+    let len = pixels.len();
+    let n = (delta.unsigned_abs() as usize).min(len);
+    if delta > 0 {
+        pixels.copy_within(..len - n, n);
+        pixels[..n].fill(border);
+    } else if delta < 0 {
+        pixels.copy_within(n.., 0);
+        pixels[len - n..].fill(border);
     }
 }
 

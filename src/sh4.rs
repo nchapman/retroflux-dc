@@ -197,16 +197,26 @@ impl Cpu {
         Ok(Flow::Next)
     }
 
-    // A delayed branch and its slot retire as one scheduling unit. Flycast
-    // charges the slot first and commits a call's PR only after it succeeds.
-    fn issue(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
+    // Both paths execute the same instructions. The interpreter charges on
+    // return from handlers (slot first); the decoder charges in fetch order.
+    fn issue<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let op = self.fetch(bus)?;
-        let mut cycles = 0;
+        let mut cycles = if BLOCK { self.timing.charge(op) } else { 0 };
+        let mut flow = self.execute(bus, op)?;
+        // BF/S and BT/S include the slot in the block even on fallthrough.
+        if BLOCK && op & 0xfd00 == 0x8d00 && matches!(flow, Flow::Next) {
+            flow = Flow::Delayed {
+                target: self.pc.wrapping_add(2),
+                link: None,
+                restore: false,
+            };
+        }
+        let delayed = matches!(flow, Flow::Delayed { .. });
         if let Flow::Delayed {
             target,
             link,
             restore,
-        } = self.execute(bus, op)?
+        } = flow
         {
             let old = self.sr;
             // Flycast's ExecuteDelayslot_RTE treats slot exceptions as fatal.
@@ -236,7 +246,7 @@ impl Cpu {
                         fault.in_slot()
                     }
                 })?;
-            cycles = self.timing.charge(slot);
+            cycles += self.timing.charge(slot);
             self.pc = target;
             if let Some(address) = link {
                 self.pr = address;
@@ -246,12 +256,32 @@ impl Cpu {
                 self.poll_interrupt(bus);
             }
         }
-        Ok(cycles + self.timing.charge(op))
+        if BLOCK {
+            // Conditional branches, trap, sleep, REIOS and SR/FPSCR loads
+            // terminate a block even when execution continues sequentially.
+            let end = delayed
+                || matches!(op >> 8, 0x89 | 0x8b | 0xc3)
+                || matches!(op, 0x001b | 0x085b)
+                || matches!(op & 0xf0ff, 0x400e | 0x4007 | 0x406a | 0x4066);
+            self.timing.retire(cycles, end);
+        } else {
+            cycles += self.timing.charge(op);
+        }
+        Ok(cycles)
     }
 
+    #[cfg(test)]
     pub(crate) fn step(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
+        self.retire::<false>(bus)
+    }
+
+    pub(crate) fn step_decoded(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
+        self.retire::<true>(bus)
+    }
+
+    fn retire<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let pc = self.pc;
-        match self.issue(bus) {
+        match self.issue::<BLOCK>(bus) {
             Ok(cycles) => Ok(cycles),
             Err(fault)
                 if self.sr & BLOCKED != 0
@@ -260,6 +290,9 @@ impl Cpu {
                 Err(fault)
             }
             Err(fault) => {
+                if BLOCK {
+                    self.timing = Timing::default();
+                }
                 bus.event(0x24, fault as u32);
                 let miss = matches!(fault, Fault::TlbRead | Fault::TlbWrite);
                 self.enter(bus, pc, if miss { 0x400 } else { 0x100 });

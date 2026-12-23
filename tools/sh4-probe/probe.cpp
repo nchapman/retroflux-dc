@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Standalone test bus for Flycast. No CPU dispatch or instruction semantics here.
 #include "hw/sh4/sh4_core.h"
+#include "hw/sh4/sh4_cycles.h"
 #include "hw/sh4/sh4_interpreter.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_mmr.h"
@@ -460,11 +461,32 @@ static void floating() {
     }
 }
 
-int main() {
+// Ratio-one decoder accounting (dyna/decoder.cpp), independent of Step().
+static void blockCosts() {
+    Sh4Cycles timing;
+    for (const std::vector<u16>& block : std::vector<std::vector<u16>>{
+             {0x6212, 0xaffd, 0x0009}, {0x6212, 0xaffd, 0x0009},
+             {0x6212, 0x8bfc}, {0x6212, 0x8ffc, 0x7301},
+             {0x6212, 0x6312, 0x6412, 0x6512, 0x000b, 0x0009}}) {
+        timing.reset();
+        int cycles = 0;
+        for (auto op : block) {
+            std::printf("%04x ", op);
+            cycles += timing.countCycles(op);
+        }
+        std::printf("cycles=%d\n", cycles);
+    }
+}
+
+int main(int argc, char **argv) {
     const u16 little = 1;
     if (*reinterpret_cast<const u8 *>(&little) != 1) std::abort();
     p_sh4rcb = &storage;
     cpu.Init();
+    if (argc == 2 && std::strcmp(argv[1], "--blocks") == 0) {
+        blockCosts();
+        return 0;
+    }
     integer();
     control();
     memory();

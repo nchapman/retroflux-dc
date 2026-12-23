@@ -8,7 +8,9 @@ fn main() -> Result<(), String> {
     dc.run_cycles(1)?;
     println!("bootstrap pc={:08x} ticks={}", dc.pc(), dc.ticks());
     assert_eq!(dc.pc(), 0xac008300);
-    while dc.ticks() < 200_000_000 {
+    // The reference bootstrap still displays its splash after one second.
+    // Allow three guest seconds, checking the exact entry PC at every step.
+    while dc.ticks() < 3 * 200_000_000 {
         if dc.pc() & 0x1fff_ffff == 0x0c01_0000 {
             println!("program entry pc={:08x} ticks={}", dc.pc(), dc.ticks());
             let checkpoint = dc.save_state().map_err(|e| e.to_string())?;

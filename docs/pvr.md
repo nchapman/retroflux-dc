@@ -35,6 +35,22 @@ parity. There is no frame generator or game-specific path.
   field bit selects the address. RGB555/565 use FB_CONCAT, not the texture
   unpacker's bit replication. RGB888 packed padding is converted to whole
   pixels and each row is fetched on aligned longwords.
+- `Dreamcast::displayed_frame()` instead returns the last presentation. The
+  default libretro path takes a full-color TA image **before** guest packing
+  and scaling. A matching display address presents it immediately; otherwise
+  the image waits for a matching FB_R_SOF1/2 write. RTT does not change the
+  pending display address. Direct narrow-bus writes trigger a framebuffer
+  read at vblank when enabled and no render intervened. Both paths apply the
+  video start offset and border at 480-line resolution and 100% stretch.
+  Checkpoints retain both visible and waiting pixels, not GPU handles.
+
+`SPG_STATUS` reports the last scheduled callback. Reprogramming HBlank
+replaces the outstanding interval rather than carrying elapsed fractional
+cycles into the next deadline. A diagnostic source build at the pinned
+Mac revision matched the buildbot's first 150 pilot observations on video,
+audio and AV. Its scheduler requested a new interval at tick 460,435,136
+and reached field 138 at 463,771,840. These are observations, not constants
+in the runtime.
 
 ## Submission to feedback
 
@@ -125,7 +141,8 @@ The following file notices specify GPL-2.0-or-later, without warranty:
 
 Also consulted `core/hw/pvr/{pvr_regs,pvr_mem,spg,ta,ta_ctx,ta_vtx,Renderer_if}`,
 `ta_structs.h`, `ta_const_df.h`, `core/hw/holly/holly_intc.h` and
-`core/rend/gles/{gldraw,gles}.cpp` for the machine contract and rendering rules.
+`core/rend/transform_matrix.cpp` and `core/rend/gles/{gldraw,gles,postprocess}.cpp`
+for the machine contract and rendering rules.
 No additional copyright headers were found there. The probe includes source
 from the local pin at build time; no upstream source archive, executable,
 firmware or game content is shipped here.

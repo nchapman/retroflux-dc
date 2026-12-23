@@ -144,7 +144,7 @@ fn local_chd_matches_direct_execution() {
         if !display {
             continue;
         }
-        let (width, height, pixels) = direct.scanout();
+        let (width, height, pixels, _) = direct.displayed_frame().unwrap();
         let frame = host.video.last_frame().unwrap();
         assert_eq!(
             (width, height),

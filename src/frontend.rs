@@ -128,19 +128,17 @@ impl Console {
             .set_input(buttons(pad), x, y, axis(Button::L2), axis(Button::R2));
         #[cfg(feature = "profile")]
         let start = self.dc.ticks();
-        let display = self.dc.run_field()?;
+        self.dc.run_field()?;
         frame.copy_save_ram_from(self.dc.vmu())?;
         self.audio.clear();
         self.audio.extend(self.dc.drain_audio());
         frame.write_audio_pairs(&self.audio)?;
         #[cfg(feature = "profile")]
         crate::profile::console_frame((self.dc.ticks() - start) as u32, self.audio.len());
-        if !display {
+        let Some((w, h, pixels, rate)) = self.dc.displayed_frame() else {
             return Ok(());
-        }
-        let (w, h, pixels) = self.dc.scanout();
+        };
         let mut mode = self.av;
-        let rate = self.dc.field_rate();
         if rate < 100. {
             mode.frames_per_second = rate;
         }
@@ -165,7 +163,7 @@ impl Console {
             }
             self.av = mode;
         }
-        frame.present_xrgb8888(&pixels, w as u32, h as u32, w)
+        frame.present_xrgb8888(pixels, w as u32, h as u32, w)
     }
 }
 

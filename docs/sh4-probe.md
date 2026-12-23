@@ -62,6 +62,12 @@ Linux link flags are provided but not verified. Requires a little-endian host;
 other compilers, FP environments and architectures may differ. Inspect the
 first changed row rather than automatically accepting a new host's output.
 
+The same `--check` run verifies [five block costs](../tools/sh4-probe/blocks.txt)
+with the pinned `Sh4Cycles` counter, reset per row in decoder fetch order.
+The Rust test executes the rows through the board. The repeated load/branch
+loop distinguishes resetting both issue pairing and memory charges from
+carrying them between iterations. This is not a comparison of compiled code.
+
 The fixture has **236 programs, 4,266 steps, 105 explicit interrupt polls,
 310 distinct top-level instruction words and 124 completed data accesses**.
 It includes carry/overflow, comparisons, shifts, rotates, multiply/divide

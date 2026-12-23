@@ -1,0 +1,5 @@
+6212 affd 0009 cycles=4
+6212 affd 0009 cycles=4
+6212 8bfc cycles=3
+6212 8ffc 7301 cycles=4
+6212 6312 6412 6512 000b 0009 cycles=13

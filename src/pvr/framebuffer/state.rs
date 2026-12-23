@@ -3,6 +3,38 @@ use crate::pvr::state::{load_vec, save_vec};
 use crate::snapshot::{Field, invalid};
 use retroflux_state::{Reader, Result, Writer};
 
+impl Field for super::Scanout {
+    fn size(&self) -> usize {
+        self.width.size()
+            + self.height.size()
+            + self.rate.size()
+            + 4
+            + u32::slice_size(&self.pixels)
+    }
+
+    fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        self.width.save(w)?;
+        self.height.save(w)?;
+        self.rate.save(w)?;
+        save_vec(&self.pixels, w)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.width.load(r)?;
+        self.height.load(r)?;
+        self.rate.load(r)?;
+        if !(4..=2048).contains(&self.width)
+            || !(4..=2048).contains(&self.height)
+            || !self.rate.is_finite()
+            || self.rate <= 0.
+        {
+            return Err(invalid("displayed framebuffer"));
+        }
+        let count = self.width * self.height;
+        load_vec(&mut self.pixels, count..=count, r)
+    }
+}
+
 impl Field for Surface {
     fn size(&self) -> usize {
         self.width.size()

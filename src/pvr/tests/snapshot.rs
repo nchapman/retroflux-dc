@@ -21,6 +21,40 @@ fn restore(p: &Pvr) -> Pvr {
 }
 
 #[test]
+fn display_swap_restores_unpacked_tile_picture_independently_of_vram() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0xec, 0xa4),
+            (0xf0, 0x11),
+            (0x50, 0x30000),
+            (0x5c, 0x100c03),
+        ],
+    );
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xff123456,
+        1.,
+    );
+    render(&mut p, &mut v);
+    assert!(p.image().is_none());
+    assert_ne!(word(&v, 0x10000), 0);
+    let mut q = restore(&p);
+    // A texture destination does not replace the last display address.
+    q.write(0x60, 0x1000800, &mut v);
+    q.write(0x54, 0x10000, &mut v);
+    let frame = q.image().unwrap();
+    assert_eq!((frame.width, frame.height), (64, 32));
+    assert_eq!(frame.pixels[0], 0xff123456);
+    assert_eq!(restore(&q).image().unwrap().pixels, frame.pixels);
+}
+
+#[test]
 fn partial_strip_then_pending_render_and_yuv_resume() {
     let (mut p, mut v) = setup();
     init(&mut p, &mut v);

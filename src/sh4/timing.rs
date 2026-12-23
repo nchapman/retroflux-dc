@@ -23,12 +23,22 @@ pub(super) struct Timing {
     // CONTROL also denotes no available partner, including on reset.
     pending_unit: u8,
     memory_charges: u8,
+    block_cycles: u32,
 }
 
-crate::snapshot::record!(Timing {pending_unit,memory_charges}
- check |t| t.memory_charges<=3 => crate::snapshot::invalid("memory issue counter"));
+crate::snapshot::record!(Timing {pending_unit,memory_charges,block_cycles}
+ check |t| t.memory_charges<=3 && t.block_cycles<224 => crate::snapshot::invalid("memory issue counter"));
 
 impl Timing {
+    // Flycast dyna/driver.cpp caps a block at half a scheduler slice.
+    // The cap is checked before decoding the next non-slot instruction.
+    pub(super) fn retire(&mut self, cost: u32, end: bool) {
+        self.block_cycles += cost;
+        if end || self.block_cycles >= 224 {
+            *self = Self::default();
+        }
+    }
+
     /// Charge a completed instruction. A paired instruction can cost zero.
     pub(super) fn charge(&mut self, op: u16) -> u32 {
         let (issue, unit, memory) = CLASSES[class(op)];

@@ -116,11 +116,14 @@ impl Dreamcast {
     /// without completing a field within the audio staging window.
     pub fn run_field(&mut self) -> Result<bool, String> {
         self.run_budget(18_000_000, true)?;
-        Ok(self.board.pvr.has_image())
+        Ok(self.board.pvr.image().is_some())
     }
 
-    pub(crate) fn field_rate(&self) -> f64 {
-        self.board.pvr.field_rate()
+    /// Last displayed image, including video-origin offset and border.
+    /// Unlike raw scanout it persists across fields without presentation.
+    pub fn displayed_frame(&self) -> Option<(usize, usize, &[u32], f64)> {
+        let image = self.board.pvr.image()?;
+        Some((image.width, image.height, &image.pixels, image.rate))
     }
 
     fn run_budget(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
@@ -134,7 +137,7 @@ impl Dreamcast {
                 if self.cpu.sleeping {
                     self.requested.min(self.next_slice) - self.ticks
                 } else {
-                    u64::from(self.cpu.step(&mut self.board).map_err(|fault| {
+                    u64::from(self.cpu.step_decoded(&mut self.board).map_err(|fault| {
                         format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks)
                     })?)
                 };

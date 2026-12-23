@@ -35,8 +35,13 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
 
 - Flycast's non-strict interpreter multiplies by eight; strict builds use one
   but omit the memory surcharge. Its dynamic decoder uses ratio one and resets
-  accounting per block, whereas interpreter resets are CPU resets. `charge`
-  does not infer block boundaries or reset at a branch or scheduler tick.
+  accounting per block, whereas interpreter resets are CPU resets. Production
+  uses decoder ordering (branch before slot) and closes accounting at control
+  transfers, status loads and the 224-cycle limit. A delayed conditional
+  includes its slot on either path. Version 3 checkpoints retain the partial
+  block cost. The Step probe uses interpreter ordering on the same handlers.
+  Execution is still interpreted: the scheduler can interrupt within a
+  block, and the dynamic compiler's IR-size cutoff isn't modeled.
 - The interpreter charges on successful return from an instruction handler,
   so a nested delay slot is charged **before** its branch. Faults, exception
   pipeline drain, cache and external access costs are separate. A missing

@@ -236,6 +236,7 @@ impl Pvr {
             }
             .tiles(pass, &prims);
         }
+        self.queue_display(&target);
         target.resolve(self, vram);
         target
     }

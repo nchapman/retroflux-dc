@@ -29,6 +29,9 @@ fn disc() -> Vec<u8> {
         (0xa05f8050, 0x10000),
         (0xa05f805c, 1 << 20 | 31 << 10 | 31),
         (0xa05f80e8, 0),
+        // Center the entire tile in the reset NTSC 240p viewport.
+        (0xa05f80ec, 0xa4),
+        (0xa05f80f0, 0x11),
         (0xa05f8144, 1 << 31),
     ] {
         load(&mut code, 1, addr);
@@ -100,6 +103,10 @@ pub fn compare(root: &Path) -> Result<()> {
         assert_eq!((w, h), (64, 32));
         assert_eq!(pixels[0], 0xff000000);
         assert_eq!(pixels[31 * 64 + 63], 0xffe0e070);
+        // The final texel is RGB565 (28,56,14). Texture expansion repeats
+        // high bits; only guest readback drops the resulting low bits.
+        let (_, _, image, _) = direct.displayed_frame().unwrap();
+        assert_eq!(image[31 * 64 + 63], 0xffe7e373);
         direct.reset();
     }
     let mut pair = start(&path, root, true)?;
@@ -113,7 +120,7 @@ pub fn compare(root: &Path) -> Result<()> {
         }
         let first = pair.step(buttons(&[]))?.screen.to_vec();
         assert_eq!(first.len(), 12 + 64 * 32 * 4);
-        assert_eq!(&first[first.len() - 4..], &[224, 224, 112, 255]);
+        assert_eq!(&first[first.len() - 4..], &[231, 227, 115, 255]);
         assert_eq!(pair.step(buttons(&[]))?.screen, first);
         pair.memory(Channel::Vram, |s, h| {
             s.read_memory(h, MemoryRegion::VideoRam)

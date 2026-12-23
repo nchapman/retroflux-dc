@@ -32,6 +32,8 @@ esac
 cmp "$tmp/first" "$tmp/second"
 if "$check"; then
     cmp "$here/trace.txt" "$tmp/first"
+    "$tmp/probe" --blocks | tee "$tmp/blocks"
+    cmp "$here/blocks.txt" "$tmp/blocks"
 else
     cat "$tmp/first"
 fi

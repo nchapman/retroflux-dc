@@ -36,10 +36,12 @@ struct DisplayWatch {
     end: u32,
     dirty: bool,
     rendered: bool,
-    ready: bool,
+    write_address: Option<u32>,
+    queued: Option<Scanout>,
+    image: Option<Scanout>,
 }
-crate::snapshot::record!(DisplayWatch { start,end,dirty,rendered,ready }
-    check |w| w.start < 0x800000 && (w.start..=w.start+1024*2046*4).contains(&w.end)
+crate::snapshot::record!(DisplayWatch { start,end,dirty,rendered,write_address,queued,image }
+    check |w| w.write_address.is_none_or(|a| a & !0xfffffc == 0) && w.start < 0x800000 && (w.start..=w.start+1024*2046*4).contains(&w.end)
     => crate::snapshot::invalid("framebuffer watch range"));
 
 impl Default for Pvr {
@@ -131,8 +133,16 @@ impl Pvr {
                 self.reset_yuv();
             }
             0x14c => self.reset_yuv(),
-            0x50 | 0x54 => value &= 0xfffffc,
-            0x60 | 0x64 => value &= 0x1fffffc,
+            0x50 | 0x54 => {
+                value &= 0xfffffc;
+                self.swap_display(value);
+            }
+            0x60 | 0x64 => {
+                value &= 0x1fffffc;
+                if addr == 0x60 && value & 0x1000000 == 0 {
+                    self.display.write_address = Some(value);
+                }
+            }
             0xc8 => value &= 0x3ff33ff,
             0xd0 | 0xd8 | 0x44
                 if changed & (if addr == 0x44 { 1 << 23 } else { u32::MAX }) != 0 =>
@@ -146,6 +156,9 @@ impl Pvr {
         }
         self.regs[addr as usize / 4] = value;
         if addr == 0xc8 && changed & 0x3ff33ff != 0 {
+            // rescheduleSPG requests a fresh interval from the write, not
+            // from the fractional position of the canceled callback.
+            self.phase = 0;
             self.deferred = 0;
             self.callback = self.next_callback();
         }
@@ -171,13 +184,15 @@ impl Pvr {
         self.display.dirty |= (self.display.start..self.display.end).contains(&(addr & 0x7fffff));
     }
 
-    pub(crate) fn has_image(&self) -> bool {
-        self.display.ready
+    pub(crate) fn image(&self) -> Option<&Scanout> {
+        self.display.image.as_ref()
     }
 
     pub(crate) fn field_rate(&self) -> f64 {
         let lines = ((self.read(0xd8) >> 16) & 1023) + 1;
-        200_000_000. / f64::from(lines * self.line_cycles())
+        // Preserve the Mac libretro build's observed rounding: division by
+        // the field period in cycles directly is one ULP high for 480i.
+        200_000_000. * f64::from(lines * self.line_cycles()).recip()
     }
 
     pub(crate) fn cycles_to_field_end(&self) -> u32 {
@@ -226,7 +241,6 @@ impl Pvr {
             self.remaining = self.remaining.saturating_sub(cycles);
             if self.remaining == 0 {
                 if let Some(surface) = self.pending.take() {
-                    self.display.ready |= !surface.is_texture();
                     surface.commit(vram);
                 }
                 irq |= 7;
@@ -270,7 +284,8 @@ impl Pvr {
                 }
                 if self.line == 0 {
                     if !self.display.rendered && self.display.dirty && self.read(0x44) & 1 != 0 {
-                        self.display.ready = true;
+                        self.display.queued = None;
+                        self.display.image = self.position(self.scanout(vram));
                         self.display.dirty = false;
                     }
                     self.display.rendered = false;
