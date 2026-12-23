@@ -150,9 +150,11 @@ no-content step. Console steps don't enter either bucket.
   fills only.
 - `dc.sh4.instructions` counts execution dispatches, including delay slots but
   excluding folded branch trampolines and skipped poll iterations.
-  `dc.sh4.poll_probes` counts read-only loop checks, `probe_instructions`
+  `dc.sh4.poll_probes` counts slice-local loop checks, `probe_instructions`
   counts speculative dispatches, and `poll_turns` and `poll_cycles` count
   whole iterations and guest cycles skipped before a device deadline.
+  This includes counted loops with one private on-chip RAM word. Their
+  speculative transfers and final direct write are not board bus attempts.
   These cycles remain in `dc.sh4.cycles`. `dc.bus.{reads,writes}` counts board
   data access attempts, including faults and BIOS accesses. A doubleword is
   one access. Instruction fetches and direct DMA copies are excluded.

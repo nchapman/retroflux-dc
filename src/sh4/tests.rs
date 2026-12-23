@@ -54,19 +54,96 @@ fn program_at(pc: u32, words: &[u16]) -> (Cpu, Board) {
 const CODE: u32 = START + 0x10000;
 
 #[test]
+fn counted_loop_matches_ordinary_issue_at_each_slice_phase() {
+    // MOV.L @R4,R0; ADD #-3,R0; MOV.L R0,@R4; CMP/GT R2,R0; BT
+    for phase in 0..5 {
+        let (mut cpu, mut board) = program_at(CODE, &[0x6042, 0x70fd, 0x2402, 0x3027, 0x89fa]);
+        board.write32(0xff00_001c, 0x123).unwrap();
+        cpu.r[4] = 0x7c00_0020;
+        board.write32(cpu.r[4], 1024).unwrap();
+        for _ in 0..5 + phase {
+            cpu.step_decoded(&mut board).unwrap();
+        }
+        let mut expected = cpu.clone();
+        let mut reference = board.clone();
+        let folded = board.fold_poll(&mut cpu, 448);
+        assert!((1..448).contains(&folded));
+        let mut elapsed = 0;
+        while elapsed < folded || expected.pc != cpu.pc {
+            elapsed += u64::from(expected.step_decoded(&mut reference).unwrap());
+            assert!(elapsed <= folded);
+        }
+        assert_eq!(cpu, expected);
+        assert_eq!(board.read32(cpu.r[4]), reference.read32(cpu.r[4]));
+    }
+}
+
+#[test]
+fn counted_loop_rejects_early_exits_signed_wrap_and_aliases_without_committing() {
+    for (start, limit) in [(0, 5), (i32::MAX as u32 - 4, i32::MAX as u32)] {
+        let (mut cpu, mut board) = program_at(CODE, &[0x6042, 0x7001, 0x2402, 0x3023, 0x8bfa]);
+        board.write32(0xff00_001c, 0x20).unwrap();
+        cpu.r[4] = 0x7c00_0020;
+        cpu.r[2] = limit;
+        board.write32(cpu.r[4], start).unwrap();
+        for _ in 0..5 {
+            cpu.step_decoded(&mut board).unwrap();
+        }
+        let before = cpu.clone();
+        assert_eq!(board.fold_poll(&mut cpu, 448), 0);
+        assert_eq!(cpu, before);
+        assert_eq!(board.read32(cpu.r[4]), Ok(start + 1));
+    }
+    let (mut cpu, mut board) = program_at(CODE, &[0x6042, 0x7001, 0x2502, 0x3023, 0x8bfa]);
+    board.write32(0xff00_001c, 0x20).unwrap();
+    cpu.r[4] = 0x7c00_0020;
+    cpu.r[5] = cpu.r[4] + 0x1000;
+    cpu.r[2] = 1000;
+    for _ in 0..5 {
+        cpu.step_decoded(&mut board).unwrap();
+    }
+    assert_eq!(board.fold_poll(&mut cpu, 448), 0);
+    assert_eq!(board.read32(cpu.r[4]), Ok(1));
+}
+
+#[test]
+fn counted_loop_rejects_delayed_branches_and_advancing_loads() {
+    // BT/S with a NOP slot; ordinary BT with a changing load address.
+    // Even if the first two loads happen to agree, later ones need not.
+    for words in [
+        &[0x6042, 0x7001, 0x2402, 0x3207, 0x8dfa, 0x0009][..],
+        &[0x6042, 0x7001, 0x2402, 0x6652, 0x7504, 0x3207, 0x89f8],
+    ] {
+        let (mut cpu, mut board) = program_at(CODE, words);
+        board.write32(0xff00_001c, 0x20).unwrap();
+        cpu.r[2] = 1000;
+        cpu.r[4] = 0x7c00_0020;
+        cpu.r[5] = CODE + 64;
+        for _ in 0..words.len() - usize::from(words.ends_with(&[9])) {
+            cpu.step_decoded(&mut board).unwrap();
+        }
+        assert_eq!(cpu.pc, CODE);
+        let before = cpu.clone();
+        assert_eq!(board.fold_poll(&mut cpu, 448), 0);
+        assert_eq!(cpu, before);
+        assert_eq!(board.read32(cpu.r[4]), Ok(1));
+    }
+}
+
+#[test]
 fn polling_requires_a_fixed_point_and_rechecks_ram_at_every_deadline() {
     // MOV.L @R1,R0; TST R0,R0; BT -4
     let (mut cpu, mut bus) = program_at(CODE, &[0x6012, 0x2008, 0x89fc]);
     cpu.r[1] = CODE + 64;
-    assert_eq!(bus.fold_poll(&cpu, 448), 0); // First turn changes T.
+    assert_eq!(bus.fold_poll(&mut cpu, 448), 0); // First turn changes T.
     let turn = (0..3)
         .map(|_| cpu.step_decoded(&mut bus).unwrap() as u64)
         .sum::<u64>();
     assert_eq!(cpu.pc, CODE);
-    assert_eq!(bus.fold_poll(&cpu, turn * 3), turn * 2);
-    assert_eq!(bus.fold_poll(&cpu, turn * 3 + 1), turn * 3);
+    assert_eq!(bus.fold_poll(&mut cpu, turn * 3), turn * 2);
+    assert_eq!(bus.fold_poll(&mut cpu, turn * 3 + 1), turn * 3);
     bus.write32(cpu.r[1], 1).unwrap();
-    assert_eq!(bus.fold_poll(&cpu, 448), 0);
+    assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
 }
 
 #[test]
@@ -75,15 +152,15 @@ fn polling_must_not_fill_caches_touch_devices_or_skip_stores() {
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x6012]);
     cpu.r[1] = CODE + 64;
     bus.write32(0xff00_001c, 0x101).unwrap();
-    assert_eq!(bus.fold_poll(&cpu, 448), 0);
-    assert_eq!(bus.fold_poll(&cpu, 448), 0); // Still cold.
+    assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
+    assert_eq!(bus.fold_poll(&mut cpu, 448), 0); // Still cold.
     cpu.step_decoded(&mut bus).unwrap();
-    assert!(bus.fold_poll(&cpu, 448) > 0);
+    assert!(bus.fold_poll(&mut cpu, 448) > 0);
     cpu.r[1] = 0xa05f_810c;
-    assert_eq!(bus.fold_poll(&cpu, 448), 0);
-    let (mut cpu, bus) = program_at(CODE, &[0xaffe, 0x2102]);
+    assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
+    let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x2102]);
     cpu.r[1] = CODE + 64;
-    assert_eq!(bus.fold_poll(&cpu, 448), 0);
+    assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
 }
 
 #[test]

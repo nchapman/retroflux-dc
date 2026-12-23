@@ -3,6 +3,7 @@
 
 mod alu;
 mod control;
+mod counted;
 #[cfg(test)]
 mod differential;
 mod fpu;

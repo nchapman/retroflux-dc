@@ -196,7 +196,7 @@ impl Dreamcast {
                     .min(self.next_slice)
                     .saturating_sub(self.ticks);
                 if left >= SLICE / 2 {
-                    self.ticks += self.board.fold_poll(&self.cpu, left);
+                    self.ticks += self.board.fold_poll(&mut self.cpu, left);
                 }
             }
         }

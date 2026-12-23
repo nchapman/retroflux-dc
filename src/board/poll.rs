@@ -6,14 +6,32 @@ use super::{Access, Board, Bus, Fault, get};
 use crate::sh4::Cpu;
 
 // A shared reference rules out CPU-visible writes even on failed probes.
-// Only ordinary, directly mapped RAM reads can succeed. Cache fills, TLB
-// walks, status changes and MMIO require normal execution.
-struct Probe<'a> {
+// Only direct RAM reads and an optional private scratch word can succeed.
+// Cache fills, TLB walks, status changes and MMIO require normal execution.
+struct Probe<'a, const FORWARD: bool> {
+    slot: u32,
+    word: u32,
     board: &'a Board,
     changed: bool,
 }
-impl Probe<'_> {
+impl<const FORWARD: bool> Probe<'_, FORWARD> {
     fn read(&self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
+        if addr >> 26 == 31
+            && access == Access::Read
+            && self.board.mmu.ocr_enabled()
+            && addr as usize & (size - 1) == 0
+        {
+            if !FORWARD
+                || (self.board.mmu.ocr_offset(addr) ^ self.board.mmu.ocr_offset(self.slot)) & !3
+                    != 0
+            {
+                return Ok(get(&self.board.ocr, self.board.mmu.ocr_offset(addr), size));
+            }
+            if addr == self.slot && size == 4 && access == Access::Read {
+                return Ok(self.word);
+            }
+            return Err(Fault::Unsupported);
+        }
         let b = self.board;
         let phys = addr & 0x1fff_ffff;
         if phys & 0x1c00_0000 != 0x0c00_0000
@@ -32,7 +50,7 @@ impl Probe<'_> {
         }
     }
 }
-impl Bus for Probe<'_> {
+impl<const FORWARD: bool> Bus for Probe<'_, FORWARD> {
     #[cfg(feature = "profile")]
     fn count_dispatch(&self) {
         crate::profile::add(crate::profile::Counter::ProbeInstructions, 1);
@@ -61,7 +79,14 @@ impl Bus for Probe<'_> {
     fn write16(&mut self, _: u32, _: u16) -> Result<(), Fault> {
         Err(Fault::Unsupported)
     }
-    fn write32(&mut self, _: u32, _: u32) -> Result<(), Fault> {
+    fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        if FORWARD && addr == self.slot {
+            self.word = value;
+            return Ok(());
+        }
+        if !FORWARD {
+            self.slot = addr;
+        }
         Err(Fault::Unsupported)
     }
     fn status(&mut self, _: u32) {
@@ -72,21 +97,45 @@ impl Bus for Probe<'_> {
     }
 }
 impl Board {
-    pub(crate) fn fold_poll(&self, cpu: &Cpu, budget: u64) -> u64 {
+    fn fold_counted(&mut self, cpu: &mut Cpu, budget: u64, slot: u32) -> u64 {
+        // This scratchpad cannot alias any instruction fetch or peek admitted
+        // by Probe. A single final store has no cache or device side effects.
+        if slot >> 26 != 31 || slot & 3 != 0 || !self.mmu.ocr_enabled() {
+            return 0;
+        }
+        let offset = self.mmu.ocr_offset(slot);
+        let word = get(&self.ocr, offset, 4);
+        let mut bus = Probe::<true> {
+            board: self,
+            changed: false,
+            slot,
+            word,
+        };
+        let Some((cycles, value)) = cpu.counted(&mut bus, slot, word, budget) else {
+            return 0;
+        };
+        super::put(&mut self.ocr, offset, 4, value);
+        cycles
+    }
+
+    pub(crate) fn fold_poll(&mut self, cpu: &mut Cpu, budget: u64) -> u64 {
         if cpu.sleeping || budget < 2 {
             return 0;
         }
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::PollProbes, 1);
         let mut trial = cpu.clone();
-        let mut bus = Probe {
+        let mut bus = Probe::<false> {
+            slot: 0,
+            word: 0,
             board: self,
             changed: false,
         };
         let mut duration = 0;
         for _ in 0..32 {
             let Ok(cost) = trial.step_decoded(&mut bus) else {
-                return 0;
+                let slot = bus.slot;
+                return self.fold_counted(cpu, budget, slot);
             };
             duration += u64::from(cost);
             if bus.changed || trial.sleeping {
