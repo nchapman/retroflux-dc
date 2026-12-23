@@ -41,6 +41,7 @@ train() {
 train "$@"
 "$profdata" merge -o "$out/merged.profdata" "$out/raw"
 export CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$out/merged.profdata"
-cargo build --release --locked --target "$host" --example profile_replay
-cargo build --release --locked --target "$host" --workspace
+# Resolve features together. Separate builds can change the core's crate
+# disambiguator, leaving LLVM unable to match the trained function names.
+cargo build --release --locked --target "$host" --workspace --lib --example profile_replay
 printf 'Optimized release: %s\n' "$bin"
