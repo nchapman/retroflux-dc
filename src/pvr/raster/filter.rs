@@ -182,13 +182,11 @@ fn log_extent(x: f32) -> f32 {
 fn tap_parameters(major: f32, area: f32, bias: f32, width: f32) -> (f32, f32) {
     let minor = area / major;
     let base = bias == f32::NEG_INFINITY || minor.max(major * 0.5) * bias.exp2() <= 1.;
+    let long = log_extent(major);
     if base && major >= 2. * minor.max(1.) {
         // Saturation fixes separation at half a texel per tap.
-        let octave = f32::from_bits(major.to_bits() & 0x7f80_0000);
-        let log = quarter(LOG, major / octave - 1.);
-        return (0.5 * reciprocal(log) / octave, 0.);
+        return (0.5 * reciprocal(long), 0.);
     }
-    let long = log_extent(major);
     // Estimate area and length separately. Taking log(area / major)
     // instead would erase the change in weight at fixed minor extent.
     let short = (log_extent(area) - long).max(long - 1.).max(0.);
@@ -204,6 +202,20 @@ fn tap_parameters(major: f32, area: f32, bias: f32, width: f32) -> (f32, f32) {
     // drops to eight bits.
     let scale = aspect_scale(ratio) * (lod - short).min(0.).exp2();
     (scale, (lod * 256.).round() / 256.)
+}
+
+#[test]
+fn rgb565_half_steps_round_before_normalization() {
+    let p = super::Pvr::default();
+    let mut vram = vec![0; 32 * 32 * 2];
+    for row in vram.as_chunks_mut::<64>().0 {
+        row[..4].copy_from_slice(&[7, 0, 6, 0]);
+    }
+    // The 7 -> 6 ramp at 224/256 is 808.5 sampler units. Normalizing
+    // before interpolation puts the result just below this tie.
+    let uv = [1.375 / 32., 0.5 / 32.];
+    let c = Filter::default().sample(&p, &vram, 0x2012, 0x0c000000, uv);
+    assert_eq!(c[2], 809. / 4092.);
 }
 
 #[test]
@@ -310,6 +322,8 @@ fn tap_spacing_follows_the_gl_minification_ramp() {
         ([1.75, 0.], 84.4375),
         ([2.125, 0.], 129.625),
         ([4.25, 0.], 129.625),
+        ([5.41, 0.], 129.84375),
+        ([5.411, 0.], 127.15625),
         ([1.5, 0.375], 54.75),
         ([1.25, 1.], 49.0625),
     ] {
@@ -358,7 +372,7 @@ impl Filter {
         uv: [f32; 2],
     ) -> Color {
         let color = self.combine(uv, |uv, lod| p.sample_as::<true>(vram, tsp, tcw, uv, lod));
-        super::super::texture::finish(tsp, tcw, color)
+        super::super::texture::finish(tcw, color)
     }
 
     fn combine(&self, uv: [f32; 2], read: impl Fn([f32; 2], f32) -> Color) -> Color {

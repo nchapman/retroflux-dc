@@ -9,7 +9,9 @@ fn expand<const PACKED: bool>(format: u32, bits: u32) -> Color {
     let chan = |shift: u32, mask: u32| {
         let n = (bits >> shift) & mask;
         if PACKED {
-            return n as f32 / mask as f32;
+            // Keep native channel units through all taps and mip levels.
+            // Dividing here can move exact half steps below the rounding tie.
+            return n as f32;
         }
         let byte = match mask {
             31 => (n << 3) | (n >> 2),
@@ -54,26 +56,23 @@ fn twiddle_interleaves_all_ten_coordinate_bits() {
     assert_eq!(morton(512, 0, 512), 512 * 512);
 }
 
-pub(super) fn finish(tsp: u32, tcw: u32, color: Color) -> Color {
-    if tsp & 0x6000 == 0 {
-        return color;
-    }
+pub(super) fn finish(tcw: u32, color: Color) -> Color {
     let fmt = tcw >> 27 & 7;
     // The Mac sampler keeps the largest whole multiple of each
     // channel's range that fits in 12 bits (31*132, 63*65, 255*16).
-    let scale = match fmt {
-        0 | 7 => [4092., 4092., 4092., 4080.],
-        1 => [4092., 4095., 4092., 4080.],
-        2 | 4 => [4080.; 4],
+    let (units, scale) = match fmt {
+        0 | 7 => ([132., 132., 132., 4080.], [4092., 4092., 4092., 4080.]),
+        1 => ([132., 65., 132., 4080.], [4092., 4095., 4092., 4080.]),
+        2 | 4 => ([272.; 4], [4080.; 4]),
         _ => return color,
     };
-    std::array::from_fn(|i| (color[i] * scale[i]).round() / scale[i])
+    std::array::from_fn(|i| (color[i] * units[i]).round() / scale[i])
 }
 
 impl Pvr {
     #[cfg(test)]
     pub(super) fn sample(&self, vram: &[u8], tsp: u32, tcw: u32, uv: [f32; 2], lod: f32) -> Color {
-        finish(tsp, tcw, self.sample_as::<true>(vram, tsp, tcw, uv, lod))
+        finish(tcw, self.sample_as::<true>(vram, tsp, tcw, uv, lod))
     }
 
     // gltex.cpp uploads 16-bit textures directly on macOS. The independent

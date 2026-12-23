@@ -84,7 +84,10 @@ A 32×32 RGB565 ramp with texel channels `(13x+23y) mod 32`,
 output precision. At texel position (16.515625, 16.625), horizontal
 slope 1.5, the individual offsets ±0.1875 yielded red 720 and 621 in
 12-bit units. The pair returned 670 rather than 670.5. Round only after
-combining the samples. These measurements constrain the sampler model, not every rounding step
+combining the samples. Interpolate in native channel units: for example,
+blue 7 → 6 at 224/256 is exactly 808.5 in sampler units and returns
+809/4092. Normalizing the endpoints first gave 808.49994 before rounding.
+These measurements constrain the sampler model, not every rounding step
 of a general two-dimensional filter or the precision of the blend unit.
 
 ## Submission to feedback

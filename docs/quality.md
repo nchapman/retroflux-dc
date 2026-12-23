@@ -34,7 +34,7 @@ still exposes guest memory regardless of presentation.
   with the existing Crazy Taxi 2 `drive-05` trial. After [viewport and
   sampler rounding](pvr.md), video matched through 1,776 from power-on.
   With projected quad area, the first video difference at 1,777 was
-  (12, 85), #fbf3e2 versus #fbf4e2. The targeted replay counted six
+  (12, 85), #fbf3e2 versus #fbf4e2. The targeted replay counted three
   differing pixels on that frame, down from 111 at `03b988d`. The
   power-on comparison for that change ran through 1,777, not 4,920.
   After [SH-4 branch timing](sh4-timing.md)
