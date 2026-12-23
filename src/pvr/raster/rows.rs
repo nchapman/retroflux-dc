@@ -1,20 +1,142 @@
 //! A pass reads immutable VRAM and primitives and resolves only after every tile has finished.
-//! Split all three writable buffers on the same 32-line boundaries. Each row
-//! retains the original screen coordinates and ordered primitive list.
+//! Single-pass renders dispatch individual 32×32 tiles via lock-free work stealing into
+//! L1-resident tile buffers; multi-pass renders preserve full-screen depth/secondary buffers
+//! across 32-line row slices.
 use super::{Pass, Primitive, Render};
-use std::{sync::Mutex, thread};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
 
 impl Render<'_> {
-    pub(super) fn tiles(self, pass: &Pass, prims: &[Primitive]) {
+    pub(super) fn tiles(self, pass: &Pass, prims: &[Primitive], single_pass: bool) {
         let [width, height] = self.size;
         let workers = if width * height < 128 * 128 || prims.is_empty() {
             1
         } else {
             thread::available_parallelism()
                 .map_or(1, usize::from)
-                .min(height / 32)
+                .min((width / 32) * (height / 32))
         };
-        self.dispatch(pass, prims, workers);
+        if single_pass && width.is_multiple_of(32) && height.is_multiple_of(32) {
+            self.dispatch_tiles(pass, prims, workers);
+        } else {
+            self.dispatch(pass, prims, workers.min(height / 32));
+        }
+    }
+
+    fn dispatch_tiles(self, pass: &Pass, prims: &[Primitive], workers: usize) {
+        let [width, height] = self.size;
+        let tiles_x = width / 32;
+        let tiles_y = height / 32;
+        let total_tiles = tiles_x * tiles_y;
+        let mut bins: Vec<Vec<&Primitive>> = vec![Vec::new(); total_tiles];
+        for prim in prims {
+            let [l, t, r, b] = prim.bounds;
+            let ty0 = (t / 32).min(tiles_y);
+            let ty1 = r_div_ceil(b, 32).min(tiles_y);
+            let tx0 = (l / 32).min(tiles_x);
+            let tx1 = r_div_ceil(r, 32).min(tiles_x);
+            for ty in ty0..ty1 {
+                let y = ty * 32;
+                let row_off = ty * tiles_x;
+                for tx in tx0..tx1 {
+                    if prim.visible(tx * 32, y, self.size) {
+                        bins[row_off + tx].push(prim);
+                    }
+                }
+            }
+        }
+        let stride = width * 32;
+        let row_locks: Vec<Mutex<&mut [u32]>> = self
+            .pixels
+            .chunks_exact_mut(stride)
+            .map(Mutex::new)
+            .collect();
+        let next_tile = AtomicUsize::new(0);
+        #[cfg(feature = "profile")]
+        let work_pixels = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(feature = "profile")]
+        let work_samples = std::sync::atomic::AtomicU64::new(0);
+
+        let p = self.p;
+        let vram = self.vram;
+        let size = self.size;
+        let run = || {
+            let mut tile_px = [0u32; 1024];
+            let mut tile_z = [0.0f32; 1024];
+            let mut tile_sec = [0u32; 1024];
+            #[cfg(feature = "profile")]
+            let mut local_work = [0u64; 2];
+            loop {
+                let idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_tiles {
+                    break;
+                }
+                let bin = &bins[idx];
+                if bin.is_empty() {
+                    continue;
+                }
+                let ty_idx = idx / tiles_x;
+                let tx_idx = idx % tiles_x;
+                let tx = tx_idx * 32;
+                let ty = ty_idx * 32;
+                tile_px.fill(0);
+                tile_z.fill(0.0);
+                tile_sec.fill(0);
+                let mut r = Render {
+                    p,
+                    vram,
+                    size,
+                    row_stride: 32,
+                    origin_x: tx,
+                    pixels: &mut tile_px,
+                    depth: &mut tile_z,
+                    secondary: &mut tile_sec,
+                    #[cfg(feature = "profile")]
+                    work: [0; 2],
+                };
+                r.tile(tx, ty, pass, bin);
+                #[cfg(feature = "profile")]
+                {
+                    local_work[0] += r.work[0];
+                    local_work[1] += r.work[1];
+                }
+                let mut row = row_locks[ty_idx].lock().unwrap();
+                for dy in 0..32 {
+                    let dst = dy * width + tx;
+                    let src = dy * 32;
+                    row[dst..dst + 32].copy_from_slice(&tile_px[src..src + 32]);
+                }
+            }
+            #[cfg(feature = "profile")]
+            {
+                work_pixels.fetch_add(local_work[0], Ordering::Relaxed);
+                work_samples.fetch_add(local_work[1], Ordering::Relaxed);
+            }
+        };
+
+        if workers <= 1 {
+            run();
+        } else {
+            thread::scope(|scope| {
+                for _ in 1..workers {
+                    if thread::Builder::new().spawn_scoped(scope, run).is_err() {
+                        break;
+                    }
+                }
+                run();
+            });
+        }
+        #[cfg(feature = "profile")]
+        {
+            use crate::profile::{Counter, add};
+            add(Counter::PvrPixels, work_pixels.into_inner());
+            add(Counter::PvrSamples, work_samples.into_inner());
+        }
     }
 
     fn dispatch(self, pass: &Pass, prims: &[Primitive], workers: usize) {
@@ -28,6 +150,8 @@ impl Render<'_> {
                 p: self.p,
                 vram: self.vram,
                 size: self.size,
+                row_stride: self.size[0],
+                origin_x: 0,
                 pixels,
                 depth,
                 secondary,
@@ -35,13 +159,11 @@ impl Render<'_> {
                 work: [0; 2],
             })
             .collect();
-        if workers == 1 {
+        if workers <= 1 {
             for (i, row) in rows.iter_mut().enumerate() {
                 row.row(i * 32, pass, prims);
             }
         } else {
-            // Lock only to claim a row. The caller drains any remaining work
-            // even if the OS declines a worker. No threads outlive the pass.
             let queue = Mutex::new(rows.iter_mut().enumerate());
             let run = || loop {
                 let next = queue.lock().unwrap().next();
@@ -64,6 +186,11 @@ impl Render<'_> {
             add(Counter::PvrSamples, row.work[1]);
         }
     }
+}
+
+#[inline(always)]
+fn r_div_ceil(a: usize, b: usize) -> usize {
+    a.div_ceil(b)
 }
 
 #[test]
@@ -91,6 +218,8 @@ fn rows_keep_absolute_coordinates_and_merge_work_on_the_caller() {
             p: &p,
             vram: &[],
             size: [96, 96],
+            row_stride: 96,
+            origin_x: 0,
             pixels: &mut pixels,
             depth: &mut depth,
             secondary: &mut secondary,

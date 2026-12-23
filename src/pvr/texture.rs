@@ -1,32 +1,98 @@
 use super::{
     Pvr,
+    simd::F32x4,
     ta::{Color, unpack},
 };
 
-fn expand<const PACKED: bool>(format: u32, bits: u32) -> Color {
-    // The 32-bit texture converter fills low bits by replication. Scaling
-    // directly to [0,1] rounds a few RGB555/565 channels differently.
-    let chan = |shift: u32, mask: u32| {
-        let n = (bits >> shift) & mask;
-        if PACKED {
-            // Keep native channel units through all taps and mip levels.
-            // Dividing here can move exact half steps below the rounding tie.
-            return n as f32;
-        }
-        let byte = match mask {
-            31 => (n << 3) | (n >> 2),
-            63 => (n << 2) | (n >> 4),
-            _ => n * (255 / mask),
-        };
-        byte as f32 / 255.
-    };
-    match format {
-        1 => [chan(11, 31), chan(5, 63), chan(0, 31), 1.],
-        2 | 4 => [chan(8, 15), chan(4, 15), chan(0, 15), chan(12, 15)],
-        3 => unpack(bits),
-        _ => [chan(10, 31), chan(5, 31), chan(0, 31), chan(15, 1)],
+static SPREAD: [u32; 1024] = {
+    let mut table = [0; 1024];
+    let mut i = 0;
+    while i < table.len() {
+        let mut v = i as u32;
+        v = (v | v << 8) & 0x00ff00ff;
+        v = (v | v << 4) & 0x0f0f0f0f;
+        v = (v | v << 2) & 0x33333333;
+        table[i] = (v | v << 1) & 0x55555555;
+        i += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn expand_rgb565<const PACKED: bool>(bits: u32) -> F32x4 {
+    if PACKED {
+        F32x4::from_array([
+            ((bits >> 11) & 31) as f32,
+            ((bits >> 5) & 63) as f32,
+            (bits & 31) as f32,
+            1.0,
+        ])
+    } else {
+        let r = (bits >> 11) & 31;
+        let g = (bits >> 5) & 63;
+        let b = bits & 31;
+        F32x4::from_array([
+            ((r << 3) | (r >> 2)) as f32 / 255.,
+            ((g << 2) | (g >> 4)) as f32 / 255.,
+            ((b << 3) | (b >> 2)) as f32 / 255.,
+            1.,
+        ])
     }
 }
+
+#[inline(always)]
+fn expand_argb4444<const PACKED: bool>(bits: u32) -> F32x4 {
+    if PACKED {
+        F32x4::from_array([
+            ((bits >> 8) & 15) as f32,
+            ((bits >> 4) & 15) as f32,
+            (bits & 15) as f32,
+            ((bits >> 12) & 15) as f32,
+        ])
+    } else {
+        F32x4::from_array([
+            (((bits >> 8) & 15) * 17) as f32 / 255.,
+            (((bits >> 4) & 15) * 17) as f32 / 255.,
+            ((bits & 15) * 17) as f32 / 255.,
+            (((bits >> 12) & 15) * 17) as f32 / 255.,
+        ])
+    }
+}
+
+#[inline(always)]
+fn expand_argb1555<const PACKED: bool>(bits: u32) -> F32x4 {
+    if PACKED {
+        F32x4::from_array([
+            ((bits >> 10) & 31) as f32,
+            ((bits >> 5) & 31) as f32,
+            (bits & 31) as f32,
+            ((bits >> 15) & 1) as f32,
+        ])
+    } else {
+        let r = (bits >> 10) & 31;
+        let g = (bits >> 5) & 31;
+        let b = bits & 31;
+        let a = (bits >> 15) & 1;
+        F32x4::from_array([
+            ((r << 3) | (r >> 2)) as f32 / 255.,
+            ((g << 3) | (g >> 2)) as f32 / 255.,
+            ((b << 3) | (b >> 2)) as f32 / 255.,
+            (a * 255) as f32 / 255.,
+        ])
+    }
+}
+
+#[inline(always)]
+fn expand<const PACKED: bool>(format: u32, bits: u32) -> F32x4 {
+    match format {
+        1 => expand_rgb565::<PACKED>(bits),
+        2 | 4 => expand_argb4444::<PACKED>(bits),
+        3 => F32x4::from_array(unpack(bits)),
+        _ => expand_argb1555::<PACKED>(bits),
+    }
+}
+
+#[inline(always)]
 fn wrap(x: i32, size: usize, clamp: bool, mirror: bool) -> usize {
     if clamp {
         return x.clamp(0, size as i32 - 1) as usize;
@@ -34,24 +100,11 @@ fn wrap(x: i32, size: usize, clamp: bool, mirror: bool) -> usize {
     let n = x as usize;
     (if mirror && n & size != 0 { !n } else { n }) & (size - 1)
 }
+
 /// Interleave low coordinates (Y first); the longer dimension indexes
 /// consecutive squares rather than leaving holes in a rectangular texture.
+#[inline(always)]
 fn morton(x: usize, y: usize, side: usize) -> usize {
-    // All levels are powers of two, and wrapped coordinates fit ten
-    // bits. Only the longer axis can contribute a whole square.
-    static SPREAD: [u32; 1024] = {
-        let mut table = [0; 1024];
-        let mut i = 0;
-        while i < table.len() {
-            let mut v = i as u32;
-            v = (v | v << 8) & 0x00ff00ff;
-            v = (v | v << 4) & 0x0f0f0f0f;
-            v = (v | v << 2) & 0x33333333;
-            table[i] = (v | v << 1) & 0x55555555;
-            i += 1;
-        }
-        table
-    };
     let mask = side - 1;
     let block = ((x | y) & !mask) * side;
     block | ((SPREAD[x & mask] << 1) | SPREAD[y & mask]) as usize
@@ -84,6 +137,7 @@ fn twiddle_interleaves_all_ten_coordinate_bits() {
     assert_eq!(morton(512, 0, 512), 512 * 512);
 }
 
+#[inline(always)]
 pub(super) fn finish(tcw: u32, color: Color) -> Color {
     let fmt = tcw >> 27 & 7;
     // The Mac sampler keeps the largest whole multiple of each
@@ -94,7 +148,102 @@ pub(super) fn finish(tcw: u32, color: Color) -> Color {
         2 | 4 => ([272.; 4], [4080.; 4]),
         _ => return color,
     };
-    std::array::from_fn(|i| (color[i] * units[i]).round() / scale[i])
+    F32x4::from_array(color)
+        .mul(F32x4::from_array(units))
+        .round_away()
+        .div(F32x4::from_array(scale))
+        .to_array()
+}
+
+#[inline(always)]
+fn read_u16_8m(vram16: &[[u8; 2]; 0x40_0000], idx: usize) -> u32 {
+    u16::from_le_bytes(vram16[idx & 0x3f_ffff]) as u32
+}
+
+#[inline(always)]
+fn fetch4_uncompressed<const PACKED: bool>(
+    vram16: &[[u8; 2]; 0x40_0000],
+    fmt: u32,
+    base16: usize,
+    i00: usize,
+    i10: usize,
+    i01: usize,
+    i11: usize,
+) -> (F32x4, F32x4, F32x4, F32x4) {
+    let b00 = read_u16_8m(vram16, base16 + i00);
+    let b10 = read_u16_8m(vram16, base16 + i10);
+    let b01 = read_u16_8m(vram16, base16 + i01);
+    let b11 = read_u16_8m(vram16, base16 + i11);
+    match fmt {
+        1 => (
+            expand_rgb565::<PACKED>(b00),
+            expand_rgb565::<PACKED>(b10),
+            expand_rgb565::<PACKED>(b01),
+            expand_rgb565::<PACKED>(b11),
+        ),
+        2 | 4 => (
+            expand_argb4444::<PACKED>(b00),
+            expand_argb4444::<PACKED>(b10),
+            expand_argb4444::<PACKED>(b01),
+            expand_argb4444::<PACKED>(b11),
+        ),
+        _ => (
+            expand_argb1555::<PACKED>(b00),
+            expand_argb1555::<PACKED>(b10),
+            expand_argb1555::<PACKED>(b01),
+            expand_argb1555::<PACKED>(b11),
+        ),
+    }
+}
+
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "hot 4-tap VQ bilinear texel fetch"
+)]
+fn fetch4_vq16<const PACKED: bool>(
+    vram: &[u8; 0x80_0000],
+    vram16: &[[u8; 2]; 0x40_0000],
+    fmt: u32,
+    base: usize,
+    start: usize,
+    i00: usize,
+    i10: usize,
+    i01: usize,
+    i11: usize,
+) -> (F32x4, F32x4, F32x4, F32x4) {
+    let base16 = base >> 1;
+    let idx_base = base + 2048 + (start >> 2);
+    let slot_override = start == 3;
+    let fetch = |idx: usize| -> u32 {
+        let code = vram[(idx_base + (idx >> 2)) & 0x7f_ffff] as usize;
+        let slot = if slot_override { 3 } else { idx & 3 };
+        read_u16_8m(vram16, base16 + (code << 2) + slot)
+    };
+    let b00 = fetch(i00);
+    let b10 = fetch(i10);
+    let b01 = fetch(i01);
+    let b11 = fetch(i11);
+    match fmt {
+        1 => (
+            expand_rgb565::<PACKED>(b00),
+            expand_rgb565::<PACKED>(b10),
+            expand_rgb565::<PACKED>(b01),
+            expand_rgb565::<PACKED>(b11),
+        ),
+        2 | 4 => (
+            expand_argb4444::<PACKED>(b00),
+            expand_argb4444::<PACKED>(b10),
+            expand_argb4444::<PACKED>(b01),
+            expand_argb4444::<PACKED>(b11),
+        ),
+        _ => (
+            expand_argb1555::<PACKED>(b00),
+            expand_argb1555::<PACKED>(b10),
+            expand_argb1555::<PACKED>(b01),
+            expand_argb1555::<PACKED>(b11),
+        ),
+    }
 }
 
 impl Pvr {
@@ -105,6 +254,7 @@ impl Pvr {
 
     // gltex.cpp uploads 16-bit textures directly on macOS. The independent
     // TexConvFP32 oracle instead requests the 32-bit staging conversion.
+    #[inline(always)]
     pub(super) fn sample_as<const PACKED: bool>(
         &self,
         vram: &[u8],
@@ -128,52 +278,116 @@ impl Pvr {
         } else {
             width
         };
-        let texel = |u: i32, v: i32| {
-            let x = wrap(u, width, tsp & (1 << 16) != 0, tsp & (1 << 18) != 0);
-            let y = wrap(v, height, tsp & (1 << 15) != 0, tsp & (1 << 17) != 0);
-            let i = if planar {
-                y * stride + x
-            } else {
-                morton(x, y, width.min(height))
-            };
-            // Mips are stored smallest first, starting after three pad texels.
-            let start = if mip { 3 + (width * width - 1) / 3 } else { 0 };
-            self.texel::<PACKED>(vram, tcw, i, start, planar)
-        };
+        let start = if mip { 3 + (width * width - 1) / 3 } else { 0 };
+        let base = (tcw as usize & 0x1fffff) * 8;
+        let vq = tcw & (1 << 30) != 0;
+        let clamp_u = tsp & (1 << 16) != 0;
+        let mirror_u = tsp & (1 << 18) != 0;
+        let clamp_v = tsp & (1 << 15) != 0;
+        let mirror_v = tsp & (1 << 17) != 0;
+
         let x = uv[0] * width as f32;
         let y = uv[1] * height as f32;
         if tsp & 0x6000 == 0 {
-            return texel(x.floor() as i32, y.floor() as i32);
+            let ux = wrap(x.floor() as i32, width, clamp_u, mirror_u);
+            let vy = wrap(y.floor() as i32, height, clamp_v, mirror_v);
+            let i = if planar {
+                vy * stride + ux
+            } else {
+                morton(ux, vy, width.min(height))
+            };
+            return self
+                .texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i, start, planar)
+                .to_array();
         }
         // The Mac GL sampler snaps linear weights to 1/256 of a texel.
-        let coord = |n: f32| (n - 0.5).mul_add(256., 0.5).floor() / 256.;
-        let x = coord(x);
-        let y = coord(y);
-        let u = x.floor() as i32;
-        let v = y.floor() as i32;
-        let mix = |a: Color, b: Color, f: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f);
-        let row = |j| mix(texel(u, j), texel(u.saturating_add(1), j), x - x.floor());
-        mix(row(v), row(v.saturating_add(1)), y - y.floor())
+        let fx_raw = (x - 0.5).mul_add(256., 0.5).floor() * (1.0 / 256.0);
+        let fy_raw = (y - 0.5).mul_add(256., 0.5).floor() * (1.0 / 256.0);
+        let fx_floor = fx_raw.floor();
+        let fy_floor = fy_raw.floor();
+        let u = fx_floor as i32;
+        let v = fy_floor as i32;
+        let wx = fx_raw - fx_floor;
+        let wy = fy_raw - fy_floor;
+
+        let x0 = wrap(u, width, clamp_u, mirror_u);
+        let x1 = wrap(u.saturating_add(1), width, clamp_u, mirror_u);
+        let y0 = wrap(v, height, clamp_v, mirror_v);
+        let y1 = wrap(v.saturating_add(1), height, clamp_v, mirror_v);
+
+        let (i00, i10, i01, i11) = if planar {
+            let r0 = y0 * stride;
+            let r1 = y1 * stride;
+            (r0 + x0, r0 + x1, r1 + x0, r1 + x1)
+        } else {
+            let side = width.min(height);
+            let mask = side - 1;
+            let sx0 = (SPREAD[x0 & mask] << 1) as usize;
+            let sx1 = (SPREAD[x1 & mask] << 1) as usize;
+            let sy0 = SPREAD[y0 & mask] as usize;
+            let sy1 = SPREAD[y1 & mask] as usize;
+            let bx0 = x0 & !mask;
+            let bx1 = x1 & !mask;
+            let by0 = y0 & !mask;
+            let by1 = y1 & !mask;
+            (
+                ((bx0 | by0) * side) | sx0 | sy0,
+                ((bx1 | by0) * side) | sx1 | sy0,
+                ((bx0 | by1) * side) | sx0 | sy1,
+                ((bx1 | by1) * side) | sx1 | sy1,
+            )
+        };
+
+        let (c00, c10, c01, c11) = if let Ok(vram_arr) = <&[u8; 0x80_0000]>::try_from(vram)
+            && !matches!(fmt, 3 | 5 | 6)
+        {
+            let vram16: &[[u8; 2]; 0x40_0000] = vram_arr.as_chunks::<2>().0.try_into().unwrap();
+            if !vq {
+                let base16 = (base >> 1) + start;
+                fetch4_uncompressed::<PACKED>(vram16, fmt, base16, i00, i10, i01, i11)
+            } else {
+                fetch4_vq16::<PACKED>(vram_arr, vram16, fmt, base, start, i00, i10, i01, i11)
+            }
+        } else {
+            (
+                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i00, start, planar),
+                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i10, start, planar),
+                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i01, start, planar),
+                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i11, start, planar),
+            )
+        };
+        let row0 = c00.lerp(c10, wx);
+        let row1 = c01.lerp(c11, wx);
+        row0.lerp(row1, wy).to_array()
     }
-    fn texel<const PACKED: bool>(
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments, reason = "hot fast-path texel fetch")]
+    fn texel_fast<const PACKED: bool>(
         &self,
         vram: &[u8],
         tcw: u32,
+        fmt: u32,
+        base: usize,
+        vq: bool,
         index: usize,
         start: usize,
         planar: bool,
-    ) -> Color {
-        let base = (tcw as usize & 0x1fffff) * 8;
-        let fmt = tcw >> 27 & 7;
+    ) -> F32x4 {
+        let read = |addr: usize| vram[addr & 0x7fffff];
+        // Fast path: non-VQ 16-bit uncompressed formats (RGB565, ARGB1555, ARGB4444, Bump, Reserved)
+        if !vq && !matches!(fmt, 3 | 5 | 6) {
+            let p = (base + (index + start) * 2) & 0x7fffff;
+            let lo = vram[p];
+            let hi = vram[(p + 1) & 0x7fffff];
+            return expand::<PACKED>(fmt, u16::from_le_bytes([lo, hi]) as u32);
+        }
         let per_word = match fmt {
             5 => 16,
             6 => 8,
             _ => 4,
         };
-        let read = |addr: usize| vram[addr & 0x7fffff];
-        let (addr, i) = if tcw & (1 << 30) != 0 {
-            // The 1x1 VQ level takes the lower-right sample. A lone YUV
-            // texel has no chroma partner, so use the 2x2 level for VQ.
+        let (addr, i) = if vq {
             let level = if start == 3 && fmt == 3 { 1 } else { start / 4 };
             let code = read(base + 2048 + level + index / per_word);
             let slot = if start == 3 { 3 } else { index % per_word };
@@ -190,7 +404,7 @@ impl Pvr {
             return expand::<false>(self.read(0x108) & 3, self.read(0x1000 + palette * 4));
         }
         let p = addr + i * 2;
-        if fmt == 3 && start == 3 && tcw & (1 << 30) == 0 {
+        if fmt == 3 && start == 3 && !vq {
             return expand::<false>(1, u16::from_le_bytes([read(p), read(p + 1)]) as u32);
         }
         if fmt == 3 {
@@ -198,13 +412,12 @@ impl Pvr {
             let y = read(p + 1) as i32;
             let u = read(p & !dx) as i32 - 128;
             let v = read(p | dx) as i32 - 128;
-            return [
-                y + v * 11 / 8,
-                y - (11 * u + 22 * v) / 32,
-                y + 110 * u / 64,
-                255,
-            ]
-            .map(|c| c.clamp(0, 255) as f32 / 255.);
+            return F32x4::from_array([
+                (y + v * 11 / 8).clamp(0, 255) as f32 / 255.,
+                (y - (11 * u + 22 * v) / 32).clamp(0, 255) as f32 / 255.,
+                (y + 110 * u / 64).clamp(0, 255) as f32 / 255.,
+                1.,
+            ]);
         }
         expand::<PACKED>(fmt, u16::from_le_bytes([read(p), read(p + 1)]) as u32)
     }

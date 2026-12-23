@@ -119,26 +119,54 @@ impl Pvr {
         let mut pixels = vec![border; width * height];
         if control & 1 != 0 && self.read(0xe8) & 8 == 0 {
             let low = (control >> 4) & 7;
-            for (y, row) in pixels.chunks_mut(width).enumerate() {
-                for (x, dst) in row.iter_mut().enumerate() {
-                    let c = word(vram, ((base + y * stride) & !3) + x * bpp);
-                    let rgb = match format {
-                        0 => {
-                            (((c >> 10) & 31) << 19)
-                                | (((c >> 5) & 31) << 11)
-                                | ((c & 31) << 3)
-                                | (low * 0x010101)
-                        }
-                        1 => {
-                            (((c >> 11) & 31) << 19)
-                                | (((c >> 5) & 63) << 10)
-                                | ((c & 31) << 3)
-                                | (low * 0x010001)
-                                | ((low & 3) << 8)
-                        }
-                        _ => c,
-                    };
-                    *dst = 0xff000000 | rgb;
+            if let (1, Ok(vram8)) = (format, <&[u8; 0x80_0000]>::try_from(vram)) {
+                let v16: &[[u8; 2]; 0x40_0000] = vram8.as_chunks::<2>().0.try_into().unwrap();
+                let lo_mask = 0xff00_0000 | (low * 0x010001) | ((low & 3) << 8);
+                for (y, row) in pixels.chunks_mut(width).enumerate() {
+                    let row_base = (base + y * stride) & !3;
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        let c = u32::from(u16::from_le_bytes(v16[narrow(row_base + x * 2) >> 1]));
+                        *dst = lo_mask
+                            | (((c >> 11) & 31) << 19)
+                            | (((c >> 5) & 63) << 10)
+                            | ((c & 31) << 3);
+                    }
+                }
+            } else if let (0, Ok(vram8)) = (format, <&[u8; 0x80_0000]>::try_from(vram)) {
+                let v16: &[[u8; 2]; 0x40_0000] = vram8.as_chunks::<2>().0.try_into().unwrap();
+                let lo_mask = 0xff00_0000 | (low * 0x010101);
+                for (y, row) in pixels.chunks_mut(width).enumerate() {
+                    let row_base = (base + y * stride) & !3;
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        let c = u32::from(u16::from_le_bytes(v16[narrow(row_base + x * 2) >> 1]));
+                        *dst = lo_mask
+                            | (((c >> 10) & 31) << 19)
+                            | (((c >> 5) & 31) << 11)
+                            | ((c & 31) << 3);
+                    }
+                }
+            } else {
+                for (y, row) in pixels.chunks_mut(width).enumerate() {
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        let c = word(vram, ((base + y * stride) & !3) + x * bpp);
+                        let rgb = match format {
+                            0 => {
+                                (((c >> 10) & 31) << 19)
+                                    | (((c >> 5) & 31) << 11)
+                                    | ((c & 31) << 3)
+                                    | (low * 0x010101)
+                            }
+                            1 => {
+                                (((c >> 11) & 31) << 19)
+                                    | (((c >> 5) & 63) << 10)
+                                    | ((c & 31) << 3)
+                                    | (low * 0x010001)
+                                    | ((low & 3) << 8)
+                            }
+                            _ => c,
+                        };
+                        *dst = 0xff000000 | rgb;
+                    }
                 }
             }
         }
@@ -260,6 +288,10 @@ impl Surface {
         self.height = rows;
         self.pixels = scaled;
     }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "monomorphized 16/32-bit narrow/wide framebuffer commit fast paths"
+    )]
     pub fn commit(self, vram: &mut [u8]) {
         let format = self.control & 7;
         let bpp = [2, 2, 2, 2, 3, 4, 4, 0][format as usize];
@@ -273,8 +305,155 @@ impl Surface {
             self.width * bpp
         };
         let [left, top, right, bottom] = self.clip;
+        let x_end = right.min(pitch / bpp);
+        if left >= x_end || top >= bottom {
+            return;
+        }
+        let dither = self.control & 8 != 0;
+        if let Ok(vram8) = <&mut [u8; 0x80_0000]>::try_from(&mut *vram) {
+            if bpp == 2 && (self.base & 1) == 0 && (pitch & 1) == 0 {
+                let v16: &mut [[u8; 2]; 0x40_0000] =
+                    vram8.as_chunks_mut::<2>().0.try_into().unwrap();
+                const BAYER: [[u32; 4]; 4] =
+                    [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+                let high0 = self.control & 0x8000;
+                let thresh3 = (self.control >> 16) & 255;
+                if !dither {
+                    for y in top..bottom {
+                        let src_row = &self.pixels[y * self.width..];
+                        let row_addr = self.base + y * pitch;
+                        for (x, &c) in src_row[..x_end].iter().enumerate().skip(left) {
+                            let packed: u16 = match format {
+                                1 => {
+                                    ((((c >> 16) & 0xf8) << 8)
+                                        | (((c >> 8) & 0xfc) << 3)
+                                        | ((c & 0xf8) >> 3))
+                                        as u16
+                                }
+                                0 => {
+                                    (high0
+                                        | (((c >> 16) & 0xf8) << 7)
+                                        | (((c >> 8) & 0xf8) << 2)
+                                        | ((c & 0xf8) >> 3))
+                                        as u16
+                                }
+                                3 => {
+                                    let high = u32::from((c >> 24) >= thresh3) << 15;
+                                    (high
+                                        | (((c >> 16) & 0xf8) << 7)
+                                        | (((c >> 8) & 0xf8) << 2)
+                                        | ((c & 0xf8) >> 3))
+                                        as u16
+                                }
+                                _ => {
+                                    ((((c >> 24) & 0xf0) << 8)
+                                        | (((c >> 16) & 0xf0) << 4)
+                                        | ((c >> 8) & 0xf0)
+                                        | ((c & 0xf0) >> 4))
+                                        as u16
+                                }
+                            };
+                            let addr = row_addr + x * 2;
+                            let dst = if wide { addr & 0x7ffffe } else { narrow(addr) };
+                            v16[dst >> 1] = packed.to_le_bytes();
+                        }
+                    }
+                } else if format == 1 && !wide {
+                    for y in top..bottom {
+                        let src_row = &self.pixels[y * self.width..];
+                        let row_addr = self.base + y * pitch;
+                        let brow = BAYER[y & 3];
+                        for (x, &c) in src_row[..x_end].iter().enumerate().skip(left) {
+                            let d = brow[x & 3];
+                            let d5 = d >> 1;
+                            let d6 = d >> 2;
+                            let r = (c >> 16) & 255;
+                            let g = (c >> 8) & 255;
+                            let b = c & 255;
+                            let packed = ((((r + d5).min(255) >> 3) << 11)
+                                | (((g + d6).min(255) >> 2) << 5)
+                                | ((b + d5).min(255) >> 3))
+                                as u16;
+                            let dst = narrow(row_addr + x * 2);
+                            v16[dst >> 1] = packed.to_le_bytes();
+                        }
+                    }
+                } else {
+                    for y in top..bottom {
+                        let src_row = &self.pixels[y * self.width..];
+                        let row_addr = self.base + y * pitch;
+                        let brow = BAYER[y & 3];
+                        for (x, &c) in src_row[..x_end].iter().enumerate().skip(left) {
+                            let d = brow[x & 3];
+                            let r = (c >> 16) & 255;
+                            let g = (c >> 8) & 255;
+                            let b = c & 255;
+                            let packed: u16 = match format {
+                                1 => {
+                                    let d5 = d >> 1;
+                                    let d6 = d >> 2;
+                                    ((((r + d5).min(255) >> 3) << 11)
+                                        | (((g + d6).min(255) >> 2) << 5)
+                                        | ((b + d5).min(255) >> 3))
+                                        as u16
+                                }
+                                0 => {
+                                    let d5 = d >> 1;
+                                    (high0
+                                        | (((r + d5).min(255) >> 3) << 10)
+                                        | (((g + d5).min(255) >> 3) << 5)
+                                        | ((b + d5).min(255) >> 3))
+                                        as u16
+                                }
+                                3 => {
+                                    let d5 = d >> 1;
+                                    let high = u32::from((c >> 24) >= thresh3) << 15;
+                                    (high
+                                        | (((r + d5).min(255) >> 3) << 10)
+                                        | (((g + d5).min(255) >> 3) << 5)
+                                        | ((b + d5).min(255) >> 3))
+                                        as u16
+                                }
+                                _ => {
+                                    let a = c >> 24;
+                                    ((((a + d).min(255) >> 4) << 12)
+                                        | (((r + d).min(255) >> 4) << 8)
+                                        | (((g + d).min(255) >> 4) << 4)
+                                        | ((b + d).min(255) >> 4))
+                                        as u16
+                                }
+                            };
+                            let addr = row_addr + x * 2;
+                            let dst = if wide { addr & 0x7ffffe } else { narrow(addr) };
+                            v16[dst >> 1] = packed.to_le_bytes();
+                        }
+                    }
+                }
+                return;
+            }
+            if bpp == 4 && (self.base & 3) == 0 && (pitch & 3) == 0 {
+                let v32: &mut [[u8; 4]; 0x20_0000] =
+                    vram8.as_chunks_mut::<4>().0.try_into().unwrap();
+                let alpha_mask = (self.control << 16) & 0xff00_0000;
+                for y in top..bottom {
+                    let src_row = &self.pixels[y * self.width..];
+                    let row_addr = self.base + y * pitch;
+                    for (x, &c) in src_row[..x_end].iter().enumerate().skip(left) {
+                        let packed = if format == 5 {
+                            (c & 0xff_ffff) | alpha_mask
+                        } else {
+                            c
+                        };
+                        let addr = row_addr + x * 4;
+                        let dst = if wide { addr & 0x7ffffc } else { narrow(addr) };
+                        v32[dst >> 2] = packed.to_le_bytes();
+                    }
+                }
+                return;
+            }
+        }
         for y in top..bottom {
-            for x in left..right.min(pitch / bpp) {
+            for x in left..x_end {
                 let address = self.base + y * pitch + x * bpp;
                 let c = self.pixels[y * self.width + x];
                 let bytes = pack(c, self.control, x, y).to_le_bytes();

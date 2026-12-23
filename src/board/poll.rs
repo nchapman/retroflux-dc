@@ -118,9 +118,14 @@ impl Board {
         cycles
     }
 
+    #[cfg(test)]
     pub(crate) fn fold_poll(&mut self, cpu: &mut Cpu, budget: u64) -> u64 {
+        self.fold_poll_with_period(cpu, budget).0
+    }
+
+    pub(crate) fn fold_poll_with_period(&mut self, cpu: &mut Cpu, budget: u64) -> (u64, u32) {
         if cpu.sleeping || budget < 2 {
-            return 0;
+            return (0, 0);
         }
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::PollProbes, 1);
@@ -135,11 +140,11 @@ impl Board {
         for _ in 0..32 {
             let Ok(cost) = trial.step_decoded(&mut bus) else {
                 let slot = bus.slot;
-                return self.fold_counted(cpu, budget, slot);
+                return (self.fold_counted(cpu, budget, slot), 0);
             };
             duration += u64::from(cost);
             if bus.changed || trial.sleeping {
-                return 0;
+                return (0, 0);
             }
             if trial.pc == cpu.pc {
                 // Include the timing state, banked registers and delay-slot effects.
@@ -153,11 +158,11 @@ impl Board {
                         add(Counter::PollTurns, turns);
                         add(Counter::PollCycles, turns * duration);
                     }
-                    return turns * duration;
+                    return (turns * duration, duration as u32);
                 }
-                return 0;
+                return (0, 0);
             }
         }
-        0
+        (0, 0)
     }
 }

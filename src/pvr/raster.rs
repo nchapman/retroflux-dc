@@ -8,9 +8,12 @@ mod rows;
 #[cfg(feature = "hardware")]
 pub(super) use hardware::Hardware;
 
+#[cfg(feature = "hardware")]
+use super::ta::pack;
 use super::{
     Pvr, Surface,
-    ta::{Attr, Color, Material, Pass, Triangle, Vertex, pack, unpack},
+    simd::F32x4,
+    ta::{Attr, Color, Material, Pass, Triangle, Vertex, unpack},
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -189,6 +192,10 @@ impl<'a> Primitive<'a> {
             .iter()
             .all(|e| e.contains(f64::from(x) * 256., f64::from(y) * 256.))
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "hot pixel shader avoids extra struct packing"
+    )]
     fn sample(&self, x: f32, y: f32) -> Option<([f32; 2], f32)> {
         if !self.covers(x, y) {
             return None;
@@ -236,11 +243,22 @@ impl<'a> Primitive<'a> {
         if self.t.m.pcw & 2 != 0 {
             // GL interpolates base color multiplied by reciprocal W.
             // Leave it projected until the fragment's shading mode is known.
-            attr.color = std::array::from_fn(|i| {
-                let [x, y, w] = v.each_ref().map(|p| p.attr[index].color[i] * p.z);
-                x + weights[0] * (y - x) + weights[1] * (w - x)
-            });
-            attr.offset = std::array::from_fn(|i| vary(a.offset[i], b.offset[i], c.offset[i]));
+            let ca = F32x4::from_array(a.color).mul(F32x4::splat(v[0].z));
+            let cb = F32x4::from_array(b.color).mul(F32x4::splat(v[1].z));
+            let cc = F32x4::from_array(c.color).mul(F32x4::splat(v[2].z));
+            attr.color = ca
+                .add(F32x4::splat(weights[0]).mul(cb.sub(ca)))
+                .add(F32x4::splat(weights[1]).mul(cc.sub(ca)))
+                .to_array();
+            if self.t.m.pcw & 4 != 0 || (self.t.m.tcw[index] >> 27 & 7 == 4) {
+                let oa = F32x4::from_array(a.offset);
+                let ob = F32x4::from_array(b.offset);
+                let oc = F32x4::from_array(c.offset);
+                attr.offset = oa
+                    .add(F32x4::splat(t).mul(ob.sub(oa)))
+                    .add(F32x4::splat(u).mul(oc.sub(oa)))
+                    .to_array();
+            }
         }
         attr
     }
@@ -334,18 +352,48 @@ fn depth_test(mode: u32, z: f32, old: f32) -> bool {
         _ => true,
     }
 }
-fn blend(src: Color, dst: Color, tsp: u32) -> Color {
-    let factor = |mode: u32, other: f32| match mode & 7 {
-        0 => 0.,
-        1 => 1.,
-        2 => other,
-        3 => 1. - other,
-        4 => src[3],
-        5 => 1. - src[3],
-        6 => dst[3],
-        _ => 1. - dst[3],
+#[inline(always)]
+fn blend_fast(src: Color, dst_px: u32, tsp: u32) -> u32 {
+    let mode = tsp >> 26;
+    // Fast path: opaque replacement (src=ONE, dst=ZERO -> mode == 8)
+    if mode == 8 {
+        return F32x4::from_array(src).pack_argb8();
+    }
+    let s = F32x4::from_array(src);
+    let d = F32x4::unpack_argb8(dst_px);
+    // Fast path: standard alpha blend (src=SRC_ALPHA=4, dst=INV_SRC_ALPHA=5 -> mode == (4<<3)|5 == 37)
+    if mode == 37 {
+        let a = F32x4::splat(src[3]);
+        let ia = F32x4::splat(1. - src[3]);
+        return s.mul(a).add(d.mul(ia)).pack_argb8();
+    }
+    // Fast path: additive blend (src=SRC_ALPHA=4, dst=ONE=1 -> mode == 33)
+    if mode == 33 {
+        let a = F32x4::splat(src[3]);
+        return s.mul(a).add(d).pack_argb8();
+    }
+    let dst = d.to_array();
+    let sf = match (tsp >> 29) & 7 {
+        0 => F32x4::splat(0.),
+        1 => F32x4::splat(1.),
+        2 => d,
+        3 => F32x4::splat(1.).sub(d),
+        4 => F32x4::splat(src[3]),
+        5 => F32x4::splat(1. - src[3]),
+        6 => F32x4::splat(dst[3]),
+        _ => F32x4::splat(1. - dst[3]),
     };
-    std::array::from_fn(|i| src[i] * factor(tsp >> 29, dst[i]) + dst[i] * factor(tsp >> 26, src[i]))
+    let df = match (tsp >> 26) & 7 {
+        0 => F32x4::splat(0.),
+        1 => F32x4::splat(1.),
+        2 => s,
+        3 => F32x4::splat(1.).sub(s),
+        4 => F32x4::splat(src[3]),
+        5 => F32x4::splat(1. - src[3]),
+        6 => F32x4::splat(dst[3]),
+        _ => F32x4::splat(1. - dst[3]),
+    };
+    s.mul(sf).add(d.mul(df)).pack_argb8()
 }
 fn shadowed(volumes: &[&Primitive<'_>], list: u32, x: f32, y: f32, z: f32) -> bool {
     let mut parity = false;
@@ -376,6 +424,8 @@ struct Render<'a> {
     p: &'a Pvr,
     vram: &'a [u8],
     size: [usize; 2],
+    row_stride: usize,
+    origin_x: usize,
     pixels: &'a mut [u32],
     #[cfg(feature = "profile")]
     work: [u64; 2],
@@ -425,21 +475,26 @@ impl Pvr {
             if passes.len() == 1 && self.try_hardware(vram, pass, &prims, &mut target) {
                 break;
             }
-            depth.resize(count, 0.);
-            secondary.resize(count, 0);
+            let single_pass = passes.len() == 1;
+            if !single_pass {
+                depth.resize(count, 0.);
+                secondary.resize(count, 0);
+            }
             #[cfg(feature = "profile")]
             crate::profile::add(crate::profile::Counter::PvrTriangles, prims.len() as u64);
             Render {
                 p: self,
                 vram,
                 size: [target.width, target.height],
+                row_stride: target.width,
+                origin_x: 0,
                 pixels: &mut target.pixels,
                 depth: &mut depth,
                 secondary: &mut secondary,
                 #[cfg(feature = "profile")]
                 work: [0; 2],
             }
-            .tiles(pass, &prims);
+            .tiles(pass, &prims, single_pass);
         }
         self.queue_display(&target);
         target.resolve(self, vram);
@@ -447,11 +502,18 @@ impl Pvr {
     }
     fn fog(&self, z: f32) -> f32 {
         let d = self.read(0xb8);
-        let density = (d >> 8 & 255) as f32 / 128. * 2f32.powi(d as i8 as i32);
+        let exp = d as i8 as i32;
+        let density = if exp >= -119 {
+            (d >> 8 & 255) as f32 * f32::from_bits(((exp + 120) as u32) << 23)
+        } else {
+            (d >> 8 & 255) as f32 / 128. * 2f32.powi(exp)
+        };
         let arg = (density / z).clamp(1., 255.9999);
-        let exponent = arg.log2().floor();
-        let m = arg * 16. / 2f32.powf(exponent) - 16.;
-        let pair = self.read(0x200 + 4 * (16 * exponent as u32 + m as u32));
+        let bits = arg.to_bits();
+        let exponent = (bits >> 23) - 127;
+        let inv_pow2 = f32::from_bits((127 - exponent) << 23);
+        let m = arg * 16. * inv_pow2 - 16.;
+        let pair = self.read(0x200 + 4 * (16 * exponent + m as u32));
         let first = (pair >> 8 & 255) as f32;
         let next = (pair & 255) as f32;
         (first + (next - first) * m.fract()) / 255.
@@ -476,26 +538,30 @@ impl Render<'_> {
                 }
             }
         }
-        for (i, bin) in bins.iter_mut().enumerate() {
-            let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
-            let (draws, volumes) = bin.split_at(mid);
-            groups::visit(draws, [i * 32, y], |draws| {
-                for (k, prim) in draws.iter().enumerate() {
-                    let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
-                        draws.get(n).copied().filter(|p| {
-                            let (first, second) = if p.submission < prim.submission {
-                                (*p, *prim)
-                            } else {
-                                (*prim, *p)
-                            };
-                            second.t.continues_strip && first.submission + 1 == second.submission
-                        })
-                    });
-                    self.draw(pass, prim, volumes, [i * 32, y], adjacent);
-                }
-            });
+        for (i, bin) in bins.iter().enumerate() {
+            self.tile(i * 32, y, pass, bin);
         }
     }
+    fn tile(&mut self, tx: usize, ty: usize, pass: &Pass, bin: &[&Primitive]) {
+        let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
+        let (draws, volumes) = bin.split_at(mid);
+        groups::visit(draws, [tx, ty], |draws| {
+            for (k, prim) in draws.iter().enumerate() {
+                let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
+                    draws.get(n).copied().filter(|p| {
+                        let (first, second) = if p.submission < prim.submission {
+                            (*p, *prim)
+                        } else {
+                            (*prim, *p)
+                        };
+                        second.t.continues_strip && first.submission + 1 == second.submission
+                    })
+                });
+                self.draw(pass, prim, volumes, [tx, ty], adjacent);
+            }
+        });
+    }
+    #[allow(clippy::too_many_lines, reason = "hot tile rasterizer inner loop")]
     fn draw(
         &mut self,
         pass: &Pass,
@@ -508,6 +574,13 @@ impl Render<'_> {
         let (mode, write) = depth_state(m, pass.autosort);
         let volume_list = if m.list == 2 && !pass.shared { 3 } else { 1 };
         let [l, t, r, b] = prim.bounds;
+        let x0 = tx.max(l);
+        let x1 = (tx + 32).min(r);
+        let y0 = ty.max(t);
+        let y1 = (ty + 32).min(b);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let planes = prim.nearest_planes(tx, ty);
         let colors = [
             prim.gouraud_planes(tx, ty, 0),
@@ -517,17 +590,49 @@ impl Render<'_> {
                 None
             },
         ];
-        for y in ty.max(t)..(ty + 32).min(b) {
-            for x in tx.max(l)..(tx + 32).min(r) {
-                let pixel = (y - ty) * self.size[0] + x;
-                let (sx, sy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let Some((weights, z)) = prim.sample(sx, sy) else {
+        let [c0, c1, c2] = &prim.coverage;
+        let dx0 = c0.x * 256.;
+        let dx1 = c1.x * 256.;
+        let dx2 = c2.x * 256.;
+        let qm0 = dx0.abs() + (c0.y * 256.).abs() + 1.;
+        let qm1 = dx1.abs() + (c1.y * 256.).abs() + 1.;
+        let qm2 = dx2.abs() + (c2.y * 256.).abs() + 1.;
+        let x0_256 = (x0 as f64 + 0.5) * 256.;
+        let [pa, pb, pc] = prim.points;
+        let [va, vb, vc] = &prim.t.v;
+        let inv_area_denom = prim.area;
+        let has_shadow = m.pcw & 128 != 0 && !volumes.is_empty();
+        for y in y0..y1 {
+            let sy = y as f32 + 0.5;
+            let y_256 = f64::from(sy) * 256.;
+            let mut e0 = c0.x * x0_256 + c0.y * y_256 + c0.bias;
+            let mut e1 = c1.x * x0_256 + c1.y * y_256 + c1.bias;
+            let mut e2 = c2.x * x0_256 + c2.y * y_256 + c2.bias;
+            let row_base = (y - ty) * self.row_stride;
+            for x in x0..x1 {
+                let ce0 = e0;
+                let ce1 = e1;
+                let ce2 = e2;
+                e0 += dx0;
+                e1 += dx1;
+                e2 += dx2;
+                if ce0 < 0. || ce1 < 0. || ce2 < 0. {
                     continue;
-                };
+                }
+                let sx = x as f32 + 0.5;
+                let weights = [
+                    edge(pc, pa, sx, sy) / inv_area_denom,
+                    edge(pa, pb, sx, sy) / inv_area_denom,
+                ];
+                let z = va.z + (vb.z - va.z) * weights[0] + (vc.z - va.z) * weights[1];
+                if !z.is_finite() || z <= 0. {
+                    continue;
+                }
+                let pixel = row_base + (x - self.origin_x);
                 if !depth_test(mode, z, self.depth[pixel]) {
                     continue;
                 }
-                let shadow = m.pcw & 128 != 0 && shadowed(volumes, volume_list, sx, sy, z);
+                let shadow = has_shadow && shadowed(volumes, volume_list, sx, sy, z);
                 let second = usize::from(shadow && m.pcw & 64 != 0);
                 let mut attr = prim.interpolate(second, weights, z);
                 if second == 0
@@ -555,7 +660,16 @@ impl Render<'_> {
                     self.work[0] += 1;
                     self.work[1] += u64::from(m.pcw & 8 != 0);
                 }
-                let mut src = self.shade(prim, second, attr, fragment_z, [x, y], adjacent);
+                let interior_quad = ce0 >= qm0 && ce1 >= qm1 && ce2 >= qm2;
+                let mut src = self.shade(
+                    prim,
+                    second,
+                    attr,
+                    fragment_z,
+                    [x, y],
+                    adjacent,
+                    interior_quad,
+                );
                 if m.list == 4 {
                     if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
                         continue;
@@ -568,20 +682,24 @@ impl Render<'_> {
                     }
                 }
                 if tsp & 1 << 25 != 0 {
-                    src = unpack(self.secondary[pixel]);
+                    src = F32x4::unpack_argb8(self.secondary[pixel]).to_array();
                 }
                 let dest = if tsp & 1 << 24 != 0 {
                     &mut self.secondary[pixel]
                 } else {
                     &mut self.pixels[pixel]
                 };
-                *dest = pack(blend(src, unpack(*dest), tsp));
+                *dest = blend_fast(src, *dest, tsp);
                 if write {
                     self.depth[pixel] = z;
                 }
             }
         }
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "hot pixel shader avoids extra struct packing"
+    )]
     fn shade(
         &self,
         prim: &Primitive,
@@ -590,6 +708,7 @@ impl Render<'_> {
         z: f32,
         pixel: [usize; 2],
         adjacent: [Option<&Primitive>; 2],
+        interior_quad: bool,
     ) -> Color {
         let m = prim.t.m;
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
@@ -603,7 +722,7 @@ impl Render<'_> {
         // first changes RGBA8 rounding at half-byte boundaries.
         let modulate = projected && m.pcw & 8 != 0 && matches!(shading, 1 | 3);
         if projected && !modulate {
-            c = c.map(|channel| channel / z);
+            c = F32x4::from_array(c).div(F32x4::splat(z)).to_array();
         }
         if tsp & 1 << 20 == 0 {
             c[3] = 1.;
@@ -614,7 +733,7 @@ impl Render<'_> {
         }
         let bump = tcw >> 27 & 7 == 4;
         if m.pcw & 8 != 0 {
-            let filter = prim.filter(index, attr.uv, z, pixel, adjacent);
+            let filter = prim.filter(index, attr.uv, z, pixel, adjacent, interior_quad);
             let mut tex = filter.sample(self.p, self.vram, tsp, tcw, attr.uv);
             if bump {
                 let s = FRAC_PI_2 * (16. * tex[3] + tex[0]) / 17.;
@@ -635,13 +754,11 @@ impl Render<'_> {
                 _ => std::array::from_fn(|i| c[i] * tex[i]),
             };
             if modulate {
-                let count = if shading == 3 && tsp & 1 << 20 != 0 {
-                    4
-                } else {
-                    3
-                };
-                for channel in &mut c[..count] {
-                    *channel /= z;
+                let d = F32x4::from_array(c).div(F32x4::splat(z)).to_array();
+                let keep_a = c[3];
+                c = d;
+                if !(shading == 3 && tsp & 1 << 20 != 0) {
+                    c[3] = keep_a;
                 }
             }
             if m.pcw & 4 != 0 && !bump {

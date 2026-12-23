@@ -3,30 +3,52 @@
 //! GPL-2.0-or-later), and core/hw/sh4/interpr/sh4_opcodes.cpp.
 use super::{Access, Board, Fault, get, put};
 
-const TAG: u32 = 0x1fff_fc00;
-const VALID: u32 = 1;
-const DIRTY: u32 = 2;
-const INSTRUCTIONS: usize = 512;
-
-#[derive(Clone, Copy, Default)]
-struct Line {
-    address: u32,
-    data: [u8; 32],
-}
+pub(crate) const TAG: u32 = 0x1fff_fc00;
+pub(crate) const VALID: u32 = 1;
+pub(crate) const DIRTY: u32 = 2;
+pub(crate) const INSTRUCTIONS: usize = 512;
+const LINES: usize = INSTRUCTIONS + 256;
 
 #[derive(Clone)]
-pub(super) struct Caches(Box<[Line]>);
-crate::snapshot::record!(Line { address, data });
-crate::snapshot::record!(Caches {0} skip {..});
+pub(crate) struct Caches {
+    pub(crate) tags: Box<[u32; LINES]>,
+    pub(crate) data: Box<[[u8; 32]; LINES]>,
+}
 
 impl Default for Caches {
     fn default() -> Self {
-        Self(vec![Line::default(); INSTRUCTIONS + 256].into_boxed_slice())
+        Self {
+            tags: Box::new([0u32; LINES]),
+            data: Box::new([[0u8; 32]; LINES]),
+        }
+    }
+}
+
+// Preserve exact snapshot wire format: fixed-length slice of 768 (u32, [u8; 32]) entries.
+impl crate::snapshot::Field for Caches {
+    fn size(&self) -> usize {
+        LINES * (4 + 32)
+    }
+
+    fn save(&self, w: &mut retroflux_state::Writer<'_>) -> retroflux_state::Result<()> {
+        for i in 0..LINES {
+            w.write(&self.tags[i])?;
+            w.write(&self.data[i])?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, r: &mut retroflux_state::Reader<'_>) -> retroflux_state::Result<()> {
+        for i in 0..LINES {
+            self.tags[i] = r.read()?;
+            self.data[i] = r.read()?;
+        }
+        Ok(())
     }
 }
 
 impl Caches {
-    pub(super) fn index(&self, ccr: u32, addr: u32, policy: u32, access: Access) -> Option<usize> {
+    pub(crate) fn index(&self, ccr: u32, addr: u32, policy: u32, access: Access) -> Option<usize> {
         let fetch = access == Access::Fetch;
         let enable = if fetch { 0x100 } else { 1 };
         if ccr & enable == 0 || policy & 8 == 0 || matches!(addr >> 29, 5 | 7) {
@@ -45,29 +67,31 @@ impl Caches {
         }
         Some(index)
     }
-    pub(super) fn hit(&self, index: usize, phys: u32) -> bool {
-        self.0[index].address & (TAG | VALID) == (phys & TAG) | VALID
+    #[inline(always)]
+    pub(crate) fn hit(&self, index: usize, phys: u32) -> bool {
+        self.tags[index] & (TAG | VALID) == (phys & TAG) | VALID
     }
     pub(super) fn invalidate(&mut self, ccr: u32) {
         if ccr & 8 != 0 {
-            for line in &mut self.0[..INSTRUCTIONS] {
-                line.address &= TAG;
+            for tag in &mut self.tags[..INSTRUCTIONS] {
+                *tag &= TAG;
             }
         }
         if ccr & 0x800 != 0 {
-            for line in &mut self.0[INSTRUCTIONS..] {
-                line.address &= TAG;
+            for tag in &mut self.tags[INSTRUCTIONS..] {
+                *tag &= TAG;
             }
         }
     }
+    #[inline(always)]
     pub(super) fn read(&self, index: usize, phys: u32, size: usize) -> u32 {
-        get(&self.0[index].data, (phys & 31) as usize, size)
+        get(&self.data[index], (phys & 31) as usize, size)
     }
+    #[inline(always)]
     pub(super) fn write(&mut self, index: usize, phys: u32, size: usize, value: u32, dirty: bool) {
-        let line = &mut self.0[index];
-        put(&mut line.data, (phys & 31) as usize, size, value);
+        put(&mut self.data[index], (phys & 31) as usize, size, value);
         if dirty {
-            line.address |= DIRTY;
+            self.tags[index] |= DIRTY;
         }
     }
     pub(super) fn array(&self, addr: u32) -> u32 {
@@ -75,26 +99,29 @@ impl Caches {
         if addr & 0x0100_0000 != 0 {
             self.read(index, addr & !3, 4)
         } else {
-            self.0[index].address
+            self.tags[index]
         }
     }
 }
 
 fn array_index(addr: u32) -> usize {
-    let index = (addr >> 5) as usize;
-    if addr & 0x0400_0000 != 0 {
-        index & 511
-    } else {
+    let index = addr as usize >> 5;
+    if matches!(addr >> 24, 0xf0 | 0xf1) {
         INSTRUCTIONS + (index & 255)
+    } else {
+        index & 511
     }
 }
 
 // A one-line shortcut for repeated fetches from directly mapped, cached
-// main RAM. No extra bus reads: copy only the line that the emulated
-// I-cache has already filled. Operand writes must NOT refresh this copy.
+// main RAM, plus per-line I-cache epochs for the static block cache.
 pub(super) struct FetchLine {
     base: u32,
     bytes: [u8; 32],
+    pub(crate) global_epoch: u32,
+    pub(crate) icache_epoch: [u32; 256],
+    pub(crate) fast_ocache: u8,
+    pub(crate) code_lines: Box<[u64; 8192]>,
 }
 
 impl Default for FetchLine {
@@ -102,6 +129,10 @@ impl Default for FetchLine {
         Self {
             base: u32::MAX,
             bytes: [0; 32],
+            global_epoch: 1,
+            icache_epoch: [1; 256],
+            fast_ocache: 0,
+            code_lines: Box::new([0; 8192]),
         }
     }
 }
@@ -115,8 +146,14 @@ impl Clone for FetchLine {
 }
 
 impl FetchLine {
+    pub(super) fn clear_last(&mut self) {
+        self.base = u32::MAX;
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.base = u32::MAX;
+        self.global_epoch = self.global_epoch.wrapping_add(1).max(1);
+        self.code_lines.fill(0);
     }
 
     #[inline(always)]
@@ -131,10 +168,104 @@ impl FetchLine {
 }
 
 impl Board {
+    #[inline(always)]
+    pub(crate) fn mark_code_page(&mut self, phys: u32) {
+        let line = (phys as usize & 0xff_ffff) >> 5;
+        self.fetch_line.code_lines[line >> 6] |= 1u64 << (line & 63);
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_code_line(&self, ram_off: usize) -> bool {
+        let line = ram_off >> 5;
+        (self.fetch_line.code_lines[line >> 6] & (1u64 << (line & 63))) != 0
+    }
+
+    /// Resolve `addr` to a RAM physical address when MMU is off and `addr` is in
+    /// P0/P1/P2 main RAM (`0x0c00_0000..=0x0fff_ffff`). Works whether I-cache is ON or OFF!
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn code_ram_phys(&self, addr: u32) -> Option<u32> {
+        if addr & 1 != 0 || self.mmu.read(0x10) & 1 != 0 || addr >= 0xc000_0000 {
+            return None;
+        }
+        let phys = addr & 0x1fff_ffff;
+        if !matches!(phys >> 24, 0x0c..=0x0f) {
+            return None;
+        }
+        Some(phys)
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn fetch_ram_word(&mut self, addr: u32) -> Option<u16> {
+        let phys = self.code_ram_phys(addr)?;
+        let ccr = self.mmu.ccr();
+        if ccr & 0x100 != 0 && (addr >> 29) != 5 {
+            let line = self.caches.index(ccr, addr, 8, Access::Fetch)?;
+            let bytes = self.fill(line, phys);
+            let off = ((addr & 31) as usize) >> 1;
+            let word = u16::from_le_bytes(bytes.as_chunks::<2>().0[off]);
+            self.mark_code_page(phys);
+            return Some(word);
+        }
+        self.mark_code_page(phys);
+        Some(self.ram_opcode(phys))
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn icache_enabled(&self) -> bool {
+        self.mmu.ccr() & 0x100 != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn global_code_epoch(&self) -> u32 {
+        self.fetch_line.global_epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn icache_tag_matches(&self, line: u8, phys: u32) -> bool {
+        let idx = INSTRUCTIONS + usize::from(line);
+        let tag = self.caches.tags[idx];
+        (tag & VALID != 0) && ((tag ^ phys) & TAG == 0)
+    }
+
+    pub(crate) fn refresh_fast_ocache(&mut self) {
+        let ccr = self.mmu.ccr();
+        let mode = if self.mmu.privileged
+            && self.mmu.read(0x10) & 1 == 0
+            && (ccr & (1 | 2 | 4 | 32)) == (1 | 4)
+        {
+            if ccr & 0x80 == 0 { 1 } else { 2 }
+        } else {
+            0
+        };
+        self.fetch_line.fast_ocache = mode;
+    }
+
+    /// Fill the I-cache line for `phys` and return its 32 bytes.
+    #[inline]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn fill_icache_line(&mut self, line: u8, phys: u32) -> [u8; 32] {
+        *self.fill(INSTRUCTIONS + usize::from(line), phys)
+    }
+
     #[inline(never)]
     pub(super) fn fetch_miss(&mut self, addr: u32) -> Result<u16, Fault> {
         // Even a translated fetch can evict the line behind the shortcut.
-        self.fetch_line.invalidate();
+        self.fetch_line.base = u32::MAX;
         let phys = addr & 0x1fff_ffff;
         if phys & 0x1c00_0001 == 0x0c00_0000 && self.direct_mapping(addr) {
             if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch) {
@@ -148,17 +279,17 @@ impl Board {
     }
 
     fn write_back(&mut self, index: usize) {
-        let line = self.caches.0[index];
-        if line.address & 3 != 3 || self.mmu.ocr_enabled() && index & 128 != 0 {
+        let tag = self.caches.tags[index];
+        if tag & (VALID | DIRTY) != VALID | DIRTY || (self.mmu.ocr_enabled() && index & 128 != 0) {
             return;
         }
-        let base = (line.address & TAG) | ((index as u32 & 31) << 5);
-        self.caches.0[index].address &= !DIRTY;
-        for (i, bytes) in line.data.as_chunks::<4>().0.iter().enumerate() {
+        let base = (tag & TAG) | ((index as u32 & 31) << 5);
+        self.caches.tags[index] &= !DIRTY;
+        let data = self.caches.data[index];
+        for (i, bytes) in data.as_chunks::<4>().0.iter().enumerate() {
             self.store(base + i as u32 * 4, 4, u32::from_le_bytes(*bytes));
         }
     }
-    #[inline]
     pub(super) fn read_cached(&mut self, index: usize, phys: u32, size: usize) -> u32 {
         get(self.fill(index, phys), (phys & 31) as usize, size)
     }
@@ -167,30 +298,33 @@ impl Board {
     #[inline]
     pub(super) fn fill(&mut self, index: usize, phys: u32) -> &[u8; 32] {
         if self.caches.hit(index, phys) {
-            &self.caches.0[index].data
-        } else {
-            self.refill(index, phys)
+            return &self.caches.data[index];
         }
+        self.refill(index, phys)
     }
     #[inline(never)]
     fn refill(&mut self, index: usize, phys: u32) -> &[u8; 32] {
-        self.write_back(index);
-        let mut line = Line {
-            address: (phys & TAG) | VALID,
-            ..Line::default()
-        };
+        if index < INSTRUCTIONS {
+            self.write_back(index);
+        } else {
+            let slot = index - INSTRUCTIONS;
+            self.fetch_line.icache_epoch[slot] =
+                self.fetch_line.icache_epoch[slot].wrapping_add(1).max(1);
+            self.fetch_line.base = u32::MAX;
+        }
+        self.caches.tags[index] = (phys & TAG) | VALID;
         if matches!(phys >> 24, 0x0c..=0x0f) {
             // Aligned lines cannot straddle the 16 MiB RAM mirror.
             let base = phys as usize & 0xff_ffe0;
-            line.data.copy_from_slice(&self.ram[base..base + 32]);
+            self.caches.data[index].copy_from_slice(&self.ram[base..base + 32]);
         } else {
             // Device reads may have side effects; preserve word order.
-            for (i, bytes) in line.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *bytes = self.load((phys & !31) + i as u32 * 4, 4).to_le_bytes();
+            for i in 0..8 {
+                let word = self.load((phys & !31) + i as u32 * 4, 4).to_le_bytes();
+                self.caches.data[index][i * 4..i * 4 + 4].copy_from_slice(&word);
             }
         }
-        self.caches.0[index] = line;
-        &self.caches.0[index].data
+        &self.caches.data[index]
     }
     pub(super) fn prefetch(&mut self, addr: u32) {
         // A speculative miss must not set TEA or disturb the exception VPN.
@@ -213,7 +347,7 @@ impl Board {
                 self.write_back(index);
             }
             if op != 0xb3 {
-                self.caches.0[index].address &= TAG;
+                self.caches.tags[index] &= TAG;
             }
         }
         Ok(())
@@ -251,7 +385,7 @@ impl Board {
             self.write_back(index);
         }
         let flags = value & if instruction { 1 } else { 3 };
-        self.caches.0[index].address = tag | flags;
+        self.caches.tags[index] = tag | flags;
         Ok(())
     }
 }

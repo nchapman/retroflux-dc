@@ -118,6 +118,10 @@ impl Board {
 
     /// UpdateSystem_INTC dispatches only after the first deadline goes
     /// negative. Once awake, sh4_sched_tick includes ties at the endpoint.
+    pub(crate) fn drive_dma_active(&self) -> bool {
+        self.drive.dma_active()
+    }
+
     pub(crate) fn advance_slice(&mut self, cycles: u32) -> bool {
         let dispatch =
             self.sound.cycles_to_sample() < cycles || self.pvr.cycles_to_callback() < cycles;
@@ -128,6 +132,7 @@ impl Board {
 
     fn advance_devices(&mut self, cycles: u32, dispatch: bool) {
         if self.drive.advance(cycles, &mut self.ram) {
+            self.fetch_line.invalidate();
             self.holly.raise(1 << 14);
         }
         self.update_drive_irq();
@@ -213,7 +218,13 @@ impl Board {
     fn store(&mut self, addr: u32, size: usize, value: u32) {
         let off = addr as usize;
         match addr >> 24 {
-            0x0c..=0x0f => put(&mut self.ram, off & 0xff_ffff, size, value),
+            0x0c..=0x0f => {
+                let ram_off = off & 0xff_ffff;
+                put(&mut self.ram, ram_off, size, value);
+                if self.is_code_line(ram_off) {
+                    self.fetch_line.invalidate();
+                }
+            }
             0x04..=0x07 | 0x11 | 0x13 => {
                 let (index, banked) = self.video_offset(addr);
                 if !banked || size > 1 {
@@ -251,9 +262,13 @@ impl Board {
                 if addr == 0xff00_001c {
                     self.caches.invalidate(value);
                 }
-                // CCR, MMUCR and aliases can change the next fetch.
-                self.fetch_line.invalidate();
+                if matches!(addr, 0xff00_0010 | 0xff00_001c) {
+                    self.fetch_line.invalidate();
+                } else {
+                    self.fetch_line.clear_last();
+                }
                 self.mmu.write(addr & 0xffff, value);
+                self.refresh_fast_ocache();
             }
             0xff if addr >> 16 == 0xffa0 => self.write_dmac(addr & 0xffff, value),
             0xff => self.chip.write(addr, value),
@@ -340,6 +355,196 @@ impl Board {
         }
         self.store(phys, size, value);
         Ok(())
+    }
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    fn ocache_hit_index(&self, addr: u32) -> Option<usize> {
+        let mode = self.fetch_line.fast_ocache;
+        if mode == 0 || (addr >= 0x7c00_0000 && (addr >> 29) != 4) {
+            return None;
+        }
+        let idx = if mode == 1 {
+            (addr as usize >> 5) & 511
+        } else {
+            ((addr as usize >> 5) & 255) | ((addr as usize >> 17) & 256)
+        };
+        let phys = addr & 0x1fff_ffff;
+        (self.caches.tags[idx] & (cache::TAG | cache::VALID) == (phys & cache::TAG) | cache::VALID)
+            .then_some(idx)
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_read32(&self, addr: u32) -> Option<u32> {
+        if (addr & 3) == 0
+            && let Some(idx) = self.ocache_hit_index(addr)
+        {
+            let off = (addr & 31) as usize;
+            return Some(u32::from_le_bytes(
+                self.caches.data[idx][off..off + 4].try_into().unwrap(),
+            ));
+        }
+        None
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_write32(&mut self, addr: u32, value: u32) -> bool {
+        if (addr & 3) == 0 {
+            if let Some(idx) = self.ocache_hit_index(addr) {
+                let off = (addr & 31) as usize;
+                self.caches.data[idx][off..off + 4].copy_from_slice(&value.to_le_bytes());
+                self.caches.tags[idx] |= cache::DIRTY;
+                return true;
+            }
+            if addr >> 26 == 0x38 && self.fetch_line.fast_ocache != 0 {
+                let off = (addr & 63) as usize;
+                self.queues[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_read16(&self, addr: u32) -> Option<u16> {
+        if (addr & 1) == 0
+            && let Some(idx) = self.ocache_hit_index(addr)
+        {
+            let off = (addr & 31) as usize;
+            return Some(u16::from_le_bytes(
+                self.caches.data[idx][off..off + 2].try_into().unwrap(),
+            ));
+        }
+        None
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_write16(&mut self, addr: u32, value: u16) -> bool {
+        if (addr & 1) == 0
+            && let Some(idx) = self.ocache_hit_index(addr)
+        {
+            let off = (addr & 31) as usize;
+            self.caches.data[idx][off..off + 2].copy_from_slice(&value.to_le_bytes());
+            self.caches.tags[idx] |= cache::DIRTY;
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_read8(&self, addr: u32) -> Option<u8> {
+        if let Some(idx) = self.ocache_hit_index(addr) {
+            return Some(self.caches.data[idx][(addr & 31) as usize]);
+        }
+        None
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_write8(&mut self, addr: u32, value: u8) -> bool {
+        if let Some(idx) = self.ocache_hit_index(addr) {
+            self.caches.data[idx][(addr & 31) as usize] = value;
+            self.caches.tags[idx] |= cache::DIRTY;
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_read64(&self, addr: u32) -> Option<u64> {
+        if (addr & 7) == 0
+            && let Some(idx) = self.ocache_hit_index(addr)
+        {
+            let off = (addr & 31) as usize;
+            return Some(u64::from_le_bytes(
+                self.caches.data[idx][off..off + 8].try_into().unwrap(),
+            ));
+        }
+        None
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn pref_fast(&mut self, addr: u32) -> Result<(), Fault> {
+        if addr >> 26 == 0x38 {
+            if self.fetch_line.fast_ocache != 0 {
+                // MMU off & privileged: SQ destination comes from QACR0/QACR1!
+                let qacr = if addr & 32 == 0 {
+                    self.mmu.read(0x38)
+                } else {
+                    self.mmu.read(0x3c)
+                };
+                let dst = ((qacr & 0x1c) << 24) | (addr & 0x03ff_ffe0);
+                if matches!(dst >> 24, 0x10 | 0x12) {
+                    let i = (addr & 32) as usize;
+                    self.holly
+                        .raise(self.pvr.ta(dst, &self.queues[i..i + 32], &mut self.vram));
+                    return Ok(());
+                }
+                for offset in (0..32).step_by(4) {
+                    let word = get(&self.queues, ((addr & 32) + offset) as usize, 4);
+                    self.store(dst + offset, 4, word);
+                }
+                return Ok(());
+            }
+            return self.cache(0x0083, addr);
+        }
+        self.prefetch(addr);
+        Ok(())
+    }
+
+    #[inline(always)]
+    #[cfg_attr(
+        feature = "profile",
+        allow(dead_code, reason = "used by threaded SH-4 fast paths")
+    )]
+    pub(crate) fn try_write64(&mut self, addr: u32, value: u64) -> bool {
+        if (addr & 7) == 0 {
+            if let Some(idx) = self.ocache_hit_index(addr) {
+                let off = (addr & 31) as usize;
+                self.caches.data[idx][off..off + 8].copy_from_slice(&value.to_le_bytes());
+                self.caches.tags[idx] |= cache::DIRTY;
+                return true;
+            }
+            if addr >> 26 == 0x38 && self.fetch_line.fast_ocache != 0 {
+                let off = (addr & 63) as usize;
+                self.queues[off..off + 8].copy_from_slice(&value.to_le_bytes());
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -449,8 +654,14 @@ impl Bus for Board {
         Ok(())
     }
     fn status(&mut self, sr: u32) {
-        self.fetch_line.invalidate();
-        self.mmu.privileged = sr & (1 << 30) != 0;
+        let priv_now = sr & (1 << 30) != 0;
+        if priv_now != self.mmu.privileged {
+            self.fetch_line.invalidate();
+            self.mmu.privileged = priv_now;
+            self.refresh_fast_ocache();
+        } else {
+            self.fetch_line.clear_last();
+        }
     }
     fn event(&mut self, offset: u32, value: u32) {
         self.mmu.write(offset, value);

@@ -1,5 +1,5 @@
 //! Implicit texture gradients for the Mac GL sampling path. See docs/pvr.md.
-use super::{Color, Primitive, Vertex};
+use super::{super::simd::F32x4, Color, Primitive};
 
 #[derive(Default)]
 pub(super) struct Filter {
@@ -15,6 +15,7 @@ impl Primitive<'_> {
         z: f32,
         pixel: [usize; 2],
         adjacent: [Option<&Primitive>; 2],
+        interior_quad: bool,
     ) -> Filter {
         let m = self.t.m;
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
@@ -30,19 +31,41 @@ impl Primitive<'_> {
         let [u, v, w] = &self.t.v;
         // Derivatives of projected UV relative to this sample, normalized
         // by its depth. The last component is the relative change in depth.
-        let [dx, dy] = [[c.y - a.y, a.y - b.y], [a.x - c.x, b.x - a.x]].map(|[s, t]| {
-            let slope = |p, q, r| ((q - p) * s + (r - p) * t) / (self.area * z);
-            let [du, dv] = [0, 1].map(|i| {
-                let relative = |p: &Vertex| (p.attr[index].uv[i] - uv[i]) * p.z;
-                size[i] * slope(relative(u), relative(v), relative(w))
-            });
-            [du, dv, slope(u.z, v.z, w.z)]
-        });
-        let shared = if tsp >> 26 != 8 && adjacent.iter().any(Option::is_some) {
-            self.shared_gradients(index, pixel, size, adjacent)
-        } else {
-            None
-        };
+        let denom = self.area * z;
+        let sx = c.y - a.y;
+        let tx = a.y - b.y;
+        let sy = a.x - c.x;
+        let ty = b.x - a.x;
+
+        let ru0 = (u.attr[index].uv[0] - uv[0]) * u.z;
+        let rv0 = (v.attr[index].uv[0] - uv[0]) * v.z;
+        let rw0 = (w.attr[index].uv[0] - uv[0]) * w.z;
+        let ru1 = (u.attr[index].uv[1] - uv[1]) * u.z;
+        let rv1 = (v.attr[index].uv[1] - uv[1]) * v.z;
+        let rw1 = (w.attr[index].uv[1] - uv[1]) * w.z;
+
+        let d0_v = rv0 - ru0;
+        let d0_w = rw0 - ru0;
+        let d1_v = rv1 - ru1;
+        let d1_w = rw1 - ru1;
+        let q = F32x4::from_array([
+            d0_v * sx + d0_w * tx,
+            d1_v * sx + d1_w * tx,
+            d0_v * sy + d0_w * ty,
+            d1_v * sy + d1_w * ty,
+        ])
+        .div(F32x4::splat(denom))
+        .mul(F32x4::from_array([width, height, width, height]))
+        .to_array();
+        let dx = [q[0], q[1], ((v.z - u.z) * sx + (w.z - u.z) * tx) / denom];
+        let dy = [q[2], q[3], ((v.z - u.z) * sy + (w.z - u.z) * ty) / denom];
+        let shared =
+            if !interior_quad && tsp >> 26 != 8 && (adjacent[0].is_some() || adjacent[1].is_some())
+            {
+                self.shared_gradients(index, pixel, size, adjacent)
+            } else {
+                None
+            };
         let gradients = shared.unwrap_or_else(|| quad_gradients(dx, dy, pixel));
         let (axis, major, area) = footprint(gradients);
         if major <= 1. || !major.is_finite() {
@@ -60,7 +83,7 @@ impl Primitive<'_> {
             f32::NEG_INFINITY
         };
         let (scale, lod) = tap_parameters(major, area, bias, width);
-        let offset = [0, 1].map(|i| axis[i] * scale / size[i]);
+        let offset = [axis[0] * scale / width, axis[1] * scale / height];
         Filter { offset, lod }
     }
 
@@ -111,10 +134,28 @@ fn quad_gradients(dx: [f32; 3], dy: [f32; 3], pixel: [usize; 2]) -> [[f32; 2]; 3
             [dx[0] + dy[0], dx[1] + dy[1]],
         ];
     }
-    let [x, y] = pixel.map(|n| -((n & 1) as f32));
-    let at = |s, t| [0, 1].map(|i| (dx[i] * s + dy[i] * t) / (1. + dx[2] * s + dy[2] * t));
-    let origin = at(x, y);
-    [at(x + 1., y), at(x, y + 1.), at(x + 1., y + 1.)].map(|p| [p[0] - origin[0], p[1] - origin[1]])
+    let x = -((pixel[0] & 1) as f32);
+    let y = -((pixel[1] & 1) as f32);
+    let sv = F32x4::from_array([x, x + 1., x, x + 1.]);
+    let tv = F32x4::from_array([y, y, y + 1., y + 1.]);
+    let denom = F32x4::splat(1.)
+        .add(F32x4::splat(dx[2]).mul(sv))
+        .add(F32x4::splat(dy[2]).mul(tv));
+    let u = F32x4::splat(dx[0])
+        .mul(sv)
+        .add(F32x4::splat(dy[0]).mul(tv))
+        .div(denom)
+        .to_array();
+    let v = F32x4::splat(dx[1])
+        .mul(sv)
+        .add(F32x4::splat(dy[1]).mul(tv))
+        .div(denom)
+        .to_array();
+    [
+        [u[1] - u[0], v[1] - v[0]],
+        [u[2] - u[0], v[2] - v[0]],
+        [u[3] - u[0], v[3] - v[0]],
+    ]
 }
 
 // A GL angle sweep gives two nearly linear segments per octant.
@@ -165,10 +206,29 @@ const LOG: [f32; 5] = [0., 2637. / 8192., 4792. / 8192., 6614. / 8192., 1.];
 
 // Clamping the mip level shrinks the sample separation by the
 // reciprocal of the discarded extent, quantized per octave.
+#[inline(always)]
 fn reciprocal(log: f32) -> f32 {
+    static EXP2_NEG_64: [f32; 65] = [
+        64.0, 63.0, 63.0, 62.0, 61.0, 61.0, 60.0, 59.0, 59.0, 58.0, 57.0, 57.0, 56.0, 56.0, 55.0,
+        54.0, 54.0, 53.0, 53.0, 52.0, 52.0, 51.0, 50.0, 50.0, 49.0, 49.0, 48.0, 48.0, 47.0, 47.0,
+        46.0, 46.0, 45.0, 45.0, 44.0, 44.0, 43.0, 43.0, 42.0, 42.0, 41.0, 41.0, 41.0, 40.0, 40.0,
+        39.0, 39.0, 38.0, 38.0, 38.0, 37.0, 37.0, 36.0, 36.0, 36.0, 35.0, 35.0, 35.0, 34.0, 34.0,
+        33.0, 33.0, 33.0, 32.0, 32.0,
+    ];
     let octave = log.floor();
-    let bucket = ((log - octave) * 64.).round() / 64.;
-    (64. * (-bucket).exp2()).round() / (64. * octave.exp2())
+    let idx = ((log - octave) * 64.).round() as usize;
+    let num = if idx < EXP2_NEG_64.len() {
+        EXP2_NEG_64[idx]
+    } else {
+        (64. * (-(idx as f32) / 64.).exp2()).round()
+    };
+    let oct_i = octave as i32;
+    let den = if (-120..=120).contains(&oct_i) {
+        f32::from_bits(((oct_i + 133) as u32) << 23)
+    } else {
+        64. * octave.exp2()
+    };
+    num / den
 }
 
 fn aspect_scale(ratio: f32) -> f32 {
@@ -195,9 +255,24 @@ fn log_extent(x: f32) -> f32 {
     ((octave.to_bits() >> 23) - 127) as f32 + (fraction * 4096.).round() / 4096.
 }
 
+#[inline(always)]
+fn pow2_bias(bias: f32) -> f32 {
+    if bias == 0. {
+        1.
+    } else if bias == -1. {
+        0.5
+    } else if bias == -2. {
+        0.25
+    } else if bias == -4. {
+        0.0625
+    } else {
+        bias.exp2()
+    }
+}
+
 fn tap_parameters(major: f32, area: f32, bias: f32, width: f32) -> (f32, f32) {
     let minor = area / major;
-    let base = bias == f32::NEG_INFINITY || minor.max(major * 0.5) * bias.exp2() <= 1.;
+    let base = bias == f32::NEG_INFINITY || minor.max(major * 0.5) * pow2_bias(bias) <= 1.;
     let long = log_extent(major);
     if base && major >= 2. * minor.max(1.) {
         // Saturation fixes separation at half a texel per tap.
@@ -212,11 +287,20 @@ fn tap_parameters(major: f32, area: f32, bias: f32, width: f32) -> (f32, f32) {
             0.,
         );
     }
-    let lod = (short + bias).clamp(0., width.log2());
+    let max_lod = ((width.to_bits() >> 23) as i32 - 127) as f32;
+    let lod = (short + bias).clamp(0., max_lod);
     let ratio = (long - short).clamp(0., 1.);
+    let diff = (lod - short).min(0.);
+    let exp_diff = if diff == 0. {
+        1.
+    } else if diff == bias {
+        pow2_bias(bias)
+    } else {
+        diff.exp2()
+    };
     // Tap separation uses the unrounded aspect; only the blend weight
     // drops to eight bits.
-    let scale = aspect_scale(ratio) * (lod - short).min(0.).exp2();
+    let scale = aspect_scale(ratio) * exp_diff;
     (scale, (lod * 256.).round() / 256.)
 }
 
@@ -322,7 +406,7 @@ fn mip_ramp_uses_both_projected_area_and_major_axis() {
             v.attr[0].uv = [x * dx / 64., y * dy / 64.];
         }
         let prim = Primitive::new(&t, 0.).unwrap();
-        let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2]);
+        let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2], false);
         assert_eq!(filter.lod * 256., weight, "{dx} by {dy}");
     }
 }
@@ -368,7 +452,7 @@ fn tap_spacing_follows_the_gl_minification_ramp() {
             v.attr[0].uv = dx.map(|s| x * s / 32.);
         }
         let prim = Primitive::new(&t, 0.).unwrap();
-        let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2]);
+        let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2], false);
         let observed = filter.offset[0] * 32. * 256.;
         assert!(
             (observed - expected).abs() <= 1. / 64.,
@@ -388,13 +472,14 @@ fn projected_diagonal_uses_the_opposite_quad_corner() {
         v.attr[0].uv[0] = (x + y - 1.) * 0.75 / (32. * v.z);
     }
     let prim = Primitive::new(&t, 0.).unwrap();
-    let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2]);
+    let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2], false);
     // The diagonal spans two texels after projection; the GL sample of
     // the black center between white neighbors is 33/256 to 8-bit precision.
     assert_eq!((filter.offset[0] * 32. * 256.).round(), 33.);
 }
 
 impl Filter {
+    #[inline(always)]
     pub(super) fn sample(
         &self,
         p: &super::Pvr,
@@ -403,25 +488,41 @@ impl Filter {
         tcw: u32,
         uv: [f32; 2],
     ) -> Color {
-        let color = self.combine(uv, |uv, lod| p.sample_as::<true>(vram, tsp, tcw, uv, lod));
-        super::super::texture::finish(tcw, color)
-    }
-
-    fn combine(&self, uv: [f32; 2], read: impl Fn([f32; 2], f32) -> Color) -> Color {
-        let tap = |uv| {
-            let a = read(uv, self.lod.floor());
-            let mix = self.lod.fract();
-            if mix == 0. {
-                return a;
+        let color = if self.offset == [0.; 2] {
+            if self.lod == 0. {
+                p.sample_as::<true>(vram, tsp, tcw, uv, 0.)
+            } else {
+                let a = p.sample_as::<true>(vram, tsp, tcw, uv, self.lod.floor());
+                let mix = self.lod.fract();
+                if mix == 0. {
+                    a
+                } else {
+                    let b = p.sample_as::<true>(vram, tsp, tcw, uv, self.lod.ceil());
+                    F32x4::from_array(a)
+                        .lerp(F32x4::from_array(b), mix)
+                        .to_array()
+                }
             }
-            let b = read(uv, self.lod.ceil());
-            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * mix)
+        } else {
+            let uv_a = [uv[0] + self.offset[0], uv[1] + self.offset[1]];
+            let uv_b = [uv[0] - self.offset[0], uv[1] - self.offset[1]];
+            let lo = self.lod.floor();
+            let mix = self.lod.fract();
+            let (ta, tb) = if mix == 0. {
+                (
+                    F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_a, lo)),
+                    F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_b, lo)),
+                )
+            } else {
+                let hi = self.lod.ceil();
+                let a0 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_a, lo));
+                let a1 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_a, hi));
+                let b0 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_b, lo));
+                let b1 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_b, hi));
+                (a0.lerp(a1, mix), b0.lerp(b1, mix))
+            };
+            ta.add(tb).mul(F32x4::splat(0.5)).to_array()
         };
-        if self.offset == [0.; 2] {
-            return tap(uv);
-        }
-        let a = tap([0, 1].map(|i| uv[i] + self.offset[i]));
-        let b = tap([0, 1].map(|i| uv[i] - self.offset[i]));
-        std::array::from_fn(|i| (a[i] + b[i]) * 0.5)
+        super::super::texture::finish(tcw, color)
     }
 }

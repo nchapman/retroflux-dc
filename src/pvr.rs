@@ -2,6 +2,7 @@
 mod framebuffer;
 mod overlap;
 mod raster;
+pub(crate) mod simd;
 mod state;
 mod ta;
 #[cfg(test)]

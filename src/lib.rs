@@ -1,5 +1,5 @@
 //! Dreamcast emulation and shared native SDK / libretro adapter.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod aica;
 mod arm7;

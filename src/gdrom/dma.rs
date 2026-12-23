@@ -83,6 +83,11 @@ impl Dma {
     }
 }
 impl Drive {
+    #[inline(always)]
+    pub(crate) fn dma_active(&self) -> bool {
+        self.dma.active
+    }
+
     /// Advance SH-4 cycles. True is a Holly normal bit 14 edge; external bit 0
     /// must be sampled separately with command_irq after advance and MMIO.
     pub(crate) fn advance(&mut self, mut cycles: u32, ram: &mut [u8]) -> bool {

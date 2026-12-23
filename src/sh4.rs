@@ -10,8 +10,11 @@ mod fpu;
 pub(crate) mod reios;
 #[cfg(test)]
 mod tests;
+mod threaded;
 mod timing;
 mod transfer;
+
+pub(crate) use threaded::BlockCache;
 
 use control::Flow;
 use timing::{Handler, Timing};
@@ -35,6 +38,7 @@ pub(crate) enum Fault {
 }
 
 crate::snapshot::record!(Cpu {pc,r,bank,sr,ssr,spc,sgr,gbr,vbr,dbr,pr,mach,macl,fr,xf,fpul,fpscr,timing,sleeping}
+ skip {fault,scratch_t,scratch_target,scratch_link,scratch_chain}
  check |c| c.sr & !SR_MASK == 0 => crate::snapshot::invalid("reserved SH-4 status bits"));
 
 impl Fault {
@@ -104,27 +108,33 @@ const BLOCKED: u32 = 1 << 28;
 const PRIVILEGED_BANK: u32 = 3 << 29;
 const SR_MASK: u32 = 0x7000_83f3;
 
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cpu {
-    pub(crate) pc: u32,
     r: [u32; 16],
-    bank: [u32; 8],
+    fr: [u32; 16],
+    xf: [u32; 16],
+    pub(crate) pc: u32,
     sr: u32,
+    pr: u32,
+    mach: u32,
+    macl: u32,
+    fpul: u32,
+    fpscr: u32,
+    bank: [u32; 8],
     ssr: u32,
     spc: u32,
     sgr: u32,
     gbr: u32,
     vbr: u32,
     dbr: u32,
-    pr: u32,
-    mach: u32,
-    macl: u32,
-    fr: [u32; 16],
-    xf: [u32; 16],
-    fpul: u32,
-    fpscr: u32,
     timing: Timing,
     pub(crate) sleeping: bool,
+    pub(super) fault: Option<(Fault, u16, usize)>,
+    pub(super) scratch_t: u8,
+    pub(super) scratch_target: u32,
+    pub(super) scratch_link: u32,
+    pub(super) scratch_chain: u32,
 }
 
 impl Default for Cpu {
@@ -149,6 +159,11 @@ impl Default for Cpu {
             fpscr: 0x40001,
             timing: Timing::default(),
             sleeping: false,
+            fault: None,
+            scratch_t: 0,
+            scratch_target: 0,
+            scratch_link: 0,
+            scratch_chain: 0,
         }
     }
 }

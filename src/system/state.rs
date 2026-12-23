@@ -22,7 +22,7 @@ const VERSION: u16 = 6;
 const HEADER: usize = 4 + 2 + 32;
 const DIGEST: usize = 32;
 
-record!(Dreamcast {requested,ticks,next_slice,cpu,board} skip {program,content_id}
+record!(Dreamcast {requested,ticks,next_slice,cpu,board} skip {program,content_id,blocks,poll_period,poll_epoch,poll_cooldown}
     check |d| d.ticks>=d.requested && d.ticks-d.requested<SLICE && d.next_slice.is_multiple_of(SLICE)
         && d.next_slice>d.ticks && d.next_slice-d.ticks<=SLICE => invalid("invalid scheduler phase"));
 

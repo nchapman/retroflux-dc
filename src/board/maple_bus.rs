@@ -91,6 +91,7 @@ impl Board {
             return;
         }
         if self.maple.finish_dma(&mut self.ram) {
+            self.fetch_line.invalidate();
             self.holly.set(0x6908, self.holly.reg(0x6908) | 1 << 9);
         }
         self.holly.raise(1 << 12);

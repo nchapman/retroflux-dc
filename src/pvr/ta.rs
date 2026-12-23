@@ -11,6 +11,7 @@ pub(super) fn unpack(c: u32) -> Color {
     let [a, r, g, b] = c.to_be_bytes();
     [r, g, b, a].map(|n| n as f32 / 255.)
 }
+#[cfg(any(test, feature = "hardware"))]
 pub(super) fn pack(c: Color) -> u32 {
     // Preserve which side of a half-byte the shader float landed on.
     // A second f32 rounding here would turn e.g. 0.9f32 into exactly 229.5.
@@ -124,7 +125,50 @@ impl Ta {
         }
         let mut irq = 0;
         let parser = &mut self.parser;
-        for &b in bytes {
+        let mut rest = bytes;
+        // Fast path for 32-byte-aligned SQ bursts and CH2 DMA transfers.
+        while rest.len() >= 32 && ctx.bytes + 32 <= (8 << 20) {
+            if parser.partial.is_empty() {
+                let mut w = [0u32; 16];
+                let chunks = rest[..32].as_chunks::<4>().0;
+                for i in 0..8 {
+                    w[i] = u32::from_le_bytes(chunks[i]);
+                }
+                ctx.bytes += 32;
+                if parser.needs_more(w[0]) {
+                    if rest.len() >= 64 && ctx.bytes + 32 <= (8 << 20) {
+                        let chunks2 = rest[32..64].as_chunks::<4>().0;
+                        for i in 0..8 {
+                            w[8 + i] = u32::from_le_bytes(chunks2[i]);
+                        }
+                        ctx.bytes += 32;
+                        rest = &rest[64..];
+                        irq |= parser.packet(&w, ctx);
+                    } else {
+                        parser.partial.extend_from_slice(&rest[..32]);
+                        rest = &rest[32..];
+                    }
+                } else {
+                    rest = &rest[32..];
+                    irq |= parser.packet(&w, ctx);
+                }
+            } else if parser.partial.len() == 32 {
+                let mut w = [0u32; 16];
+                let c1 = parser.partial.as_chunks::<4>().0;
+                let c2 = rest[..32].as_chunks::<4>().0;
+                for i in 0..8 {
+                    w[i] = u32::from_le_bytes(c1[i]);
+                    w[8 + i] = u32::from_le_bytes(c2[i]);
+                }
+                ctx.bytes += 32;
+                rest = &rest[32..];
+                parser.partial.clear();
+                irq |= parser.packet(&w, ctx);
+            } else {
+                break;
+            }
+        }
+        for &b in rest {
             if ctx.bytes >= 8 << 20 {
                 break;
             }
@@ -227,7 +271,9 @@ impl Parser {
                             });
                             self.continues_strip = true;
                             self.odd = !self.odd;
-                            self.strip.remove(0);
+                            self.strip[0] = b;
+                            self.strip[1] = c;
+                            self.strip.truncate(2);
                         }
                         if pcw & (1 << 28) != 0 {
                             self.strip.clear();
