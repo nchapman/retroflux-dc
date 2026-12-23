@@ -103,11 +103,17 @@ blend factors and secondary accumulation. `texture.rs` reads the wide bus for
 planar/stride, rectangular Morton and VQ textures including palettes, YUV422,
 mips and wrapping, mirroring, clamping and bilinear filtering.
 
-Three precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
+Four precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
 
 - Evaluate UVs relative to the first vertex. A constant U=1 must stay on
   column zero under nearest repeat. Summing three rounded barycentric weights
   instead can yield 0.99999994 and select the opposite edge.
+- For triangle coverage, a Mac GL 4.1 probe drew a white triangle on
+  black in a 640×480 RGBA8 target. The vertical left edge at X=5.501
+  included pixel (5,5); X=5.503 excluded it. A horizontal edge showed the
+  same threshold. The observed edge transition is consistent with rounding
+  to 1/256 pixel, despite `GL_SUBPIXEL_BITS` reporting only four bits.
+  Snap coverage edges only; interpolate attributes at the original positions.
 - For a varying nearest coordinate, a Mac GL 4.1 `textureProj` probe used
   eight repeating columns numbered 0–7, Z=1.923077f32, U=0..1 over eight
   pixels and GL_NEAREST. Starting at X=4.5 and 36.5 both returned 7,0..6;

@@ -14,8 +14,30 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 fn edge(a: Vertex, b: Vertex, x: f32, y: f32) -> f32 {
     (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
 }
-fn inside(a: Vertex, b: Vertex, e: f32) -> bool {
-    e > 0. || (e == 0. && (a.y > b.y || (a.y == b.y && a.x < b.x)))
+// Mac GL coverage uses eight fractional bits, independently of the
+// unsnapped interpolation planes. Keep the edge products exact for normal
+// screen coordinates without overflowing on large offscreen vertices.
+struct CoverageEdge {
+    x: f64,
+    y: f64,
+    bias: f64,
+}
+
+impl CoverageEdge {
+    fn new(a: [f64; 2], b: [f64; 2]) -> Self {
+        let x = a[1] - b[1];
+        let y = b[0] - a[0];
+        // A one-unit bias on the integer grid excludes bottom/right ties.
+        let exclude = x < 0. || (x == 0. && y <= 0.);
+        Self {
+            x,
+            y,
+            bias: -(x * a[0] + y * a[1]) - f64::from(exclude),
+        }
+    }
+    fn contains(&self, x: f64, y: f64) -> bool {
+        self.x * x + self.y * y + self.bias >= 0.
+    }
 }
 
 // Mac GL planar interpolation for constant-depth nearest textures. The GPU
@@ -46,6 +68,7 @@ impl UvPlane {
 struct Primitive<'a> {
     t: &'a Triangle,
     area: f32,
+    coverage: [CoverageEdge; 3],
     bounds: [usize; 4],
     lod: f32,
 }
@@ -62,6 +85,15 @@ impl<'a> Primitive<'a> {
         {
             return None;
         }
+        let [p, q, r] =
+            t.v.map(|v| [v.x, v.y].map(|n| (f64::from(n) * 256.).round_ties_even()));
+        let coverage = [(p, q), (q, r), (r, p)].map(|(a, b)| {
+            if area > 0. {
+                CoverageEdge::new(a, b)
+            } else {
+                CoverageEdge::new(b, a)
+            }
+        });
         let bounds = [
             a.x.min(b.x).min(c.x) as usize,
             a.y.min(b.y).min(c.y) as usize,
@@ -85,6 +117,7 @@ impl<'a> Primitive<'a> {
         Some(Self {
             t,
             area,
+            coverage,
             bounds,
             lod,
         })
@@ -110,21 +143,17 @@ impl<'a> Primitive<'a> {
             }
         }))
     }
-    fn sample(&self, x: f32, y: f32) -> Option<([f32; 3], f32)> {
-        let [a, b, c] = self.t.v;
-        let mut weights = [0.; 3];
-        for (i, (u, v)) in [(b, c), (c, a), (a, b)].into_iter().enumerate() {
-            let e = edge(u, v, x, y);
-            if !(if self.area > 0. {
-                inside(u, v, e)
-            } else {
-                inside(v, u, -e)
-            }) {
-                return None;
-            }
-            weights[i] = e / self.area;
+    fn sample(&self, x: f32, y: f32) -> Option<([f32; 2], f32)> {
+        if !self
+            .coverage
+            .iter()
+            .all(|e| e.contains(f64::from(x) * 256., f64::from(y) * 256.))
+        {
+            return None;
         }
-        let z = a.z + (b.z - a.z) * weights[1] + (c.z - a.z) * weights[2];
+        let [a, b, c] = self.t.v;
+        let weights = [edge(c, a, x, y) / self.area, edge(a, b, x, y) / self.area];
+        let z = a.z + (b.z - a.z) * weights[0] + (c.z - a.z) * weights[1];
         if !z.is_finite() || z <= 0. {
             return None;
         }
@@ -151,7 +180,7 @@ impl<'a> Primitive<'a> {
             _ => true,
         }
     }
-    fn interpolate(&self, index: usize, weights: [f32; 3], z: f32) -> Attr {
+    fn interpolate(&self, index: usize, weights: [f32; 2], z: f32) -> Attr {
         let v = self.t.v;
         let [a, b, c] = v.map(|p| p.attr[index]);
         // TA Z already holds reciprocal W. Flat shading uses the last vertex
@@ -159,8 +188,8 @@ impl<'a> Primitive<'a> {
         // Evaluate the plane relative to the first vertex, as for depth.
         // Three rounded weights need not sum to one, which can move even
         // a constant UV across a nearest-filter repeat boundary.
-        let t = weights[1] * v[1].z / z;
-        let u = weights[2] * v[2].z / z;
+        let t = weights[0] * v[1].z / z;
+        let u = weights[1] * v[2].z / z;
         let vary = |x, y, w| x + t * (y - x) + u * (w - x);
         let mut attr = c;
         attr.uv = std::array::from_fn(|i| vary(a.uv[i], b.uv[i], c.uv[i]));
@@ -169,13 +198,39 @@ impl<'a> Primitive<'a> {
             // Leave it projected until the fragment's shading mode is known.
             attr.color = std::array::from_fn(|i| {
                 let [x, y, w] = v.map(|p| p.attr[index].color[i] * p.z);
-                x + weights[1] * (y - x) + weights[2] * (w - x)
+                x + weights[0] * (y - x) + weights[1] * (w - x)
             });
             attr.offset = std::array::from_fn(|i| vary(a.offset[i], b.offset[i], c.offset[i]));
         }
         attr
     }
 }
+#[test]
+fn subpixel_coverage_rounds_edges_but_not_interpolated_attributes() {
+    for (left, covered) in [(5.501, true), (5.503, false)] {
+        let mut triangle = Triangle::default();
+        for (v, (x, y)) in triangle
+            .v
+            .iter_mut()
+            .zip([(left, 0.), (left, 16.), (32., 8.)])
+        {
+            v.x = x;
+            v.y = y;
+            v.z = 1.;
+            v.attr[0].uv[0] = x - left;
+        }
+        for _ in 0..2 {
+            let prim = Primitive::new(&triangle, 0.).unwrap();
+            let sample = prim.sample(5.5, 5.5);
+            assert_eq!(sample.is_some(), covered, "left={left}");
+            if let Some((weights, z)) = sample {
+                assert!(prim.interpolate(0, weights, z).uv[0] < 0.);
+            }
+            triangle.v.swap(0, 1);
+        }
+    }
+}
+
 #[test]
 fn constant_varyings_stay_exact_on_a_wrapped_texture_seam() {
     let mut triangle = Triangle::default();
