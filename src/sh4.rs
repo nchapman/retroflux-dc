@@ -183,6 +183,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn fetch(&mut self, bus: &mut impl Bus) -> Result<u16, Fault> {
         if self.pc & 1 != 0 {
             return Err(Fault::Read);

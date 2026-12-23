@@ -19,6 +19,7 @@ impl Cpu {
         reason = "One checked decoder row per ALU encoding"
     )]
     #[retroflux_cpu::decoder(16, identify = alu_name)]
+    #[inline(always)]
     pub(super) fn alu(&mut self, op: u16) -> bool {
         let t = self.sr & T;
         match op {

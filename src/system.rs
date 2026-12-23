@@ -141,21 +141,34 @@ impl Dreamcast {
             .checked_add(u64::from(cycles))
             .ok_or("guest clock exhausted")?;
         while self.ticks < self.requested {
-            let pc = self.cpu.pc;
-            let elapsed =
+            // Nothing observes the clock between device deadlines. Keep
+            // issue costs local for at most one slice, including the final
+            // instruction's overshoot, and publish on faults as well.
+            let deadline = self.next_slice.min(self.requested);
+            let mut elapsed = 0u32;
+            let budget = deadline.saturating_sub(self.ticks) as u32;
+            while elapsed < budget {
                 if self.cpu.sleeping {
-                    let idle = self.requested.min(self.next_slice) - self.ticks;
                     #[cfg(feature = "profile")]
-                    crate::profile::add(crate::profile::Counter::CpuSleepCycles, idle);
-                    idle
-                } else {
-                    u64::from(self.cpu.step_decoded(&mut self.board).map_err(|fault| {
-                        format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks)
-                    })?)
-                };
+                    crate::profile::add(
+                        crate::profile::Counter::CpuSleepCycles,
+                        u64::from(budget - elapsed),
+                    );
+                    elapsed = budget;
+                    break;
+                }
+                let pc = self.cpu.pc;
+                match self.cpu.step_decoded(&mut self.board) {
+                    Ok(cost) => elapsed += cost,
+                    Err(fault) => {
+                        self.ticks += u64::from(elapsed);
+                        return Err(format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks));
+                    }
+                }
+            }
             self.ticks = self
                 .ticks
-                .checked_add(elapsed)
+                .checked_add(u64::from(elapsed))
                 .ok_or("guest clock exhausted")?;
             if self.ticks >= self.next_slice {
                 // SPG_LOAD, SPG_CONTROL and the pixel divider can restart

@@ -425,7 +425,7 @@ impl Bus for Board {
         }
         Some(self.ram_opcode(phys))
     }
-    #[inline]
+    #[inline(always)]
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
         // Direct RAM needs neither TLB bookkeeping nor device dispatch.
         // Recheck every fetch: the previous instruction may
@@ -433,7 +433,10 @@ impl Bus for Board {
         let phys = addr & 0x1fff_ffff;
         if phys & 0x1c00_0001 == 0x0c00_0000 && self.direct_mapping(addr) {
             if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch) {
-                return Ok(self.read_cached(index, phys, 2) as u16);
+                let line = self.fill(index, phys);
+                return Ok(u16::from_le_bytes(
+                    line.as_chunks::<2>().0[((addr as usize) >> 1) & 15],
+                ));
             }
             return Ok(self.ram_opcode(phys));
         }

@@ -17,6 +17,16 @@ fn sh4_writes_a_framebuffer_through_the_real_bus() {
 }
 
 #[test]
+fn fault_reports_the_clock_after_prior_issues_in_the_same_slice() {
+    // Two paired NOPs, then a reserved word with exceptions blocked.
+    let words = [0x0009u16, 0x0009, 0xffff];
+    let mut dc = Dreamcast::from_program(&words.map(u16::to_le_bytes).concat()).unwrap();
+    let error = dc.run_cycles(448).unwrap_err();
+    assert_eq!(dc.ticks(), 1);
+    assert_eq!(error, "SH-4 Illegal at 8c010004, tick 1");
+}
+
+#[test]
 fn split_deadlines_and_restored_machine_follow_the_same_timeline() {
     let mut dc = pattern();
     dc.run_cycles(447).unwrap();

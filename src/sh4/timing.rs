@@ -25,9 +25,7 @@ pub(super) enum Handler {
 
 #[derive(Clone, Copy)]
 struct Decode {
-    issue: u8,
-    unit: u8,
-    flags: u8,
+    timing: u8,
     handler: Handler,
 }
 
@@ -36,9 +34,7 @@ struct Decode {
 // reserved words still go through the FPU or control illegal-opcode paths.
 static DECODE: [Decode; 65536] = {
     let mut table = [Decode {
-        issue: 0,
-        unit: 0,
-        flags: 0,
+        timing: 0,
         handler: Handler::Control,
     }; 65536];
     let mut i = 0;
@@ -54,16 +50,14 @@ static DECODE: [Decode; 65536] = {
         } else {
             Handler::Control
         };
-        let (issue, unit, memory) = CLASSES[timing as usize];
+
         // Non-delayed exits: conditional branch, trap, sleep, REIOS,
         // SR or FPSCR load. Delayed exits are known from the flow.
         let end = matches!(op >> 8, 0x89 | 0x8b | 0xc3)
             || matches!(op, 0x001b | 0x085b)
             || matches!(op & 0xf0ff, 0x400e | 0x4007 | 0x406a | 0x4066);
         table[i] = Decode {
-            issue,
-            unit,
-            flags: (memory as u8) | ((end as u8) << 1),
+            timing: timing | ((end as u8) << 7),
             handler,
         };
         i += 1;
@@ -72,7 +66,7 @@ static DECODE: [Decode; 65536] = {
 };
 
 pub(super) fn ends_block(op: u16) -> bool {
-    DECODE[usize::from(op)].flags & 2 != 0
+    DECODE[usize::from(op)].timing & 128 != 0
 }
 
 pub(super) fn handler(op: u16) -> Handler {
@@ -95,6 +89,35 @@ pub(super) struct Timing {
 crate::snapshot::record!(Timing {pending_unit,memory_charges,block_cycles}
  check |t| t.memory_charges<=3 && t.block_cycles<224 => crate::snapshot::invalid("memory issue counter"));
 
+// Each row is an observed timing class. The column is the pending
+// execution unit (three bits) followed by the saturating memory charge
+// count (two bits). Only the first three memory ops pay two extra cycles;
+// pairing consumes the issue slot but does not waive that surcharge.
+// Padding to five bits per index keeps the hot lookup bounds-free.
+static CHARGE: [[(u8, u8, u8); 32]; 32] = {
+    let mut table = [[(0, 0, 0); 32]; 32];
+    let mut i = 0;
+    while i < CLASSES.len() {
+        let (issue, unit, memory) = CLASSES[i];
+        assert!(unit < 7);
+        let mut state = 0;
+        while state < 32 {
+            let prev = state as u8 >> 2;
+            let charges = state as u8 & 3;
+            let paired = prev != CONTROL && unit != CONTROL && (unit == MOVE || unit != prev);
+            let extra = (memory && charges < 3) as u8;
+            table[i][state] = (
+                if paired { CONTROL } else { unit },
+                charges + extra,
+                (if paired { 0 } else { issue }) + 2 * extra,
+            );
+            state += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
 impl Timing {
     // Flycast dyna/driver.cpp caps a block at half a scheduler slice.
     // The cap is checked before decoding the next non-slot instruction.
@@ -107,29 +130,46 @@ impl Timing {
 
     /// Charge a completed instruction. A paired instruction can cost zero.
     pub(super) fn charge(&mut self, op: u16) -> u32 {
-        let Decode {
-            issue, unit, flags, ..
-        } = DECODE[usize::from(op)];
-        let memory = flags & 1 != 0;
-        let paired = self.pending_unit != CONTROL
-            && unit != CONTROL
-            && (unit == MOVE || unit != self.pending_unit);
-        self.pending_unit = if paired { CONTROL } else { unit };
-
-        // Non-strict mode, MMU off. Only the first three accesses since reset
-        // pay this penalty, independently of the availability of an issue slot.
-        let mut cycles = if paired { 0 } else { u32::from(issue) };
-        if memory && self.memory_charges < 3 {
-            self.memory_charges += 1;
-            cycles += 2;
-        }
-        cycles
+        let class = DECODE[usize::from(op)].timing & 31;
+        // Older snapshots allow any pending byte. Values outside the
+        // known units all compare unequal to every hardware unit.
+        let state = ((self.pending_unit.min(7) << 2) | self.memory_charges) & 31;
+        let (unit, charges, cost) = CHARGE[class as usize][state as usize];
+        self.pending_unit = unit;
+        self.memory_charges = charges;
+        cost as u32
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Timing, defined};
+
+    #[test]
+    fn issue_transitions_match_pairing_and_memory_rules() {
+        for op in 0..=u16::MAX {
+            let (issue, unit, memory) = super::CLASSES[usize::from(super::class(op))];
+            for pending in [0, 1, 2, 3, 4, 5, 255] {
+                for charges in 0..=3 {
+                    let mut timing = Timing {
+                        pending_unit: pending,
+                        memory_charges: charges,
+                        block_cycles: 0,
+                    };
+                    let paired = match (pending, unit) {
+                        (0, _) | (_, 0) => false,
+                        (_, 1) => true,
+                        (a, b) => a != b,
+                    };
+                    let extra = u8::from(memory && charges != 3);
+                    let cycles = if paired { 0 } else { issue };
+                    assert_eq!(timing.charge(op), u32::from(cycles + extra * 2), "{op:04x}");
+                    assert_eq!(timing.pending_unit, if paired { 0 } else { unit });
+                    assert_eq!(timing.memory_charges, charges + extra);
+                }
+            }
+        }
+    }
 
     #[test]
     fn cold_issue_costs_cover_the_entire_word_space() {
