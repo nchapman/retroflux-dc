@@ -542,9 +542,7 @@ impl Render<'_> {
         let bump = tcw >> 27 & 7 == 4;
         if m.pcw & 8 != 0 {
             let filter = prim.filter(index, attr.uv, z, pixel, adjacent);
-            let mut tex = filter.sample(attr.uv, |uv, lod| {
-                self.p.sample(self.vram, tsp, tcw, uv, lod)
-            });
+            let mut tex = filter.sample(self.p, self.vram, tsp, tcw, attr.uv);
             if bump {
                 let s = FRAC_PI_2 * (16. * tex[3] + tex[0]) / 17.;
                 let r = TAU * ((16. * tex[1] + tex[2]) / 17. - off[2]);

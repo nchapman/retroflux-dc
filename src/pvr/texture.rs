@@ -54,9 +54,26 @@ fn twiddle_interleaves_all_ten_coordinate_bits() {
     assert_eq!(morton(512, 0, 512), 512 * 512);
 }
 
+pub(super) fn finish(tsp: u32, tcw: u32, color: Color) -> Color {
+    if tsp & 0x6000 == 0 {
+        return color;
+    }
+    let fmt = tcw >> 27 & 7;
+    // The Mac sampler keeps the largest whole multiple of each
+    // channel's range that fits in 12 bits (31*132, 63*65, 255*16).
+    let scale = match fmt {
+        0 | 7 => [4092., 4092., 4092., 4080.],
+        1 => [4092., 4095., 4092., 4080.],
+        2 | 4 => [4080.; 4],
+        _ => return color,
+    };
+    std::array::from_fn(|i| (color[i] * scale[i]).round() / scale[i])
+}
+
 impl Pvr {
+    #[cfg(test)]
     pub(super) fn sample(&self, vram: &[u8], tsp: u32, tcw: u32, uv: [f32; 2], lod: f32) -> Color {
-        self.sample_as::<true>(vram, tsp, tcw, uv, lod)
+        finish(tsp, tcw, self.sample_as::<true>(vram, tsp, tcw, uv, lod))
     }
 
     // gltex.cpp uploads 16-bit textures directly on macOS. The independent
@@ -109,16 +126,7 @@ impl Pvr {
         let v = y.floor() as i32;
         let mix = |a: Color, b: Color, f: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f);
         let row = |j| mix(texel(u, j), texel(u.saturating_add(1), j), x - x.floor());
-        let color = mix(row(v), row(v.saturating_add(1)), y - y.floor());
-        // The Mac sampler keeps the largest whole multiple of each
-        // channel's range that fits in 12 bits (31*132, 63*65, 255*16).
-        let scale = match fmt {
-            0 | 7 => [4092., 4092., 4092., 4080.],
-            1 => [4092., 4095., 4092., 4080.],
-            2 | 4 => [4080.; 4],
-            _ => return color,
-        };
-        std::array::from_fn(|i| (color[i] * scale[i]).round() / scale[i])
+        mix(row(v), row(v.saturating_add(1)), y - y.floor())
     }
     fn texel<const PACKED: bool>(
         &self,

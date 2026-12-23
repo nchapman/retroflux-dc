@@ -79,7 +79,12 @@ sample at `(0.5 + i/256)/2` horizontally and read back RGBA32F. At i=1,
 RGB565 gave (16/4092, 16/4095, 16/4092), while RGBA4444 gave 1/255.
 At i=128, RGB565 green gave 2048/4095. RGBA4444 red endpoints 13 and 14
 at that midpoint gave 0.9f32, which converted to 229 in RGBA8, not 230.
-These measurements constrain the sampler model, not every rounding step
+A 32×32 RGB565 ramp with texel channels `(13x+23y) mod 32`,
+`(9x+17y) mod 64`, `(7x+11y) mod 32` separated tap precision from
+output precision. At texel position (16.515625, 16.625), horizontal
+slope 1.5, the individual offsets ±0.1875 yielded red 720 and 621 in
+12-bit units. The pair returned 670 rather than 670.5. Round only after
+combining the samples. These measurements constrain the sampler model, not every rounding step
 of a general two-dimensional filter or the precision of the blend unit.
 
 ## Submission to feedback
@@ -153,8 +158,11 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   and advanced by nine texels at the last vertex, pixel (2, 2) returned
   0.503910 red with source-alpha blending. Replacement blending, duplicate
   vertices with distinct indices, or separate draws returned zero. Moving
-  U by 5–12 texels reproduced the ramp from averaging opposite quad edges,
-  not the individual row/column derivatives returned by dFdx/dFdy.
+  U by 5–12 texels reproduced the ramp from the projected diagonal.
+  Independent corners distinguish it from the sum of two edge gradients:
+  with the first three positions fixed at the black center and the fourth
+  shifted two texels, the sampler returned 33/256 to 8-bit precision.
+  Moving only the fourth corner did not change an axis-dominated sample.
   Model this for fully covered quads spanning adjacent strip triangles in
   both submission and tile draw order. This is not a general model of GPU
   primitive grouping. Checkpoint v6 stores the strip connection on each

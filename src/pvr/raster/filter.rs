@@ -43,8 +43,8 @@ impl Primitive<'_> {
         } else {
             None
         };
-        let [dx, dy] = shared.unwrap_or_else(|| quad_gradients(dx, dy, pixel));
-        let (axis, major, minor) = footprint(dx, dy);
+        let gradients = shared.unwrap_or_else(|| quad_gradients(dx, dy, pixel));
+        let (axis, major, minor) = footprint(gradients);
         if major <= 1. || !major.is_finite() {
             return Filter::default();
         }
@@ -85,7 +85,7 @@ impl Primitive<'_> {
         pixel: [usize; 2],
         size: [f32; 2],
         adjacent: [Option<&Primitive>; 2],
-    ) -> Option<[[f32; 2]; 2]> {
+    ) -> Option<[[f32; 2]; 3]> {
         let [x, y] = pixel.map(|n| (n & !1) as f32 + 0.5);
         let mut shared = false;
         let mut at = |x, y| {
@@ -104,39 +104,41 @@ impl Primitive<'_> {
             at(x, y + 1.)?,
             at(x + 1., y + 1.)?,
         );
-        // Implicit texture projection averages opposite edges. Explicit
-        // dFdx/dFdy instead return the individual row/column differences.
-        shared.then(|| {
-            [1., -1.]
-                .map(|sign| [0, 1].map(|i| ((d[i] - a[i]) + sign * (b[i] - c[i])) * 0.5 * size[i]))
-        })
+        shared.then(|| [b, c, d].map(|corner| [0, 1].map(|i| (corner[i] - a[i]) * size[i])))
     }
 }
 
 // Implicit derivatives compare neighboring fragments of the same 2x2
 // quad, including helper positions outside the covered triangle.
-fn quad_gradients(dx: [f32; 3], dy: [f32; 3], pixel: [usize; 2]) -> [[f32; 2]; 2] {
+fn quad_gradients(dx: [f32; 3], dy: [f32; 3], pixel: [usize; 2]) -> [[f32; 2]; 3] {
     if dx[2] == 0. && dy[2] == 0. {
-        return [[dx[0], dx[1]], [dy[0], dy[1]]];
+        return [
+            [dx[0], dx[1]],
+            [dy[0], dy[1]],
+            [dx[0] + dy[0], dx[1] + dy[1]],
+        ];
     }
     let [x, y] = pixel.map(|n| -((n & 1) as f32));
     let at = |s, t| [0, 1].map(|i| (dx[i] * s + dy[i] * t) / (1. + dx[2] * s + dy[2] * t));
     let origin = at(x, y);
-    [at(x + 1., y), at(x, y + 1.)].map(|p| [p[0] - origin[0], p[1] - origin[1]])
+    [at(x + 1., y), at(x, y + 1.), at(x + 1., y + 1.)].map(|p| [p[0] - origin[0], p[1] - origin[1]])
 }
 
 // A GL angle sweep gives two nearly linear segments per octant.
 // The perpendicular extent is the texel area divided by the long axis.
-fn footprint(dx: [f32; 2], dy: [f32; 2]) -> ([f32; 2], f32, f32) {
+fn footprint([dx, dy, opposite]: [[f32; 2]; 3]) -> ([f32; 2], f32, f32) {
     let length = |[x, y]: [f32; 2]| {
         let a = x.abs().max(y.abs());
         let b = x.abs().min(y.abs());
         (a + 0.183 * b).max(0.761 * a + 0.659 * b)
     };
-    let diagonal = |sign: f32| [0, 1].map(|i| (dx[i] + sign * dy[i]) * (11. / 16.));
+    // Projection need not preserve parallelograms. The long diagonal
+    // is a direct corner difference, not the sum of the two edge slopes.
+    let diagonal = |v: [f32; 2]| v.map(|n| n * (11. / 16.));
+    let cross = [dx[0] - dy[0], dx[1] - dy[1]];
     let mut axis = dx;
     let mut major = length(dx);
-    for direction in [dy, diagonal(1.), diagonal(-1.)] {
+    for direction in [dy, diagonal(opposite), diagonal(cross)] {
         let len = length(direction);
         if len > major {
             axis = direction;
@@ -147,8 +149,61 @@ fn footprint(dx: [f32; 2], dy: [f32; 2]) -> ([f32; 2], f32, f32) {
     (axis, major, area / major.max(1.))
 }
 
+#[test]
+fn packed_filter_rounds_once_after_combining_taps() {
+    let p = super::Pvr::default();
+    let mut vram = vec![0; 32 * 32 * 2];
+    for y in 0..32 {
+        for x in 0..32 {
+            let bits = (((x * 13 + y * 23) % 32) << 11)
+                | (((x * 9 + y * 17) % 64) << 5)
+                | ((x * 7 + y * 11) % 32);
+            let pos = (y * 32 + x) * 2;
+            vram[pos..pos + 2].copy_from_slice(&(bits as u16).to_le_bytes());
+        }
+    }
+    let uv = [(16.5 + 4. / 256.) / 32., 16.625 / 32.];
+    let filter = Filter {
+        offset: [0.1875 / 32., 0.],
+        lod: 0.,
+    };
+    let c = filter.sample(&p, &vram, 0x2012, 0x0c000000, uv);
+    // Mac GL RGBA32F capture: individual red taps returned 720 and
+    // 621 in 12-bit units, but sampling the pair returned 670, not 670.5.
+    assert_eq!(c, [670. / 4092., 2227. / 4095., 514. / 4092., 1.]);
+}
+
+#[test]
+fn projected_diagonal_uses_the_opposite_quad_corner() {
+    let mut t = super::Triangle::default();
+    t.m.tsp[0] = 0x2012;
+    for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (4., 0.), (0., 4.)]) {
+        v.x = x;
+        v.y = y;
+        v.z = 1. - (x + y - 1.) / 8.;
+        v.attr[0].uv[0] = (x + y - 1.) * 0.75 / (32. * v.z);
+    }
+    let prim = Primitive::new(&t, 0.).unwrap();
+    let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2]);
+    // The diagonal spans two texels after projection; the GL sample of
+    // the black center between white neighbors is 33/256 to 8-bit precision.
+    assert_eq!((filter.offset[0] * 32. * 256.).round(), 33.);
+}
+
 impl Filter {
-    pub(super) fn sample(&self, uv: [f32; 2], read: impl Fn([f32; 2], f32) -> Color) -> Color {
+    pub(super) fn sample(
+        &self,
+        p: &super::Pvr,
+        vram: &[u8],
+        tsp: u32,
+        tcw: u32,
+        uv: [f32; 2],
+    ) -> Color {
+        let color = self.combine(uv, |uv, lod| p.sample_as::<true>(vram, tsp, tcw, uv, lod));
+        super::super::texture::finish(tsp, tcw, color)
+    }
+
+    fn combine(&self, uv: [f32; 2], read: impl Fn([f32; 2], f32) -> Color) -> Color {
         let tap = |uv| {
             let a = read(uv, self.lod.floor());
             let mix = self.lod.fract();
