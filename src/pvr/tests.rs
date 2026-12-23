@@ -573,6 +573,35 @@ fn nearest_projection_at_texel_boundaries_depends_on_tile_origin() {
 }
 
 #[test]
+fn varying_depth_modulation_uses_tile_planes_at_half_byte_boundaries() {
+    let (mut p, mut vram) = setup();
+    init(&mut p, &mut vram);
+    // GL 4.1: a quarter-intensity texture times 254/255 straddles
+    // 63.5 as the color and reciprocal depth planes round separately.
+    vram[0x40002..0x40004].copy_from_slice(&31u16.to_le_bytes());
+    let mut t = ta::Triangle::default();
+    t.m.pcw = 10;
+    t.m.isp = 7 << 29;
+    t.m.tsp[0] = REPLACE | 0x2040;
+    t.m.tcw[0] = 0x0c008000;
+    for (v, (x, y, z)) in
+        t.v.iter_mut()
+            .zip([(0., 0., 0.1), (64., 0., 0.2), (0., 64., 0.3)])
+    {
+        v.x = x;
+        v.y = y;
+        v.z = z;
+        v.attr[0].uv = [0.75 / 8., 0.5 / 8.];
+        v.attr[0].color = [254. / 255.; 4];
+    }
+    let mut pass = ta::Pass::default();
+    pass.triangles.push(t);
+    let surface = p.render(&vram, vec![pass]);
+    assert_eq!(surface.pixels[6] & 255, 63);
+    assert_eq!(surface.pixels[64] & 255, 64);
+}
+
+#[test]
 fn gouraud_modulation_retains_projected_color_until_after_texture_product() {
     let (mut p, mut v) = setup();
     init(&mut p, &mut v);
@@ -659,7 +688,15 @@ fn mipmapped_linear_filter_uses_both_levels_and_the_footprint_aspect() {
 fn blended_strip_gradients_cross_only_shared_index_edges() {
     // Mac GL draws two triangles with a depth-writing shader. Moving the
     // fourth U by nine texels tilts only the second UV plane.
-    for (blend, split, red) in [(true, false, 128), (true, true, 0), (false, false, 0)] {
+    // An independent triangle before the strip can block coalescing
+    // when it covers a sample in the second triangle, away from (2,2).
+    for (blend, split, prior_x, red) in [
+        (true, false, None, 128),
+        (true, true, None, 0),
+        (false, false, None, 0),
+        (true, false, Some(7f32), 128),
+        (true, false, Some(4f32), 0),
+    ] {
         let (mut p, mut v) = setup();
         init(&mut p, &mut v);
         regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
@@ -676,6 +713,24 @@ fn blended_strip_gradients_cross_only_shared_index_edges() {
             &mut v,
             [0x80000008, 7 << 29, tsp | 0x2020, 0x0c008000, 0, 0, 0, 0],
         );
+        if let Some(x) = prior_x {
+            for (dx, y, last) in [(0., 1f32, false), (1.5, 1., false), (0., 2.5, true)] {
+                send(
+                    &mut p,
+                    &mut v,
+                    [
+                        if last { 0xf0000000 } else { 0xe0000000 },
+                        (x + dx).to_bits(),
+                        y.to_bits(),
+                        1f32.to_bits(),
+                        (1.5f32 / 128.).to_bits(),
+                        0.0625f32.to_bits(),
+                        0xffffffff,
+                        0,
+                    ],
+                );
+            }
+        }
         let ids: &[u32] = if split {
             &[0, 1, 2, 2, 1, 3]
         } else {
@@ -714,7 +769,7 @@ fn blended_strip_gradients_cross_only_shared_index_edges() {
         assert_eq!(
             image.pixels[2 * image.width + 2] >> 16 & 255,
             red,
-            "blend={blend} split={split}"
+            "blend={blend} split={split} prior_x={prior_x:?}"
         );
     }
 }

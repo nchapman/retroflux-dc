@@ -150,7 +150,10 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   changes in tap spacing. Slopes 1.125, 1.5, 1.75, 2.125 and 4.25 yielded
   offsets 8.71875, 48.375, 84.4375, 129.625 and 129.625 in 1/256 texel
   units. Below saturation the model uses quarter-interval linear estimates
-  of log2 and exp2, with 12-bit intermediate rounding. Above saturation the
+  of log2 and exp2. A sweep from one to two texels in 1/4096 steps
+  distinguishes separate quarter-interval origins and slopes for exp2
+  from shared endpoints. Round the resulting aspect increment to 12
+  fractional bits before reducing it to the tap scale. Above saturation the
   measured reciprocal transitions follow 64 logarithmic steps per octave.
   These are approximations, especially when both axes minify.
 - The projection in `rend/transform_matrix.cpp` maps the viewport to NDC.
@@ -192,7 +195,11 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   shifted two texels, the sampler returned 33/256 to 8-bit precision.
   Moving only the fourth corner did not change an axis-dominated sample.
   Model this for fully covered quads spanning adjacent strip triangles in
-  both submission and tile draw order. This is not a general model of GPU
+  both submission and tile draw order. Prepending an independent right
+  triangle with 1.5-pixel legs at (4, 1) suppressed sharing even at (2, 2);
+  at (7, 1) it did not. Track occupied samples per tile within compatible
+  draws (see `hw/pvr/ta_ctx.h` and `ta_util.cpp`) and start a new group
+  on overlap. This is not a general model of GPU
   primitive grouping. Checkpoint v6 stores the strip connection on each
   triangle and the parser's continuation flag between vertices. Earlier
   checkpoint layouts are rejected; persistent A1 storage is unchanged.
@@ -201,7 +208,9 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   shader readback showed the compiled product one float step above the raw
   sample for white at Z=0.1 and the midpoint between 12/15 and 13/15. Keeping
   the projected color through multiplication reproduces 213 instead of 212
-  in RGBA8. Flat colors and replacement texels are not projected.
+  in RGBA8. For varying depth, evaluate the four projected base channels
+  and depth on tile planes before division. Flat colors and replacement
+  texels are not projected.
 
 `framebuffer.rs` intersects region bounds with the framebuffer clip, scales
 display writes, packs guest formats and distinguishes the narrow framebuffer

@@ -157,7 +157,6 @@ fn sampler_precision(x: f32) -> f32 {
 }
 
 const LOG: [f32; 5] = [0., 2637. / 8192., 4792. / 8192., 6614. / 8192., 1.];
-const EXP: [f32; 5] = [1., 1.189_207_1, std::f32::consts::SQRT_2, 1.681_792_9, 2.];
 
 // Clamping the mip level shrinks the sample separation by the
 // reciprocal of the discarded extent, quantized per octave.
@@ -168,7 +167,19 @@ fn reciprocal(log: f32) -> f32 {
 }
 
 fn aspect_scale(ratio: f32) -> f32 {
-    let length = ((quarter(EXP, ratio) - 1.) * 4096.).round();
+    // A 4096-step GL sweep distinguishes independently quantized
+    // segments from interpolation between shared exp2 endpoints.
+    // Each pair is (origin, rise) in 1/4096 units of aspect minus one.
+    const SEGMENTS: [(f32, f32); 4] = [
+        (0., 775.),
+        (774.75, 921.75),
+        (1697., 1096.),
+        (2792.5, 1303.5),
+    ];
+    let at = ratio * 4.;
+    let i = (at as usize).min(3);
+    let (origin, rise) = SEGMENTS[i];
+    let length = (origin + rise * (at - i as f32)).round();
     (length / 16.).round() / 1024.
 }
 
@@ -308,6 +319,22 @@ fn mip_ramp_uses_both_projected_area_and_major_axis() {
         let prim = Primitive::new(&t, 0.).unwrap();
         let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2]);
         assert_eq!(filter.lod * 256., weight, "{dx} by {dy}");
+    }
+}
+
+#[test]
+fn tap_spacing_resolves_fractional_slope_transitions() {
+    // Measured at 1/4096-texel intervals near three tap transitions.
+    for (step, expected) in [
+        (837, 51.),
+        (838, 52.),
+        (1765, 109.),
+        (1766, 110.),
+        (2877, 179.),
+    ] {
+        let major = 1. + step as f32 / 4096.;
+        let (scale, _) = tap_parameters(major, 0., f32::NEG_INFINITY, 32.);
+        assert_eq!(scale * 1024., expected, "slope {major}");
     }
 }
 

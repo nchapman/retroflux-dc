@@ -1,6 +1,7 @@
 //! Tile replay. All render-local storage is disposable; the pending
 //! packed target and guest VRAM are the only images crossing a time boundary.
 mod filter;
+mod groups;
 #[cfg(feature = "hardware")]
 mod hardware;
 #[cfg(feature = "hardware")]
@@ -64,17 +65,17 @@ impl CoverageEdge {
     }
 }
 
-// Mac GL planar interpolation for constant-depth nearest textures. The GPU
+// Mac GL planar interpolation for projected varyings. The GPU
 // rounds the projected origin once per 32x32 tile, then truncates the plane
 // value toward zero before perspective division. At a texel boundary this
 // decides which side of the edge is sampled.
-struct UvPlane {
+struct TilePlane {
     origin: f32,
     dx: f32,
     dy: f32,
 }
 
-impl UvPlane {
+impl TilePlane {
     fn at(&self, x: usize, y: usize, inv_z: f32) -> f32 {
         let value = f64::from(self.origin)
             + f64::from(self.dx) * ((x & 31) as f64 + 0.5)
@@ -87,6 +88,11 @@ impl UvPlane {
         };
         projected * inv_z
     }
+}
+
+struct GouraudPlanes {
+    depth: TilePlane,
+    color: [TilePlane; 4],
 }
 
 struct Primitive<'a> {
@@ -139,34 +145,51 @@ impl<'a> Primitive<'a> {
             bounds,
         })
     }
-    fn nearest_planes(&self, tx: usize, ty: usize) -> Option<[UvPlane; 2]> {
+    fn nearest_planes(&self, tx: usize, ty: usize) -> Option<[TilePlane; 2]> {
         let m = self.t.m;
         let [a, b, c] = self.t.v;
         if m.pcw & 8 == 0 || m.tsp[0] & 0x6000 != 0 || a.z != b.z || a.z != c.z || !a.z.is_normal()
         {
             return None;
         }
-        let [a, b, c] = self.points;
         Some(std::array::from_fn(|i| {
-            let [u, v, w] = self.t.v.map(|p| p.attr[0].uv[i] * p.z);
-            let dx = ((v - u) * (c.y - a.y) - (w - u) * (b.y - a.y)) / self.area;
-            let dy = ((w - u) * (b.x - a.x) - (v - u) * (c.x - a.x)) / self.area;
-            let origin = f64::from(u)
-                + f64::from(dx) * (tx as f64 - f64::from(a.x))
-                + f64::from(dy) * (ty as f64 - f64::from(a.y));
-            UvPlane {
-                origin: origin as f32,
-                dx,
-                dy,
-            }
+            self.plane(tx, ty, self.t.v.map(|p| p.attr[0].uv[i] * p.z))
         }))
     }
-    fn sample(&self, x: f32, y: f32) -> Option<([f32; 2], f32)> {
-        if !self
-            .coverage
+
+    fn plane(&self, tx: usize, ty: usize, [u, v, w]: [f32; 3]) -> TilePlane {
+        let [a, b, c] = self.points;
+        let dx = ((v - u) * (c.y - a.y) - (w - u) * (b.y - a.y)) / self.area;
+        let dy = ((w - u) * (b.x - a.x) - (v - u) * (c.x - a.x)) / self.area;
+        let origin = f64::from(u)
+            + f64::from(dx) * (tx as f64 - f64::from(a.x))
+            + f64::from(dy) * (ty as f64 - f64::from(a.y));
+        TilePlane {
+            origin: origin as f32,
+            dx,
+            dy,
+        }
+    }
+
+    fn gouraud_planes(&self, tx: usize, ty: usize, index: usize) -> Option<GouraudPlanes> {
+        let [a, b, c] = self.t.v;
+        if self.t.m.pcw & 2 == 0 || (a.z == b.z && b.z == c.z) {
+            return None;
+        }
+        Some(GouraudPlanes {
+            depth: self.plane(tx, ty, [a.z, b.z, c.z]),
+            color: std::array::from_fn(|i| {
+                self.plane(tx, ty, self.t.v.map(|v| v.attr[index].color[i] * v.z))
+            }),
+        })
+    }
+    fn covers(&self, x: f32, y: f32) -> bool {
+        self.coverage
             .iter()
             .all(|e| e.contains(f64::from(x) * 256., f64::from(y) * 256.))
-        {
+    }
+    fn sample(&self, x: f32, y: f32) -> Option<([f32; 2], f32)> {
+        if !self.covers(x, y) {
             return None;
         }
         let [a, b, c] = self.points;
@@ -452,19 +475,22 @@ impl Render<'_> {
             for (i, bin) in bins.iter_mut().enumerate() {
                 let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
                 let (draws, volumes) = bin.split_at(mid);
-                for (k, prim) in draws.iter().enumerate() {
-                    let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
-                        draws.get(n).copied().filter(|p| {
-                            let (first, second) = if p.submission < prim.submission {
-                                (*p, *prim)
-                            } else {
-                                (*prim, *p)
-                            };
-                            second.t.continues_strip && first.submission + 1 == second.submission
-                        })
-                    });
-                    self.draw(pass, prim, volumes, [i * 32, y], adjacent);
-                }
+                groups::visit(draws, [i * 32, y], |draws| {
+                    for (k, prim) in draws.iter().enumerate() {
+                        let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
+                            draws.get(n).copied().filter(|p| {
+                                let (first, second) = if p.submission < prim.submission {
+                                    (*p, *prim)
+                                } else {
+                                    (*prim, *p)
+                                };
+                                second.t.continues_strip
+                                    && first.submission + 1 == second.submission
+                            })
+                        });
+                        self.draw(pass, prim, volumes, [i * 32, y], adjacent);
+                    }
+                });
                 bin.clear();
             }
         }
@@ -482,6 +508,14 @@ impl Render<'_> {
         let volume_list = if m.list == 2 && !pass.shared { 3 } else { 1 };
         let [l, t, r, b] = prim.bounds;
         let planes = prim.nearest_planes(tx, ty);
+        let colors = [
+            prim.gouraud_planes(tx, ty, 0),
+            if m.pcw & 64 != 0 {
+                prim.gouraud_planes(tx, ty, 1)
+            } else {
+                None
+            },
+        ];
         for y in ty.max(t)..(ty + 32).min(b) {
             for x in tx.max(l)..(tx + 32).min(r) {
                 let pixel = y * self.target.width + x;
@@ -505,7 +539,17 @@ impl Render<'_> {
                     }
                 }
                 let tsp = m.tsp[second];
-                let mut src = self.shade(prim, second, attr, z, [x, y], adjacent);
+                // Fragment varyings are rounded independently of the ISP
+                // depth comparison. Keep the original Z for depth writes.
+                let mut fragment_z = z;
+                if let Some(planes) = &colors[second] {
+                    let depth = planes.depth.at(x, y, 1.);
+                    if depth > 0. && depth.is_finite() {
+                        fragment_z = depth;
+                        attr.color = planes.color.each_ref().map(|p| p.at(x, y, 1.));
+                    }
+                }
+                let mut src = self.shade(prim, second, attr, fragment_z, [x, y], adjacent);
                 if m.list == 4 {
                     if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
                         continue;
