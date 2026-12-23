@@ -596,7 +596,7 @@ fn varying_depth_modulation_uses_tile_planes_at_half_byte_boundaries() {
     }
     let mut pass = ta::Pass::default();
     pass.triangles.push(t);
-    let surface = p.render(&vram, vec![pass]);
+    let surface = p.render(&vram, &[pass]);
     assert_eq!(surface.pixels[6] & 255, 63);
     assert_eq!(surface.pixels[64] & 255, 64);
 }

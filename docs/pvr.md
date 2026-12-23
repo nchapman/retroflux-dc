@@ -101,6 +101,15 @@ with their context address on the narrow bus. STARTRENDER follows region
 pointers, not simply the most recent FIFO, for up to ten linked passes. The
 background comes from PARAM_BASE and the ISP tag, not the video border color.
 
+During `run_field`, the software renderer can overlap one display render
+with SH-4 execution. STARTRENDER snapshots registers, VRAM and the parsed
+passes. A worker computes the full-color picture and resolved surface;
+only the stepping thread may swap the picture or write live VRAM. It joins
+before another STARTRENDER, display address changes, render completion,
+line zero or returning from the field (including faults). The render timer
+still controls VRAM visibility. No worker state crosses a checkpoint.
+Texture targets, hardware rendering and explicit cycle stepping stay synchronous.
+
 `raster.rs` bins a row of 32×32 tiles at once. It applies user clip, winding,
 top-left sample coverage, reciprocal depth and perspective interpolation. It
 orders opaque and punch-through before translucent geometry, with stable

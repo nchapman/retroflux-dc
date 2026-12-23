@@ -383,7 +383,7 @@ struct Render<'a> {
     secondary: &'a mut [u32],
 }
 impl Pvr {
-    pub(super) fn render(&mut self, vram: &[u8], passes: Vec<Pass>) -> Surface {
+    pub(super) fn render(&mut self, vram: &[u8], passes: &[Pass]) -> Surface {
         let mut target = Surface::new(self);
         let count = target.width * target.height;
         let mut depth = Vec::new();

@@ -1,5 +1,6 @@
 //! Dreamcast CLX2. See docs/pvr.md for upstream references and bus contract.
 mod framebuffer;
+mod overlap;
 mod raster;
 mod state;
 mod ta;
@@ -21,6 +22,7 @@ pub(crate) struct Pvr {
     display: DisplayWatch,
     remaining: Option<u32>,
     pending: Option<Surface>,
+    queue: overlap::Queue,
     ta: Ta,
     yuv: Vec<u8>,
     yuv_ready: bool,
@@ -56,6 +58,7 @@ impl Default for Pvr {
             display: DisplayWatch::default(),
             remaining: None,
             pending: None,
+            queue: Default::default(),
             ta: Ta::default(),
             yuv: Vec::new(),
             yuv_ready: false,
@@ -98,6 +101,11 @@ impl Pvr {
 
     pub(crate) fn write(&mut self, addr: u32, mut value: u32, vram: &mut [u8]) {
         let addr = addr & 0x7ffc;
+        // Observe STARTRENDER in order with another submission, a swap or
+        // a change to the watched display address.
+        if matches!(addr, 0x14 | 0x50 | 0x54 | 0x60) {
+            self.finish_render();
+        }
         let changed = self.read(addr) ^ value;
         match addr {
             0 | 4 | 0x150 => return,
@@ -116,7 +124,7 @@ impl Pvr {
                 } else {
                     (450000 + bytes * 100).min(1500000) as u32
                 });
-                self.pending = (!passes.is_empty()).then(|| self.render(vram, passes));
+                self.submit(vram, passes);
                 self.reset_yuv();
                 return;
             }
@@ -256,6 +264,7 @@ impl Pvr {
         if let Some(timer) = &mut self.remaining {
             *timer = timer.saturating_sub(cycles);
             if dispatch && *timer == 0 {
+                self.finish_render();
                 self.remaining = None;
                 if let Some(surface) = self.pending.take() {
                     surface.commit(vram);
@@ -300,6 +309,7 @@ impl Pvr {
                     status &= !0x2000;
                 }
                 if self.line == 0 {
+                    self.finish_render();
                     if !self.display.rendered && self.display.dirty && self.read(0x44) & 1 != 0 {
                         self.display.queued = None;
                         self.display.image = self.position(self.scanout(vram));

@@ -163,6 +163,54 @@ fn partial_strip_then_pending_render_and_yuv_resume() {
 }
 
 #[test]
+fn field_render_latches_textures_and_preserves_pending_state_at_each_barrier() {
+    for barrier in [None, Some(0x50), Some(0x54), Some(0x60), Some(0x14)] {
+        let (mut sync, mut vram) = setup();
+        init(&mut sync, &mut vram);
+        regs(&mut sync, &mut vram, &[(0xec, 0xa4), (0xf0, 0x11)]);
+        for pixel in vram[0x40000..0x41000].as_chunks_mut::<2>().0 {
+            pixel.copy_from_slice(&31u16.to_le_bytes());
+        }
+        strip(
+            &mut sync,
+            &mut vram,
+            [0x80000008, 7 << 29, REPLACE | 26, 0xc008000],
+            0,
+            1.,
+        );
+        let mut concurrent = sync.clone();
+        let mut other = vram.clone();
+        let step = |p: &mut Pvr, v: &mut [u8]| {
+            #[cfg(feature = "profile")]
+            crate::profile::take();
+            p.write(0x14, 1, v);
+            v[0x40000..0x41000].fill(0);
+            p.write(0xec, 1, v);
+            if let Some(addr) = barrier {
+                p.write(addr, 0x30000, v);
+            }
+            p.end_field();
+            assert_eq!(p.image().unwrap().pixels[0], 0xff0000ff);
+            assert_eq!(word(v, 0x10000), 0);
+            (
+                encode(p),
+                #[cfg(feature = "profile")]
+                crate::profile::take(),
+            )
+        };
+        let expected = step(&mut sync, &mut vram);
+        concurrent.begin_field();
+        let actual = step(&mut concurrent, &mut other);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            concurrent.advance(1_500_000, &mut other),
+            sync.advance(1_500_000, &mut vram)
+        );
+        assert_eq!(vram, other);
+    }
+}
+
+#[test]
 fn render_deadline_survives_restore_before_dispatch() {
     let (mut p, mut v) = setup();
     p.write(0x14, 1, &mut v);

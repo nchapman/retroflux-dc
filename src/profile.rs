@@ -71,6 +71,20 @@ pub(crate) fn add(counter: Counter, amount: u64) {
     });
 }
 
+pub(crate) type Work = [u64; N];
+
+pub(crate) fn take_work() -> Work {
+    COUNTS.with(|counts| std::array::from_fn(|i| counts[i].replace(0)))
+}
+
+pub(crate) fn merge(work: Work) {
+    COUNTS.with(|counts| {
+        for (slot, value) in counts.iter().zip(work) {
+            slot.set(slot.get().wrapping_add(value));
+        }
+    });
+}
+
 pub(crate) fn bar_step(reverse: bool) {
     let direction = if reverse {
         Counter::BarReverse
@@ -88,5 +102,6 @@ pub(crate) fn console_frame(cycles: u32, samples: usize) {
 
 /// Drain counts for the current thread, including zeroes for idle buckets.
 pub fn take() -> [(&'static str, u64); N] {
-    COUNTS.with(|counts| std::array::from_fn(|i| (NAMES[i], counts[i].replace(0))))
+    let work = take_work();
+    std::array::from_fn(|i| (NAMES[i], work[i]))
 }

@@ -17,7 +17,7 @@ const VRAM: usize = 8 << 20;
 
 #[derive(Default)]
 pub(in crate::pvr) struct Hardware {
-    enabled: bool,
+    pub(in crate::pvr) enabled: bool,
     gpu: Option<Box<Gpu>>,
     draws: u64,
 }

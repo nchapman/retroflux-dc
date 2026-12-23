@@ -54,6 +54,7 @@ impl Field for Pvr {
             display,
             remaining,
             pending,
+            queue: _, // A field always joins its render before returning.
             ta,
             yuv_ready,
             yuv,
