@@ -42,7 +42,10 @@ parity. There is no frame generator or game-specific path.
   pending display address. Direct narrow-bus writes trigger a framebuffer
   read at vblank when enabled and no render intervened. Both paths apply the
   video start offset and border at 480-line resolution and 100% stretch.
-  Checkpoints retain both visible and waiting pixels, not GPU handles.
+  A successful swap marks the field for delivery. In non-threaded libretro,
+  video_cb reads the final contents of the shared target, including a later
+  render in that same field. Checkpoints retain both visible and waiting
+  pixels, not GPU handles.
 
 `SPG_STATUS` reports the last scheduled callback. Reprogramming HBlank
 replaces the outstanding interval rather than carrying elapsed fractional
@@ -51,6 +54,33 @@ Mac revision matched the buildbot's first 150 pilot observations on video,
 audio and AV. Its scheduler requested a new interval at tick 460,435,136
 and reached field 138 at 463,771,840. These are observations, not constants
 in the runtime.
+
+For SPG and AICA the scheduler tests for a **negative** countdown before
+dispatch, then services deadlines up to and including the current tick.
+This matters when the SPG period divides a slice boundary exactly: a traced
+Mac source build reached field 521 at 1,741,603,584 rather than 1,741,603,136.
+It matched the pinned binary for 532 fields on video, PCM and AV. The Rust
+board models these ties between scan timing, render wakeups and sampling;
+it does not yet combine every peripheral into a single event queue.
+
+A second LIST_INIT on an existing TA context rewinds its write cursor.
+As in `ta_ctx.h` ClearPartial/End, a render before new data arrives still
+uses the prior stream. The first new submission replaces that stream.
+
+Packed textures follow the pinned Mac renderer's `gltex.cpp` GL2 upload
+path. A GL 4.1 probe with an RGB565 texel (24,19,0) sampled into RGBA32F
+returned (0.774194,0.301587,0). At alpha 127/255 over (255,197,0), the
+RGBA8 result was (226,137,0); expanding to (198,77,0) before blending gave
+(227,137,0). The standalone TexConvFP32 probe below still checks bit
+replication, a distinct conversion from sampling packed GL textures.
+
+To check linear filtering, use a 2×1 black-to-white ramp with `GL_LINEAR`,
+sample at `(0.5 + i/256)/2` horizontally and read back RGBA32F. At i=1,
+RGB565 gave (16/4092, 16/4095, 16/4092), while RGBA4444 gave 1/255.
+At i=128, RGB565 green gave 2048/4095. RGBA4444 red endpoints 13 and 14
+at that midpoint gave 0.9f32, which converted to 229 in RGBA8, not 230.
+These measurements constrain the sampler model, not every rounding step
+of a general two-dimensional filter or the precision of the blend unit.
 
 ## Submission to feedback
 

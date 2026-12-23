@@ -79,7 +79,7 @@ impl Pair {
         ] {
             scene(p, v);
             p.write(0x14, 1, v);
-            assert_eq!(p.advance(p.remaining - 1, v) & 7, 0);
+            assert_eq!(p.advance(p.remaining.unwrap() - 1, v) & 7, 0);
         }
         assert_eq!(self.gpu.hardware_draws(), before + u64::from(hardware));
         assert_eq!(self.cpu.hardware_draws(), 0);
@@ -178,7 +178,7 @@ fn pending_restore_clone_and_hard_reset() {
     compare_bytes(&saved, &encode(&twin));
     compare_bytes(&saved, &encode(&pair.gpu));
     for (p, v) in [(&mut pair.gpu, &mut pair.v), (&mut twin, &mut other)] {
-        p.advance(p.remaining, v);
+        p.advance(p.remaining.unwrap(), v);
         feedback(p, v, 0);
         render(p, v);
         assert_eq!(p.hardware_draws(), 1);

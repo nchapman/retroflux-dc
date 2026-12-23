@@ -50,6 +50,15 @@ without shrinking the scope to one game's needs.
    workloads and verify native/export parity and lifecycle behavior. Run all
    frozen acceptance cases from power-on on every agreed channel.
 
+## Performance direction
+
+Keep the static Rust interpreter as the production engine, including on iOS.
+Profile complete workloads and measure changes against repeatable replay and
+CPU benchmarks. Compare with the PSX interpreter experiments before choosing
+an optimization. Defer native code generation unless measured bottlenecks
+remain after optimizing the JIT-free path. Matching Flycast's guest block
+timing does not require compiling host code.
+
 ## Gameplay acceptance remains blocked
 
 The [Mac pilot](suites/gameplay/README.md) reached acceleration, but a fresh

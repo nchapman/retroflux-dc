@@ -108,12 +108,27 @@ impl Board {
             .set(0x6904, external | u32::from(self.drive.command_irq()));
     }
 
+    #[cfg(test)]
     pub(crate) fn advance(&mut self, cycles: u32) {
+        self.advance_devices(cycles, true);
+    }
+
+    /// UpdateSystem_INTC dispatches only after the first deadline goes
+    /// negative. Once awake, sh4_sched_tick includes ties at the endpoint.
+    pub(crate) fn advance_slice(&mut self, cycles: u32) -> bool {
+        let dispatch =
+            self.sound.cycles_to_sample() < cycles || self.pvr.cycles_to_callback() < cycles;
+        let field = dispatch && self.pvr.cycles_to_field_end() <= cycles;
+        self.advance_devices(cycles, dispatch);
+        field
+    }
+
+    fn advance_devices(&mut self, cycles: u32, dispatch: bool) {
         if self.drive.advance(cycles, &mut self.ram) {
             self.holly.raise(1 << 14);
         }
         self.update_drive_irq();
-        self.sound.advance(cycles, || {
+        self.sound.advance_scheduled(cycles, dispatch, || {
             if self.cdda_pos == self.cdda.len() {
                 self.drive.cdda_sector(&mut self.cdda);
                 self.cdda_pos = 0;
@@ -126,7 +141,7 @@ impl Board {
         self.chip.advance(cycles);
         self.advance_maple(cycles);
         self.holly.advance(cycles);
-        let edges = self.pvr.advance(cycles, &mut self.vram);
+        let edges = self.pvr.advance_scheduled(cycles, dispatch, &mut self.vram);
         if edges & 16 != 0 {
             self.maple_vblank();
         }

@@ -55,6 +55,51 @@ fn display_swap_restores_unpacked_tile_picture_independently_of_vram() {
 }
 
 #[test]
+fn list_rewind_retains_old_packets_only_until_the_next_submission() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xffff0000,
+        1.,
+    );
+    p.write(0x144, 1 << 31, &mut v);
+    let mut q = restore(&p);
+    assert_eq!(p.take_passes(&v)[0].triangles.len(), 2);
+    // The first write replaces the old stream instead of appending to it.
+    send(&mut q, &mut v, [0; 8]);
+    let pass = q.take_passes(&v).pop().unwrap();
+    assert_eq!(pass.bytes, 32);
+    assert!(pass.triangles.is_empty());
+}
+
+#[test]
+fn swap_marks_the_field_but_the_frontend_reads_the_final_render() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+    let draw = |p: &mut Pvr, v: &mut [u8], color| {
+        p.write(0x144, 1 << 31, v);
+        strip(p, v, [0x80000000, 7 << 29, REPLACE, 0], color, 1.);
+        p.write(0x14, 1, v);
+        p.advance(500_000, v);
+    };
+    draw(&mut p, &mut v, 0xffff0000);
+    p.write(0x60, 0x20000, &mut v);
+    let mut p = restore(&p);
+    draw(&mut p, &mut v, 0xff00ff00);
+    p.advance(p.cycles_to_field_end(), &mut v);
+    assert_eq!(p.image().unwrap().pixels[0], 0xff00ff00);
+    draw(&mut p, &mut v, 0xff0000ff);
+    p.advance(p.cycles_to_field_end(), &mut v);
+    assert_eq!(p.image().unwrap().pixels[0], 0xff00ff00);
+    p.write(0x50, 0x20000, &mut v);
+    assert_eq!(p.image().unwrap().pixels[0], 0xff0000ff);
+}
+
+#[test]
 fn partial_strip_then_pending_render_and_yuv_resume() {
     let (mut p, mut v) = setup();
     init(&mut p, &mut v);
@@ -104,7 +149,7 @@ fn partial_strip_then_pending_render_and_yuv_resume() {
     }
     assert_eq!(encode(&q), encode(&p));
     q = restore(&q);
-    let wait = p.remaining;
+    let wait = p.remaining.unwrap();
     for (dev, ram) in [(&mut p, &mut v), (&mut q, &mut other)] {
         assert_eq!(dev.ta(0x800000, &[3; 145], ram), 64);
         assert_eq!(ram[0], 77);
@@ -115,6 +160,17 @@ fn partial_strip_then_pending_render_and_yuv_resume() {
     }
     assert_eq!(v, other);
     assert_eq!(encode(&p), encode(&q));
+}
+
+#[test]
+fn render_deadline_survives_restore_before_dispatch() {
+    let (mut p, mut v) = setup();
+    p.write(0x14, 1, &mut v);
+    assert_eq!(p.advance_scheduled(4096, false, &mut v) & 7, 0);
+    let mut restored = restore(&p);
+    assert_eq!(restored.cycles_to_callback(), 0);
+    assert_eq!(restored.advance(448, &mut v) & 7, 7);
+    assert_eq!(restored.advance(448, &mut v) & 7, 0);
 }
 
 #[test]

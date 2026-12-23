@@ -30,8 +30,9 @@ fn rgb565(t: Triangle, uv: vec2u) -> u32 {
     let r = c >> 11u;
     let g = (c >> 5u) & 63u;
     let b = c & 31u;
-    return 0xff000000u | (r << 19u) | ((r >> 2u) << 16u) |
-        (g << 10u) | ((g >> 4u) << 8u) | (b << 3u) | (b >> 2u);
+    // Quantize normalized channels only at the RGBA8 target.
+    return 0xff000000u | (((r * 255u + 15u) / 31u) << 16u) |
+        (((g * 255u + 31u) / 63u) << 8u) | ((b * 255u + 15u) / 31u);
 }
 fn blend(src: u32, dst: u32, mode: u32) -> u32 {
     if mode == 0u { return 0u; }

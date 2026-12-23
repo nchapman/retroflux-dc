@@ -18,7 +18,7 @@ fn observe(board: &mut Board, op: &str, addr: u32, value: u32) -> Result<Option<
         "r4" => board.read32(addr)?,
         "irq" | "slice" => {
             if op == "slice" {
-                board.advance(SLICE);
+                board.advance_slice(SLICE);
             }
             let expected = (addr != 0).then(|| (addr.try_into().unwrap(), value));
             let irq = board.interrupt();

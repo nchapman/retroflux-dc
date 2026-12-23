@@ -203,10 +203,28 @@ fn restore_keeps_partial_tick_instruction_debt_voice_and_queued_pcm() {
 }
 
 #[test]
+fn restore_at_an_undispatched_sample_deadline_preserves_the_tick() {
+    let mut sound = Sound::default();
+    sound.advance_scheduled(TICK, false, || panic!("early sample"));
+    assert_eq!(sound.cycles_to_sample(), 0);
+    let mut bytes = vec![0; sound.size()];
+    sound
+        .save(&mut retroflux_state::Writer::new(&mut bytes))
+        .unwrap();
+    let mut restored = Sound::default();
+    restored
+        .load(&mut retroflux_state::Reader::new(&bytes))
+        .unwrap();
+    restored.advance_scheduled(448, true, || [0; 2]);
+    assert_eq!(restored.drain_audio().count(), 1);
+    assert_eq!(restored.cycles_to_sample(), TICK - 448);
+}
+
+#[test]
 fn restore_rejects_impossible_clock_state() {
     let mut s = Sound::default();
     let mut bytes = vec![0; s.size()];
-    for (phase, overshoot) in [(TICK, 0), (0, super::MAX_DEBT + 1)] {
+    for (phase, overshoot) in [(TICK + 1, 0), (0, super::MAX_DEBT + 1)] {
         s.phase = phase;
         s.overshoot = overshoot;
         s.save(&mut retroflux_state::Writer::new(&mut bytes))

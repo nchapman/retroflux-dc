@@ -60,6 +60,7 @@ impl Field for BTreeMap<u32, Pass> {
 impl Field for Pass {
     fn size(&self) -> usize {
         self.bytes.size()
+            + self.rewound.size()
             + self.autosort.size()
             + self.keep_z.size()
             + self.shared.size()
@@ -70,12 +71,14 @@ impl Field for Pass {
     fn save(&self, w: &mut Writer<'_>) -> Result<()> {
         let Self {
             bytes,
+            rewound,
             autosort,
             keep_z,
             shared,
             triangles,
         } = self;
         bytes.save(w)?;
+        rewound.save(w)?;
         autosort.save(w)?;
         keep_z.save(w)?;
         shared.save(w)?;
@@ -84,6 +87,7 @@ impl Field for Pass {
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
         self.bytes.load(r)?;
+        self.rewound.load(r)?;
         self.autosort.load(r)?;
         self.keep_z.load(r)?;
         self.shared.load(r)?;

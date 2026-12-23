@@ -19,7 +19,7 @@ pub(crate) struct Pvr {
     deferred: u32,
     callback: u32,
     display: DisplayWatch,
-    remaining: u32,
+    remaining: Option<u32>,
     pending: Option<Surface>,
     ta: Ta,
     yuv: Vec<u8>,
@@ -36,11 +36,12 @@ struct DisplayWatch {
     end: u32,
     dirty: bool,
     rendered: bool,
+    presented: bool,
     write_address: Option<u32>,
     queued: Option<Scanout>,
     image: Option<Scanout>,
 }
-crate::snapshot::record!(DisplayWatch { start,end,dirty,rendered,write_address,queued,image }
+crate::snapshot::record!(DisplayWatch { start,end,dirty,rendered,presented,write_address,queued,image }
     check |w| w.write_address.is_none_or(|a| a & !0xfffffc == 0) && w.start < 0x800000 && (w.start..=w.start+1024*2046*4).contains(&w.end)
     => crate::snapshot::invalid("framebuffer watch range"));
 
@@ -53,7 +54,7 @@ impl Default for Pvr {
             deferred: 0,
             callback: 1,
             display: DisplayWatch::default(),
-            remaining: 0,
+            remaining: None,
             pending: None,
             ta: Ta::default(),
             yuv: Vec::new(),
@@ -110,11 +111,11 @@ impl Pvr {
                 self.display.rendered = true;
                 let passes = self.take_passes(vram);
                 let bytes = passes.iter().map(|pass| pass.bytes).sum::<usize>();
-                self.remaining = if passes.is_empty() {
+                self.remaining = Some(if passes.is_empty() {
                     4096
                 } else {
                     (450000 + bytes * 100).min(1500000) as u32
-                };
+                });
                 self.pending = (!passes.is_empty()).then(|| self.render(vram, passes));
                 self.reset_yuv();
                 return;
@@ -195,6 +196,11 @@ impl Pvr {
         200_000_000. * f64::from(lines * self.line_cycles()).recip()
     }
 
+    pub(crate) fn cycles_to_callback(&self) -> u32 {
+        let scan = (self.callback - self.deferred) * self.line_cycles() - self.phase;
+        self.remaining.map_or(scan, |timer| scan.min(timer))
+    }
+
     pub(crate) fn cycles_to_field_end(&self) -> u32 {
         let lines = ((self.read(0xd8) >> 16) & 1023) + 1;
         (lines - self.line - self.deferred) * self.line_cycles() - self.phase
@@ -235,11 +241,22 @@ impl Pvr {
     }
 
     /// Advance in SH-4 cycles. Return the OR of Holly ISTNRM edges encountered.
+    #[cfg(test)]
     pub(crate) fn advance(&mut self, cycles: u32, vram: &mut [u8]) -> u32 {
+        self.advance_scheduled(cycles, true, vram)
+    }
+
+    pub(crate) fn advance_scheduled(
+        &mut self,
+        cycles: u32,
+        dispatch: bool,
+        vram: &mut [u8],
+    ) -> u32 {
         let mut irq = 0;
-        if self.remaining != 0 {
-            self.remaining = self.remaining.saturating_sub(cycles);
-            if self.remaining == 0 {
+        if let Some(timer) = &mut self.remaining {
+            *timer = timer.saturating_sub(cycles);
+            if dispatch && *timer == 0 {
+                self.remaining = None;
                 if let Some(surface) = self.pending.take() {
                     surface.commit(vram);
                 }
@@ -258,7 +275,7 @@ impl Pvr {
         if lines >= total * 2 {
             lines = total * 2 + lines % (total * 2);
         }
-        while lines >= self.callback {
+        while dispatch && lines >= self.callback {
             let batch = self.callback;
             lines -= batch;
             for _ in 0..batch {
@@ -288,6 +305,15 @@ impl Pvr {
                         self.display.image = self.position(self.scanout(vram));
                         self.display.dirty = false;
                     }
+                    // retro_rend_present only marks the field non-duplicate.
+                    // video_cb reads the shared GL target after emu.render(),
+                    // including any later TA draw before this vblank.
+                    if self.display.presented
+                        && let Some(frame) = &self.display.queued
+                    {
+                        self.display.image = Some(frame.clone());
+                    }
+                    self.display.presented = false;
                     self.display.rendered = false;
                     self.watch_framebuffer();
                     if self.read(0xd0) & 16 != 0 {

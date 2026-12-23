@@ -410,6 +410,36 @@ fn on_chip_ram_banks_and_self_clearing_cache_bits() {
 }
 
 #[test]
+fn spg_waits_past_zero_unless_an_earlier_sound_tick_dispatches_the_slice() {
+    let mut b = Board::default();
+    // 121 pixel clocks -> 1,792 SH-4 cycles, exactly four scheduler slices.
+    b.write32(SB + 0x80d8, 0x0001_0078).unwrap();
+    b.write32(SB + 0x80cc, 1).unwrap();
+    for _ in 0..4 {
+        b.advance_slice(448);
+    }
+    assert_eq!(b.pvr.read(0x10c) & 1023, 0);
+    b.advance_slice(448);
+    assert_eq!(b.pvr.read(0x10c) & 1023, 1);
+    for _ in 0..3 {
+        b.advance_slice(448);
+    }
+    assert_eq!(b.pvr.cycles_to_field_end(), 0);
+    b.advance_slice(448);
+    assert_eq!(b.pvr.read(0x10c) & 1023, 0);
+    assert_eq!(b.pvr.cycles_to_field_end(), 3584 - 448);
+
+    // Put the first sample inside the slice that ends on the first line.
+    let mut b = Board::default();
+    b.advance(3000);
+    b.write32(SB + 0x80d8, 0x0001_0078).unwrap();
+    for _ in 0..4 {
+        b.advance_slice(448);
+    }
+    assert_eq!(b.pvr.read(0x10c) & 1023, 1);
+}
+
+#[test]
 fn line_deadlines_mask_and_acknowledgement() {
     let mut b = Board::default();
     b.write32(SB + 0x80d8, 0x0003_0000).unwrap();

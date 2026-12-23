@@ -50,6 +50,7 @@ impl Pvr {
             && let Some(frame) = self.display.queued.take()
         {
             self.display.image = Some(frame);
+            self.display.presented = true;
         }
     }
 

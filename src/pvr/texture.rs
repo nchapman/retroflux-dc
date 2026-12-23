@@ -3,11 +3,14 @@ use super::{
     ta::{Color, unpack},
 };
 
-fn expand(format: u32, bits: u32) -> Color {
+fn expand<const PACKED: bool>(format: u32, bits: u32) -> Color {
     // The 32-bit texture converter fills low bits by replication. Scaling
     // directly to [0,1] rounds a few RGB555/565 channels differently.
     let chan = |shift: u32, mask: u32| {
         let n = (bits >> shift) & mask;
+        if PACKED {
+            return n as f32 / mask as f32;
+        }
         let byte = match mask {
             31 => (n << 3) | (n >> 2),
             63 => (n << 2) | (n >> 4),
@@ -53,6 +56,19 @@ fn twiddle_interleaves_all_ten_coordinate_bits() {
 
 impl Pvr {
     pub(super) fn sample(&self, vram: &[u8], tsp: u32, tcw: u32, uv: [f32; 2], lod: f32) -> Color {
+        self.sample_as::<true>(vram, tsp, tcw, uv, lod)
+    }
+
+    // gltex.cpp uploads 16-bit textures directly on macOS. The independent
+    // TexConvFP32 oracle instead requests the 32-bit staging conversion.
+    pub(super) fn sample_as<const PACKED: bool>(
+        &self,
+        vram: &[u8],
+        tsp: u32,
+        tcw: u32,
+        uv: [f32; 2],
+        lod: f32,
+    ) -> Color {
         let fmt = tcw >> 27 & 7;
         let planar = tcw & (1 << 26) != 0 && !matches!(fmt, 5 | 6);
         let mip = tcw >> 31 != 0 && !planar;
@@ -78,22 +94,40 @@ impl Pvr {
             };
             // Mips are stored smallest first, starting after three pad texels.
             let start = if mip { 3 + (width * width - 1) / 3 } else { 0 };
-            self.texel(vram, tcw, i, start, planar)
+            self.texel::<PACKED>(vram, tcw, i, start, planar)
         };
         let x = uv[0] * width as f32;
         let y = uv[1] * height as f32;
         if tsp & 0x6000 == 0 {
             return texel(x.floor() as i32, y.floor() as i32);
         }
-        let x = x - 0.5;
-        let y = y - 0.5;
+        // The Mac GL sampler snaps linear weights to 1/256 of a texel.
+        let coord = |n: f32| (n - 0.5).mul_add(256., 0.5).floor() / 256.;
+        let x = coord(x);
+        let y = coord(y);
         let u = x.floor() as i32;
         let v = y.floor() as i32;
         let mix = |a: Color, b: Color, f: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f);
         let row = |j| mix(texel(u, j), texel(u.saturating_add(1), j), x - x.floor());
-        mix(row(v), row(v.saturating_add(1)), y - y.floor())
+        let color = mix(row(v), row(v.saturating_add(1)), y - y.floor());
+        // The Mac sampler keeps the largest whole multiple of each
+        // channel's range that fits in 12 bits (31*132, 63*65, 255*16).
+        let scale = match fmt {
+            0 | 7 => [4092., 4092., 4092., 4080.],
+            1 => [4092., 4095., 4092., 4080.],
+            2 | 4 => [4080.; 4],
+            _ => return color,
+        };
+        std::array::from_fn(|i| (color[i] * scale[i]).round() / scale[i])
     }
-    fn texel(&self, vram: &[u8], tcw: u32, index: usize, start: usize, planar: bool) -> Color {
+    fn texel<const PACKED: bool>(
+        &self,
+        vram: &[u8],
+        tcw: u32,
+        index: usize,
+        start: usize,
+        planar: bool,
+    ) -> Color {
         let base = (tcw as usize & 0x1fffff) * 8;
         let fmt = tcw >> 27 & 7;
         let per_word = match fmt {
@@ -118,11 +152,11 @@ impl Pvr {
             } else {
                 ((tcw >> 17) & 0x300) | read(addr + i) as u32
             };
-            return expand(self.read(0x108) & 3, self.read(0x1000 + palette * 4));
+            return expand::<false>(self.read(0x108) & 3, self.read(0x1000 + palette * 4));
         }
         let p = addr + i * 2;
         if fmt == 3 && start == 3 && tcw & (1 << 30) == 0 {
-            return expand(1, u16::from_le_bytes([read(p), read(p + 1)]) as u32);
+            return expand::<false>(1, u16::from_le_bytes([read(p), read(p + 1)]) as u32);
         }
         if fmt == 3 {
             let dx = if planar { 2 } else { 4 };
@@ -137,6 +171,6 @@ impl Pvr {
             ]
             .map(|c| c.clamp(0, 255) as f32 / 255.);
         }
-        expand(fmt, u16::from_le_bytes([read(p), read(p + 1)]) as u32)
+        expand::<PACKED>(fmt, u16::from_le_bytes([read(p), read(p + 1)]) as u32)
     }
 }

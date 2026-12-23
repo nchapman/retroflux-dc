@@ -349,7 +349,7 @@ fn flycast_trace() {
         for y in 0..8 {
             for x in 0..16 {
                 let uv = [x as f32 / 16., y as f32 / 8.];
-                sum = hash(sum, ta::pack(p.sample(&v, 8, tcw, uv, 0.)));
+                sum = hash(sum, ta::pack(p.sample_as::<false>(&v, 8, tcw, uv, 0.)));
             }
         }
         writeln!(trace, "texture {i} {sum:08x}").unwrap();
@@ -494,6 +494,57 @@ fn rectangular_twiddle_palette_banks_stride_vq_and_mips() {
         ta::pack(p.sample(&v, 0, 0x88000000, [0., 0.], 1.)),
         0xff0000ff
     );
+}
+
+#[test]
+fn packed_rgb565_reaches_blending_before_byte_conversion() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+    for texel in v[0x40000..0x40080].as_chunks_mut::<2>().0 {
+        texel.copy_from_slice(&((24u16 << 11) | (19 << 5)).to_le_bytes());
+    }
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xffffc500,
+        1.,
+    );
+    // Source alpha / inverse source alpha over an opaque tile. The Mac GL
+    // packed upload samples 24/31, not the converter's 198/255.
+    strip(
+        &mut p,
+        &mut v,
+        [0x82000008, 7 << 29, 0x949020c0, 0x0c008000],
+        0x7fffffff,
+        2.,
+    );
+    render(&mut p, &mut v);
+    assert_eq!(p.image().unwrap().pixels[0], 0xffe28900);
+}
+
+#[test]
+fn packed_565_filter_uses_channel_specific_precision() {
+    let (p, mut v) = setup();
+    v[..4].copy_from_slice(&[0, 0, 255, 255]);
+    let halfway = p.sample(&v, 1 << 13, 0x0c000000, [0.125, 0.0625], 0.);
+    assert_eq!(halfway, [0.5, 2048. / 4095., 0.5, 1.]);
+    let step = p.sample(&v, 1 << 13, 0x0c000000, [0.50390625 / 8., 0.0625], 0.);
+    assert_eq!(step, [16. / 4092., 16. / 4095., 16. / 4092., 1.]);
+}
+
+#[test]
+fn packed_4444_filter_uses_subtexel_weights_and_preserves_half_bytes() {
+    let (p, mut v) = setup();
+    v[..4].copy_from_slice(&[0x00, 0xf5, 0xf0, 0xf6]);
+    let sample = |x: f32| p.sample(&v, 1 << 13, 0x14000000, [x / 8., 0.0625], 0.);
+    assert_eq!(ta::pack(sample(1.0000038)), 0xff5e8000);
+    assert_eq!(sample(0.5 + 1. / 256.)[1], 1. / 255.);
+    assert_eq!(sample(0.5 + 15. / 256.)[1], 14.9375 / 255.);
+    v[..4].copy_from_slice(&[0x00, 0xfd, 0x00, 0xfe]);
+    let c = p.sample(&v, 1 << 13, 0x14000000, [0.125, 0.0625], 0.);
+    assert_eq!(ta::pack(c), 0xffe50000);
 }
 
 #[test]

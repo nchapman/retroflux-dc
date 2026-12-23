@@ -11,8 +11,8 @@ The SDK and export step to the next SPG field boundary, including a clock
 restart during boot. The US libretro default is composite (PDTRA pins 8–9
 high), not VGA. The initial AV rate is 200 MHz / (263 × 12,711); a new
 picture can reconfigure the rate and geometry. Enabling display alone does
-not generate a first picture. The narrow VRAM watch, pending SPG callback
-and queued and visible images are part of the v3 machine state. Direct scanout
+not generate a first picture. Version 4 checkpoints retain pending SPG and sound
+deadlines, rewound TA lists, the narrow VRAM watch and both image buffers. Direct scanout
 still exposes guest memory regardless of presentation.
 
 ## Machine checks
@@ -25,10 +25,10 @@ still exposes guest memory regardless of presentation.
   adapters with an existing recording. This does **not** compare Flycast.
   To locate the first difference on each channel with the trusted Mac Lab,
   run `mise run build:export` then
-  `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 720`
-  with the existing Crazy Taxi 2 `drive-05` trial. The v3 build matched video,
-  audio and AV through 428 from power-on. At 429 the first RGB pixel differed
-  (#e28900 vs black) and sample 517 right was −1 vs 0. AV matched through 720.
+  `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 1080`
+  with the existing Crazy Taxi 2 `drive-05` trial. The v4 build matched video,
+  audio and AV through 431 from power-on. At 432 the first difference was
+  video at (634, 35), #d5d5d5 versus #d4d4d4. PCM and AV matched through 1,080.
   This diagnostic is not frozen acceptance. See [the GL investigation](gl-investigation.md) for the
   independent reference stability problem.
 - `mise run test:hardware` requires a physical adapter. In addition to

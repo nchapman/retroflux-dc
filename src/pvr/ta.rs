@@ -12,7 +12,9 @@ pub(super) fn unpack(c: u32) -> Color {
     [r, g, b, a].map(|n| n as f32 / 255.)
 }
 pub(super) fn pack(c: Color) -> u32 {
-    let [r, g, b, a] = c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+    // Preserve which side of a half-byte the shader float landed on.
+    // A second f32 rounding here would turn e.g. 0.9f32 into exactly 229.5.
+    let [r, g, b, a] = c.map(|v| (f64::from(v.clamp(0., 1.)) * 255.).round() as u8);
     u32::from_be_bytes([a, r, g, b])
 }
 fn saturate(bits: u32) -> u32 {
@@ -81,6 +83,7 @@ pub(super) struct Triangle {
 #[derive(Clone, Default)]
 pub(super) struct Pass {
     pub bytes: usize,
+    rewound: bool,
     pub triangles: Vec<Triangle>,
     pub autosort: bool,
     pub keep_z: bool,
@@ -114,6 +117,9 @@ impl Ta {
         let Some(ctx) = self.current.and_then(|k| self.contexts.get_mut(&k)) else {
             return 0;
         };
+        if ctx.rewound && !bytes.is_empty() {
+            *ctx = Pass::default();
+        }
         let mut irq = 0;
         let parser = &mut self.parser;
         for &b in bytes {
@@ -333,7 +339,13 @@ impl Pvr {
         self.ta.reset_parser();
         let base = self.read(0x124);
         self.ta.current = Some(base);
-        self.ta.contexts.insert(base, Pass::default());
+        // TAData::ClearPartial rewinds the cursor but End() still reports
+        // the previous stream until data arrives at the new cursor.
+        let pass = self.ta.contexts.entry(base).or_default();
+        if pass.rewound {
+            *pass = Pass::default();
+        }
+        pass.rewound = pass.bytes != 0;
         let (region, size) = self.regions(vram);
         let empty = word(vram, region + size * self.ta.pass + 4) >> 31 != 0;
         let tiles = self.read(0x13c) as usize;

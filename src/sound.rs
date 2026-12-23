@@ -28,7 +28,7 @@ pub(crate) struct Sound {
 // each bounded by the 41 clocks of LDM with every register including PC.
 const MAX_DEBT: u32 = 32 * 41;
 record!(Sound { wave, aica, arm, phase, overshoot }
-    check |s| s.phase < SAMPLE_CLOCKS && s.overshoot <= MAX_DEBT => invalid("sound clock phase or ARM overshoot")
+    check |s| s.phase <= SAMPLE_CLOCKS && s.overshoot <= MAX_DEBT => invalid("sound clock phase or ARM overshoot")
 );
 
 impl Default for Sound {
@@ -66,6 +66,23 @@ impl Sound {
 
     pub(crate) fn irq(&self) -> bool {
         self.aica.irq()
+    }
+
+    pub(crate) fn cycles_to_sample(&self) -> u32 {
+        SAMPLE_CLOCKS - self.phase
+    }
+
+    pub(crate) fn advance_scheduled(
+        &mut self,
+        cycles: u32,
+        dispatch: bool,
+        external: impl FnMut() -> [i16; 2],
+    ) {
+        if dispatch {
+            self.advance(cycles, external);
+        } else {
+            self.phase += cycles;
+        }
     }
 
     pub(crate) fn advance(&mut self, cycles: u32, external: impl FnMut() -> [i16; 2]) {

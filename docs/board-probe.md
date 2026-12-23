@@ -75,7 +75,7 @@ exactly on a boundary if no other device caused an earlier scheduler tick.
 ## Trace protocol and diagnosis
 
 Whitespace-separated ASCII; numeric fields are unsigned hexadecimal. The Rust
-replay uses `Board::default`, `Bus` reads/writes, `Board::advance` and
+replay uses `Board::default`, `Bus` reads/writes, `Board::advance_slice` and
 `Bus::interrupt`. It fails on the first differing observation **per case**,
 reporting the one-based trace line and cumulative decimal SH-4 cycles, then
 resumes only at a fresh reset. No expected failures or tolerances.

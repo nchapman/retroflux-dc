@@ -98,7 +98,9 @@ impl Field for Pvr {
         let total = (self.read(0xd8) >> 16 & 1023) + 1;
         if self.line >= total
             || self.callback > total - self.line
-            || self.deferred >= self.callback
+            || self.callback == 0
+            || self.deferred > self.callback
+            || (self.deferred == self.callback && self.phase != 0)
             || self.phase >= self.line_cycles()
         {
             return Err(invalid("PVR scan timing"));
@@ -106,8 +108,8 @@ impl Field for Pvr {
         self.pending.load(r)?;
         // STARTRENDER without a matching TA context still arms a short timer.
         let valid_timer = match self.pending {
-            Some(_) => (1..=1_500_000).contains(&self.remaining),
-            None => self.remaining <= 4096,
+            Some(_) => matches!(self.remaining, Some(0..=1_500_000)),
+            None => self.remaining.is_none_or(|timer| timer <= 4096),
         };
         if !valid_timer {
             return Err(invalid("PVR render timer"));

@@ -148,9 +148,7 @@ impl Dreamcast {
             if self.ticks >= self.next_slice {
                 // SPG_LOAD, SPG_CONTROL and the pixel divider can restart
                 // the field mid-step. Observe the final mode of each slice.
-                let field_end =
-                    stop_at_field && self.board.pvr.cycles_to_field_end() <= SLICE as u32;
-                self.board.advance(SLICE as u32);
+                let field_end = self.board.advance_slice(SLICE as u32);
                 self.board
                     .clock_bios(SLICE as u32)
                     .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
@@ -160,7 +158,7 @@ impl Dreamcast {
                     .next_slice
                     .checked_add(SLICE)
                     .ok_or("guest clock exhausted")?;
-                if field_end {
+                if stop_at_field && field_end {
                     self.requested = deadline;
                     return Ok(());
                 }
