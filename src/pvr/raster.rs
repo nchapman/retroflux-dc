@@ -21,11 +21,17 @@ struct Point {
 }
 
 impl Point {
-    fn snapped(v: Vertex) -> Self {
-        let snap = |n: f32| ((f64::from(n) * 256.).round_ties_even() / 256.) as f32;
+    fn snapped(v: Vertex, half: [f32; 2]) -> Self {
+        // Keep the intermediate NDC coordinate at shader precision.
+        // Collapsing the two transforms to identity changes subpixel ties.
+        let snap = |n: f32, extent: f32| {
+            let ndc = n.mul_add(extent.recip(), -1.);
+            let window = ndc.mul_add(extent, extent);
+            ((f64::from(window) * 256.).round_ties_even() / 256.) as f32
+        };
         Self {
-            x: snap(v.x),
-            y: snap(v.y),
+            x: snap(v.x, half[0]),
+            y: snap(v.y, half[1]),
         }
     }
 }
@@ -92,8 +98,13 @@ struct Primitive<'a> {
     bounds: [usize; 4],
 }
 impl<'a> Primitive<'a> {
+    #[cfg(test)]
     fn new(t: &'a Triangle, limit: f32) -> Option<Self> {
-        let points = t.v.map(Point::snapped);
+        Self::in_viewport(t, limit, [320., 240.])
+    }
+
+    fn in_viewport(t: &'a Triangle, limit: f32, half: [f32; 2]) -> Option<Self> {
+        let points = t.v.map(|v| Point::snapped(v, half));
         let [a, b, c] = points;
         let area = edge(a, b, c.x, c.y);
         let cull = t.m.isp >> 27 & 3;
@@ -213,6 +224,17 @@ impl<'a> Primitive<'a> {
         attr
     }
 }
+#[test]
+fn viewport_round_trip_precedes_subpixel_snapping() {
+    // Just below the halfway point in guest coordinates, but exactly
+    // halfway after the 640-wide GL viewport transform.
+    let mut t = Triangle::default();
+    t.v[0].x = f32::from_bits((8179.5f32 / 256.).to_bits() - 1);
+    t.v[1].y = 1.;
+    let prim = Primitive::new(&t, 0.).unwrap();
+    assert_eq!(prim.points[0].x, 31.953125);
+}
+
 #[test]
 fn subpixel_coverage_and_varyings_share_the_same_grid() {
     for (left, covered) in [(5.501, true), (5.503, false)] {
@@ -353,7 +375,8 @@ impl Pvr {
                 .chain(&pass.triangles)
                 .enumerate()
                 .filter_map(|(submission, t)| {
-                    let mut prim = Primitive::new(t, limit)?;
+                    let half = [target.width as f32 * 0.5, target.height as f32 * 0.5];
+                    let mut prim = Primitive::in_viewport(t, limit, half)?;
                     prim.submission = submission;
                     Some(prim)
                 })

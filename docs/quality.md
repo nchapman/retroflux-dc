@@ -23,19 +23,19 @@ still exposes guest memory regardless of presentation.
   Pass `-- /absolute/path/to/disc.chd 420` for the neutral retail comparison.
 - `mise run test:parity -- "$DISC" --replay "$RFR"` compares the two Rust
   adapters with an existing recording. This does **not** compare Flycast.
-  At `e1cde8b` the `drive-05` inputs matched across both adapters through
+  At `9e34ebd` the `drive-05` inputs matched across both adapters through
   4,920 frames (1,080 active inputs, 4,492 audible frames and 2,911 image
-  changes). Paired step p50/p95/p99 were 126.54/240.73/268.05 ms under
+  changes). Paired step p50/p95/p99 were 166.80/403.53/420.31 ms under
   concurrent load. These times include **both** machines, not a standalone
   frame rate or a controlled performance baseline.
   To locate the first difference on each channel with the trusted Mac Lab,
   run `mise run build:export` then
   `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 4920`
-  with the existing Crazy Taxi 2 `drive-05` trial. The v6 build matched video,
-  audio and AV through 1,775 from power-on. At 1,776 the first difference was
-  video at (3, 123), #e81c1b versus #e81d1b. In a targeted replay the
-  [quad-based mip filter and shared strip gradients](pvr.md) reduced the
-  differing pixel count on that frame from 74 to 48 and then to 30. After [SH-4 branch timing](sh4-timing.md)
+  with the existing Crazy Taxi 2 `drive-05` trial. After [viewport and
+  sampler rounding](pvr.md), video matched through 1,776 from power-on.
+  At 1,777 the first difference was video at (9, 64), #c8c5c0 versus
+  #c9c5c1. The targeted replay counted 111 differing pixels on that frame.
+  After [SH-4 branch timing](sh4-timing.md)
   was corrected, PCM and AV matched through 4,920, including the former
   divergence at frame 2,038, sample 538 left.
   This diagnostic is not frozen acceptance. See [the GL investigation](gl-investigation.md) for the

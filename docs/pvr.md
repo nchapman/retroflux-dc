@@ -136,12 +136,25 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   screen derivatives parallel to U and each 1.5 texels long, the implicit
   sampler reached 0.5 rather than 0.1874. The linear path
   estimates the major axis from the two derivatives and their diagonals,
-  then averages two packed bilinear samples. Diagonal scale (11/16),
-  and the capped tap scale (steps of 1/256 of the major vector) are approximations,
+  then averages two packed bilinear samples. Diagonal scale (11/16)
+  and the capped tap scale are approximations,
   not a claim of exact GPU behavior. Sweeping the short component of a
   single (3, y) gradient from 0 through 1.5 to 3 yielded effective major
   lengths near 3, 3.27 and 4.25. Two linear segments approximate the
-  measured length within each octant.
+  measured length within each octant. Sweeping the angle below two texels
+  gave normalized coefficients (1, 12/64) and (49/64, 42/64).
+- Varying the ramp center in 1/65536-texel increments resolves subtexel
+  changes in tap spacing. Slopes 1.125, 1.5, 1.75, 2.125 and 4.25 yielded
+  offsets 8.71875, 48.375, 84.4375, 129.625 and 129.625 in 1/256 texel
+  units. Below saturation the model uses quarter-interval linear estimates
+  of log2 and exp2, with 12-bit intermediate rounding. Above saturation the
+  measured reciprocal transitions follow 64 logarithmic steps per octave.
+  These are approximations, especially when both axes minify.
+- The projection in `rend/transform_matrix.cpp` maps the viewport to NDC.
+  Keep the f32 intermediate before converting back to window coordinates
+  and snapping. In a 640-wide viewport the float immediately below
+  31.951171875 maps back to the halfway point, rounding to 31.953125
+  instead of 31.94921875. The model uses the TA surface dimensions.
 - On a 32×32 RGBA4444 chain with red increasing by 3/15 per level, Mac
   GL implicit texture projection returned effective levels 0.320 for
   gradients (1.25,0)/(0,1.25) and (2.5,0)/(0,0), and 1.0 for (2,0)/(0,2).

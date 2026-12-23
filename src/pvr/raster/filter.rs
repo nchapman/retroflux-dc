@@ -60,15 +60,7 @@ impl Primitive<'_> {
         } else {
             1.
         };
-        let ratio = (major / minor.max(1.)).clamp(1., 2.);
-        let radius = 0.25 * ratio * (ratio - 1.);
-        // At the anisotropy cap the ramp probe steps in multiples of
-        // the major vector / 256. Keep the tap coordinates fractional
-        // until bilinear sampling quantizes each endpoint independently.
-        let mut scale = radius * level / major;
-        if ratio == 2. && level == 1. {
-            scale = (scale * 256.).round() / 256.;
-        }
+        let scale = tap_scale(major, minor, level);
         let offset = [0, 1].map(|i| axis[i] * scale / size[i]);
         Filter {
             offset,
@@ -130,7 +122,7 @@ fn footprint([dx, dy, opposite]: [[f32; 2]; 3]) -> ([f32; 2], f32, f32) {
     let length = |[x, y]: [f32; 2]| {
         let a = x.abs().max(y.abs());
         let b = x.abs().min(y.abs());
-        (a + 0.183 * b).max(0.761 * a + 0.659 * b)
+        (a + (12. / 64.) * b).max((49. / 64.) * a + (42. / 64.) * b)
     };
     // Projection need not preserve parallelograms. The long diagonal
     // is a direct corner difference, not the sum of the two edge slopes.
@@ -147,6 +139,35 @@ fn footprint([dx, dy, opposite]: [[f32; 2]; 3]) -> ([f32; 2], f32, f32) {
     }
     let area = (dx[0] * dy[1] - dx[1] * dy[0]).abs();
     (axis, major, area / major.max(1.))
+}
+
+// The GL ramp has slope changes at quarter intervals in both length
+// and log space. Approximate the two stages independently; an exact
+// log2/exp2 round trip would lose the measured subtexel steps.
+fn quarter(table: [f32; 5], x: f32) -> f32 {
+    let at = x * 4.;
+    let i = (at as usize).min(3);
+    table[i] + (at - i as f32) * (table[i + 1] - table[i])
+}
+
+fn tap_scale(major: f32, minor: f32, level: f32) -> f32 {
+    const LOG: [f32; 5] = [0., 0.321_928_08, 0.584_962_5, 0.807_354_9, 1.];
+    const EXP: [f32; 5] = [1., 1.189_207_1, std::f32::consts::SQRT_2, 1.681_792_9, 2.];
+    let ratio = (major / minor.max(1.)).clamp(1., 2.);
+    if level == 1. && ratio == 2. {
+        // At the anisotropy cap the offset is a half texel. The
+        // reciprocal has 64 log steps per octave, then fixed-point rounding.
+        let octave = f32::from_bits(major.to_bits() & 0x7f80_0000);
+        let log = quarter(LOG, major / octave - 1.);
+        let bucket = (log * 64.).round() / 64.;
+        return (64. * (-bucket).exp2()).round() / (128. * octave);
+    }
+    if minor <= 1. && major <= 2. {
+        let log = (quarter(LOG, major - 1.) * 4096.).round() / 4096.;
+        let length = ((quarter(EXP, log) - 1.) * 4096.).round();
+        return (length / 16.).round() / 1024.;
+    }
+    0.25 * ratio * (ratio - 1.) * level / major
 }
 
 #[test]
@@ -171,6 +192,38 @@ fn packed_filter_rounds_once_after_combining_taps() {
     // Mac GL RGBA32F capture: individual red taps returned 720 and
     // 621 in 12-bit units, but sampling the pair returned 670, not 670.5.
     assert_eq!(c, [670. / 4092., 2227. / 4095., 514. / 4092., 1.]);
+}
+
+#[test]
+fn tap_spacing_follows_the_gl_minification_ramp() {
+    // Moving the ramp center by 1/65536 texel reveals fractional offsets
+    // even when a sample at the center would round to the same byte.
+    for (dx, expected) in [
+        ([1.0541, 0.], 3.703125),
+        ([1.125, 0.], 8.71875),
+        ([1.5, 0.], 48.375),
+        ([1.75, 0.], 84.4375),
+        ([2.125, 0.], 129.625),
+        ([4.25, 0.], 129.625),
+        ([1.5, 0.375], 54.75),
+        ([1.25, 1.], 49.0625),
+    ] {
+        let mut t = super::Triangle::default();
+        t.m.tsp[0] = 0x2012;
+        for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (4., 0.), (0., 4.)]) {
+            v.x = x;
+            v.y = y;
+            v.z = 1.;
+            v.attr[0].uv = dx.map(|s| x * s / 32.);
+        }
+        let prim = Primitive::new(&t, 0.).unwrap();
+        let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2]);
+        let observed = filter.offset[0] * 32. * 256.;
+        assert!(
+            (observed - expected).abs() <= 1. / 64.,
+            "{dx:?}: {observed} vs {expected}"
+        );
+    }
 }
 
 #[test]
