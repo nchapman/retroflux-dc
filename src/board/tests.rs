@@ -382,6 +382,25 @@ fn writeback_invalidation_and_split_instruction_cache() {
 }
 
 #[test]
+fn instruction_line_at_ram_mirror_end_retains_all_words_until_invalidation() {
+    let mut b = Board::default();
+    let cached = 0x8fff_ffe0;
+    let uncached = 0xacff_ffe0;
+    b.write32(CCN + 0x1c, 0x8100).unwrap();
+    for i in 0..16 {
+        b.write16(uncached + i * 2, 0xe000 + i as u16).unwrap();
+    }
+    assert_eq!(b.fetch(cached + 30).unwrap(), 0xe00f);
+    for i in 0..16 {
+        b.write16(uncached + i * 2, 9).unwrap();
+        assert_eq!(b.fetch(cached + i * 2).unwrap(), 0xe000 + i as u16);
+        assert_eq!(b.fetch(uncached + i * 2).unwrap(), 9);
+    }
+    b.write32(CCN + 0x1c, 0x8900).unwrap();
+    assert_eq!(b.fetch(cached).unwrap(), 9);
+}
+
+#[test]
 fn eviction_and_prefetch_observe_bus_aliases() {
     let mut b = Board::default();
     b.write32(CCN + 0x1c, 5).unwrap();

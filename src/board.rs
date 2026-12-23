@@ -359,18 +359,21 @@ impl Bus for Board {
         self.write(addr, 4, value)
     }
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
-        // Direct, uncached instruction RAM needs neither TLB bookkeeping nor
-        // device dispatch. Recheck every fetch: the previous instruction may
+        // Direct RAM needs neither TLB bookkeeping nor device dispatch.
+        // Recheck every fetch: the previous instruction may
         // have changed CCR, MMUCR or privilege, including in a delay slot.
         let phys = addr & 0x1fff_ffff;
         if phys & 0x1c00_0001 == 0x0c00_0000
             && match addr >> 29 {
-                0..=3 => self.mmu.read(0x10) & 1 == 0 && self.mmu.ccr() & 0x100 == 0,
-                4 => self.mmu.privileged && self.mmu.ccr() & 0x100 == 0,
-                5 => self.mmu.privileged,
+                0..=3 => self.mmu.read(0x10) & 1 == 0,
+                4 | 5 => self.mmu.privileged,
                 _ => false,
             }
         {
+            if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch) {
+                self.fill(index, phys);
+                return Ok(self.caches.read(index, phys, 2) as u16);
+            }
             return Ok(get(&self.ram, phys as usize & 0xff_ffff, 2) as u16);
         }
         Ok(self.read(addr, 2, Access::Fetch)? as u16)

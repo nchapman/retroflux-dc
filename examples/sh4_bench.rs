@@ -29,13 +29,16 @@ fn run(name: &str, words: &[u16]) -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
-    // Both loops publish their running result to VRAM in the branch slot.
-    run(
-        "integer",
-        &[
-            0xd103, 0xe203, 0x7201, 0x4224, 0x322c, 0x7203, 0xaffa, 0x2122, 0, 0xa400,
-        ],
-    )?;
+    // All loops publish their running result to VRAM in the branch slot.
+    let integer = [
+        0xd103, 0xe203, 0x7201, 0x4224, 0x322c, 0x7203, 0xaffa, 0x2122, 0, 0xa400,
+    ];
+    run("integer", &integer)?;
+    // Set CCR.ICE through guest MMIO, then execute the identical loop in P1.
+    let mut cached = vec![0xd306, 0xe401, 0x4418, 0x2342];
+    cached.extend(integer);
+    cached.extend([0x001c, 0xff00]);
+    run("integer-icache", &cached)?;
     run(
         "memory",
         &[0xd102, 0x6212, 0x7201, 0xaffc, 0x2122, 0x0009, 0, 0xa400],

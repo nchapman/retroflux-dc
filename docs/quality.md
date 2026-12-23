@@ -45,6 +45,9 @@ still exposes guest memory regardless of presentation.
   this window but recorded **zero compute draws**; those workloads exercised
   fallback, not GPU equivalence.
 - `mise run bench:sh4` times integer and memory guest loops separately.
+  `integer-icache` runs the same integer loop after setting CCR.ICE. Compare
+  the same harness in both builds: the uncached timing alone misses the
+  direct-mapped instruction cache path used by retail code.
   The bar benchmarks below measure host overhead, not Dreamcast throughput.
 - See [SH-4](sh4-probe.md), [board](board-probe.md), [drive](gdrom.md),
   [ARM7 and AICA](sound-probe.md), [voices](aica.md) and [PowerVR](pvr.md)

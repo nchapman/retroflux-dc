@@ -101,17 +101,27 @@ impl Board {
             self.store(base + i as u32 * 4, 4, u32::from_le_bytes(*bytes));
         }
     }
+    #[inline]
     pub(super) fn fill(&mut self, index: usize, phys: u32) {
-        if self.caches.hit(index, phys) {
-            return;
+        if !self.caches.hit(index, phys) {
+            self.refill(index, phys);
         }
+    }
+    fn refill(&mut self, index: usize, phys: u32) {
         self.write_back(index);
         let mut line = Line {
             address: (phys & TAG) | VALID,
             ..Line::default()
         };
-        for (i, bytes) in line.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *bytes = self.load((phys & !31) + i as u32 * 4, 4).to_le_bytes();
+        if matches!(phys >> 24, 0x0c..=0x0f) {
+            // Aligned lines cannot straddle the 16 MiB RAM mirror.
+            let base = phys as usize & 0xff_ffe0;
+            line.data.copy_from_slice(&self.ram[base..base + 32]);
+        } else {
+            // Device reads may have side effects; preserve word order.
+            for (i, bytes) in line.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *bytes = self.load((phys & !31) + i as u32 * 4, 4).to_le_bytes();
+            }
         }
         self.caches.0[index] = line;
     }
