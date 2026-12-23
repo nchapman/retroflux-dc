@@ -59,6 +59,12 @@ an optimization. Defer native code generation unless measured bottlenecks
 remain after optimizing the JIT-free path. Matching Flycast's guest block
 timing does not require compiling host code.
 
+Once the machine is working, read the Retroflux profiler documentation and
+review the PSX integration. Add `profile`-only hooks across CPU execution,
+memory, scheduling, graphics, audio and I/O. Use replay profiles to prioritize
+fixes. Verify output and measure speed on uninstrumented builds; profile
+counters are not production timings.
+
 ## Gameplay acceptance remains blocked
 
 The [Mac pilot](suites/gameplay/README.md) reached acceleration, but a fresh

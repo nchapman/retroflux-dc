@@ -103,11 +103,18 @@ blend factors and secondary accumulation. `texture.rs` reads the wide bus for
 planar/stride, rectangular Morton and VQ textures including palettes, YUV422,
 mips and wrapping, mirroring, clamping and bilinear filtering.
 
-Two precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
+Three precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
 
 - Evaluate UVs relative to the first vertex. A constant U=1 must stay on
   column zero under nearest repeat. Summing three rounded barycentric weights
   instead can yield 0.99999994 and select the opposite edge.
+- For a varying nearest coordinate, a Mac GL 4.1 `textureProj` probe used
+  eight repeating columns numbered 0–7, Z=1.923077f32, U=0..1 over eight
+  pixels and GL_NEAREST. Starting at X=4.5 and 36.5 both returned 7,0..6;
+  X=19.5 returned 0..7. Float readback of the projected varying showed a
+  32-pixel period. The constant-depth model rounds the projected tile origin
+  to f32 and truncates the local plane evaluation toward zero. This models
+  the measured seam behavior, not a guarantee of all GPU rounding modes.
 - The GL3 vertex shader projects Gouraud colors by reciprocal W. The fragment
   shader divides by that depth and modulates with the texture. Diagnostic
   shader readback showed the compiled product one float step above the raw

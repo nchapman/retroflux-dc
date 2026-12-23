@@ -525,6 +525,54 @@ fn packed_rgb565_reaches_blending_before_byte_conversion() {
 }
 
 #[test]
+fn nearest_projection_at_texel_boundaries_depends_on_tile_origin() {
+    // GL 4.1 textureProj probe: ramp, eight-pixel quad, half-pixel X.
+    for (left, expected) in [
+        (4.5, [7, 0, 1, 2, 3, 4, 5, 6]),
+        (19.5, [0, 1, 2, 3, 4, 5, 6, 7]),
+        (36.5, [7, 0, 1, 2, 3, 4, 5, 6]),
+    ] {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+        for (i, texel) in v[0x40000..0x40080]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *texel = ((i as u16 & 7) << 11).to_le_bytes();
+        }
+        send(
+            &mut p,
+            &mut v,
+            [0x80000008, 7 << 29, REPLACE, 0x0c008000, 0, 0, 0, 0],
+        );
+        for (u, t) in [(0f32, 0f32), (1., 0.), (0., 1.), (1., 1.)] {
+            send(
+                &mut p,
+                &mut v,
+                [
+                    if u + t == 2. { 0xf0000000 } else { 0xe0000000 },
+                    (left + 8. * u).to_bits(),
+                    (8. * t).to_bits(),
+                    1.923077f32.to_bits(),
+                    u.to_bits(),
+                    t.to_bits(),
+                    0xffffffff,
+                    0,
+                ],
+            );
+        }
+        send(&mut p, &mut v, [0; 8]);
+        render(&mut p, &mut v);
+        let frame = p.image().unwrap();
+        let row = std::array::from_fn::<_, 8, _>(|i| frame.pixels[left as usize + i] >> 19 & 31);
+        assert_eq!(row, expected, "left={left}");
+    }
+}
+
+#[test]
 fn gouraud_modulation_retains_projected_color_until_after_texture_product() {
     let (mut p, mut v) = setup();
     init(&mut p, &mut v);

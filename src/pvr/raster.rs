@@ -18,6 +18,31 @@ fn inside(a: Vertex, b: Vertex, e: f32) -> bool {
     e > 0. || (e == 0. && (a.y > b.y || (a.y == b.y && a.x < b.x)))
 }
 
+// Mac GL planar interpolation for constant-depth nearest textures. The GPU
+// rounds the projected origin once per 32x32 tile, then truncates the plane
+// value toward zero before perspective division. At a texel boundary this
+// decides which side of the edge is sampled.
+struct UvPlane {
+    origin: f32,
+    dx: f32,
+    dy: f32,
+}
+
+impl UvPlane {
+    fn at(&self, x: usize, y: usize, inv_z: f32) -> f32 {
+        let value = f64::from(self.origin)
+            + f64::from(self.dx) * ((x & 31) as f64 + 0.5)
+            + f64::from(self.dy) * ((y & 31) as f64 + 0.5);
+        let rounded = value as f32;
+        let projected = if f64::from(rounded).abs() > value.abs() {
+            f32::from_bits(rounded.to_bits() - 1)
+        } else {
+            rounded
+        };
+        projected * inv_z
+    }
+}
+
 struct Primitive<'a> {
     t: &'a Triangle,
     area: f32,
@@ -63,6 +88,27 @@ impl<'a> Primitive<'a> {
             bounds,
             lod,
         })
+    }
+    fn nearest_planes(&self, tx: usize, ty: usize) -> Option<[UvPlane; 2]> {
+        let m = self.t.m;
+        let [a, b, c] = self.t.v;
+        if m.pcw & 8 == 0 || m.tsp[0] & 0x6000 != 0 || a.z != b.z || a.z != c.z || !a.z.is_normal()
+        {
+            return None;
+        }
+        Some(std::array::from_fn(|i| {
+            let [u, v, w] = self.t.v.map(|p| p.attr[0].uv[i] * p.z);
+            let dx = ((v - u) * (c.y - a.y) - (w - u) * (b.y - a.y)) / self.area;
+            let dy = ((w - u) * (b.x - a.x) - (v - u) * (c.x - a.x)) / self.area;
+            let origin = f64::from(u)
+                + f64::from(dx) * (tx as f64 - f64::from(a.x))
+                + f64::from(dy) * (ty as f64 - f64::from(a.y));
+            UvPlane {
+                origin: origin as f32,
+                dx,
+                dy,
+            }
+        }))
     }
     fn sample(&self, x: f32, y: f32) -> Option<([f32; 3], f32)> {
         let [a, b, c] = self.t.v;
@@ -331,6 +377,7 @@ impl Render<'_> {
         let (mode, write) = depth_state(m, pass.autosort);
         let volume_list = if m.list == 2 && !pass.shared { 3 } else { 1 };
         let [l, t, r, b] = prim.bounds;
+        let planes = prim.nearest_planes(tx, ty);
         for y in ty.max(t)..(ty + 32).min(b) {
             for x in tx.max(l)..(tx + 32).min(r) {
                 let pixel = y * self.target.width + x;
@@ -343,7 +390,16 @@ impl Render<'_> {
                 }
                 let shadow = m.pcw & 128 != 0 && shadowed(volumes, volume_list, sx, sy, z);
                 let second = usize::from(shadow && m.pcw & 64 != 0);
-                let attr = prim.interpolate(second, weights, z);
+                let mut attr = prim.interpolate(second, weights, z);
+                if second == 0
+                    && let Some(planes) = &planes
+                {
+                    for (uv, plane) in attr.uv.iter_mut().zip(planes) {
+                        if plane.dx != 0. || plane.dy != 0. {
+                            *uv = plane.at(x, y, z.recip());
+                        }
+                    }
+                }
                 let tsp = m.tsp[second];
                 let mut src = self.shade(m, second, attr, z, prim.lod);
                 if m.list == 4 {
