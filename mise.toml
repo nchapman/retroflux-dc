@@ -51,6 +51,16 @@ depends = ["lock"]
 description = "Report native library and integration coverage (requires cargo-llvm-cov)"
 run = "cargo llvm-cov --locked -p retroflux-dc --lib --tests"
 
+[tasks."test:parity"]
+description = "Compare SDK and sibling export on an original CHD or optional local CHD and frame count"
+depends = ["build:export"]
+run = "cargo run --release --locked --example export_parity --"
+
+[tasks."bench:sh4"]
+description = "Run ROM-free SH-4 integer and memory loops through the board"
+depends = ["lock"]
+run = "cargo run --release --locked --example sh4_bench"
+
 [tasks."bench:native"]
 depends = ["lock"]
 description = "Time native steps and verify output on a fresh machine"

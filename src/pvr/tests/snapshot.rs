@@ -1,0 +1,143 @@
+use super::*;
+use crate::snapshot::Field;
+use retroflux_state::{Reader, Writer};
+
+fn encode(p: &Pvr) -> Vec<u8> {
+    let mut bytes = vec![0; p.size()];
+    let mut writer = Writer::new(&mut bytes[..]);
+    p.save(&mut writer).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+fn restore(p: &Pvr) -> Pvr {
+    let bytes = encode(p);
+    let mut reader = Reader::new(&bytes[..]);
+    let mut q = Pvr::default();
+    q.load(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(encode(&q), bytes);
+    q
+}
+
+#[test]
+fn partial_strip_then_pending_render_and_yuv_resume() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    send(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0, 0, 0, 0, 0],
+    );
+    for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.)] {
+        send(
+            &mut p,
+            &mut v,
+            [
+                0xe0000000,
+                x.to_bits(),
+                y.to_bits(),
+                1f32.to_bits(),
+                0,
+                0,
+                0xffff0000,
+                0,
+            ],
+        );
+    }
+    let last = [
+        0xf0000000,
+        64f32.to_bits(),
+        32f32.to_bits(),
+        1f32.to_bits(),
+        0,
+        0,
+        0xffff0000,
+        0,
+    ]
+    .map(u32::to_le_bytes)
+    .concat();
+    p.ta(0, &last[..13], &mut v);
+    let mut q = restore(&p);
+    let mut other = v.clone();
+    for (dev, ram) in [(&mut p, &mut v), (&mut q, &mut other)] {
+        dev.ta(0, &last[13..], ram);
+        assert_eq!(send(dev, ram, [0; 8]), 128);
+        dev.write(0x14, 1, ram);
+        dev.write(0x60, 0x40000, ram);
+        dev.advance(12345, ram);
+        dev.ta(0x800000, &[77; 239], ram);
+    }
+    assert_eq!(encode(&q), encode(&p));
+    q = restore(&q);
+    let wait = p.remaining;
+    for (dev, ram) in [(&mut p, &mut v), (&mut q, &mut other)] {
+        assert_eq!(dev.ta(0x800000, &[3; 145], ram), 64);
+        assert_eq!(ram[0], 77);
+        assert_eq!(dev.advance(wait - 1, ram) & 7, 0);
+        assert_eq!(ram[0x20001], 0);
+        assert_eq!(dev.advance(1, ram) & 7, 7);
+        assert_eq!(dev.scanout(ram).pixels, vec![0xfff80000; 2048]);
+    }
+    assert_eq!(v, other);
+    assert_eq!(encode(&p), encode(&q));
+}
+
+#[test]
+fn rejects_invalid_timing_surface_and_yuv() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    p.write(0x14, 1, &mut v);
+    let reject = |p: &Pvr| {
+        assert!(
+            Pvr::default()
+                .load(&mut Reader::new(&encode(p)[..]))
+                .is_err()
+        )
+    };
+    p.regs[0x60 / 4] |= 1;
+    reject(&p);
+    p.regs[0x60 / 4] &= !1;
+    p.phase = p.line_cycles();
+    reject(&p);
+    p.phase = 0;
+    p.regs[0x150 / 4] = u32::MAX;
+    reject(&p);
+    p.regs[0x150 / 4] = 0;
+    p.pending.as_mut().unwrap().width = usize::MAX;
+    reject(&p);
+}
+
+#[test]
+fn restoring_many_contexts_replaces_live_state_and_resumes_long_packet() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    send(&mut p, &mut v, [0; 8]);
+    regs(&mut p, &mut v, &[(0x124, 0x2000), (0x160, 1)]);
+    send(&mut p, &mut v, [0x82000018, 0, 0, 0, 0, 0, 0, 0]);
+    let mut packet = [0; 64];
+    packet[3] = 0xe0;
+    packet[4..8].copy_from_slice(&0x7fc01234u32.to_le_bytes());
+    p.ta(0, &packet[..55], &mut v);
+    let mut q = restore(&p);
+    for dev in [&mut p, &mut q] {
+        dev.ta(0, &packet[55..], &mut v);
+        assert_eq!(send(dev, &mut v, [0; 8]), 1 << 9);
+    }
+    assert_eq!(encode(&p), encode(&q));
+    let bytes = encode(&Pvr::default());
+    q.load(&mut Reader::new(&bytes[..])).unwrap();
+    assert_eq!(encode(&q), bytes);
+}
+
+#[test]
+fn scaled_target_retains_implicit_pitch_larger_than_stride_register() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    regs(
+        &mut p,
+        &mut v,
+        &[(0x13c, 63), (0x48, 6), (0x4c, 0), (0xf4, 512), (0x14, 1)],
+    );
+    restore(&p);
+}

@@ -1,0 +1,382 @@
+//! Software tile replay. All render-local storage is disposable; the pending
+//! packed target and guest VRAM are the only images crossing a time boundary.
+use super::{
+    Pvr, Surface,
+    ta::{Attr, Color, Material, Pass, Triangle, Vertex, pack, unpack},
+};
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+fn edge(a: Vertex, b: Vertex, x: f32, y: f32) -> f32 {
+    (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+}
+fn inside(a: Vertex, b: Vertex, e: f32) -> bool {
+    e > 0. || (e == 0. && (a.y > b.y || (a.y == b.y && a.x < b.x)))
+}
+
+struct Primitive<'a> {
+    t: &'a Triangle,
+    area: f32,
+    bounds: [usize; 4],
+    lod: f32,
+}
+impl<'a> Primitive<'a> {
+    fn new(t: &'a Triangle, limit: f32) -> Option<Self> {
+        let [a, b, c] = t.v;
+        let area = edge(a, b, c.x, c.y);
+        let cull = t.m.isp >> 27 & 3;
+        if !area.is_finite()
+            || area == 0.
+            || (cull != 0 && area.abs() < limit)
+            || (cull == 2 && area < 0.)
+            || (cull == 3 && area > 0.)
+        {
+            return None;
+        }
+        let bounds = [
+            a.x.min(b.x).min(c.x) as usize,
+            a.y.min(b.y).min(c.y) as usize,
+            a.x.max(b.x).max(c.x).ceil() as usize,
+            a.y.max(b.y).max(c.y).ceil() as usize,
+        ];
+        let lod = if t.m.tcw[0] >> 31 == 0 || t.m.list == 4 || t.m.tsp[0] & 0x6000 == 0 {
+            0.
+        } else {
+            let [a, b, c] = t.v.map(|v| v.attr[0].uv);
+            let uv_area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            let side = (8 << ((t.m.tsp[0] >> 3) & 7)) as f32;
+            let bias = match t.m.tsp[0] >> 8 & 15 {
+                1 => -4.,
+                2 => -2.,
+                3 => -1.,
+                _ => 0.,
+            };
+            0.5 * (side * side * (uv_area / area).abs()).log2() + bias
+        };
+        Some(Self {
+            t,
+            area,
+            bounds,
+            lod,
+        })
+    }
+    fn sample(&self, x: f32, y: f32) -> Option<([f32; 3], f32)> {
+        let [a, b, c] = self.t.v;
+        let mut weights = [0.; 3];
+        for (i, (u, v)) in [(b, c), (c, a), (a, b)].into_iter().enumerate() {
+            let e = edge(u, v, x, y);
+            if !(if self.area > 0. {
+                inside(u, v, e)
+            } else {
+                inside(v, u, -e)
+            }) {
+                return None;
+            }
+            weights[i] = e / self.area;
+        }
+        let z = a.z + (b.z - a.z) * weights[1] + (c.z - a.z) * weights[2];
+        if !z.is_finite() || z <= 0. {
+            return None;
+        }
+        Some((weights, z))
+    }
+    fn visible(&self, x: usize, y: usize, target: &Surface) -> bool {
+        let [left, top, right, bottom] = self.bounds;
+        if x + 32 <= left || y + 32 <= top || x >= right || y >= bottom {
+            return false;
+        }
+        let [a, b, c, d] = self.t.m.clip;
+        if a == 0
+            && b == 0
+            && (c as usize + 1) * 32 >= target.width
+            && (d as usize + 1) * 32 >= target.height
+        {
+            return true;
+        }
+        let (u, v) = ((x / 32) as u32, (y / 32) as u32);
+        let inside = u >= a && u <= c && v >= b && v <= d;
+        match self.t.m.pcw >> 16 & 3 {
+            2 => inside,
+            3 => !inside,
+            _ => true,
+        }
+    }
+    fn interpolate(&self, index: usize, weights: [f32; 3], z: f32) -> Attr {
+        let v = self.t.v;
+        let [a, b, c] = v.map(|p| p.attr[index]);
+        // TA Z already holds reciprocal W. Flat shading uses the last vertex
+        // even on reversed strip triangles; UVs always vary across the primitive.
+        let [s, t, u] = std::array::from_fn(|i| weights[i] * v[i].z / z);
+        let vary = |x, y, w| s * x + t * y + u * w;
+        let mut attr = c;
+        attr.uv = std::array::from_fn(|i| vary(a.uv[i], b.uv[i], c.uv[i]));
+        if self.t.m.pcw & 2 != 0 {
+            attr.color = std::array::from_fn(|i| vary(a.color[i], b.color[i], c.color[i]));
+            attr.offset = std::array::from_fn(|i| vary(a.offset[i], b.offset[i], c.offset[i]));
+        }
+        attr
+    }
+}
+fn depth_test(mode: u32, z: f32, old: f32) -> bool {
+    match mode {
+        0 => false,
+        1 => z < old,
+        2 => z == old,
+        3 => z <= old,
+        4 => z > old,
+        5 => z != old,
+        6 => z >= old,
+        _ => true,
+    }
+}
+fn blend(src: Color, dst: Color, tsp: u32) -> Color {
+    let factor = |mode: u32, other: f32| match mode & 7 {
+        0 => 0.,
+        1 => 1.,
+        2 => other,
+        3 => 1. - other,
+        4 => src[3],
+        5 => 1. - src[3],
+        6 => dst[3],
+        _ => 1. - dst[3],
+    };
+    std::array::from_fn(|i| src[i] * factor(tsp >> 29, dst[i]) + dst[i] * factor(tsp >> 26, src[i]))
+}
+fn shadowed(volumes: &[&Primitive<'_>], list: u32, x: f32, y: f32, z: f32) -> bool {
+    let mut parity = false;
+    let mut shadow = false;
+    for vol in volumes.iter().filter(|p| p.t.m.list == list) {
+        let isp = vol.t.m.isp;
+        let mode = isp >> 29;
+        if vol.sample(x, y).is_some_and(|(_, depth)| depth > z) {
+            if isp & (1 << 26) == 0 && mode > 0 {
+                parity = true;
+            } else {
+                parity = !parity;
+            }
+        }
+        if mode == 1 || mode == 2 {
+            if mode == 1 {
+                shadow |= parity;
+            } else {
+                shadow &= !parity;
+            }
+            parity = false;
+        }
+    }
+    shadow || parity
+}
+
+struct Render<'a> {
+    p: &'a Pvr,
+    vram: &'a [u8],
+    target: Surface,
+    depth: Vec<f32>,
+    secondary: Vec<u32>,
+}
+impl Pvr {
+    pub(super) fn render(&self, vram: &[u8], passes: Vec<Pass>) -> Surface {
+        let target = Surface::new(self);
+        let count = target.width * target.height;
+        let mut job = Render {
+            p: self,
+            vram,
+            target,
+            depth: vec![0.; count],
+            secondary: vec![0; count],
+        };
+        let background = self.background(vram);
+        for (index, pass) in passes.iter().enumerate() {
+            if index > 0 && !pass.keep_z {
+                job.depth.fill(0.);
+            }
+            let bg = background.iter().take(if index == 0 { 2 } else { 0 });
+            let limit = f32::from_bits(self.read(0x78));
+            let mut prims: Vec<_> = bg
+                .chain(&pass.triangles)
+                .filter_map(|t| Primitive::new(t, limit))
+                .collect();
+            prims.sort_by(|a, b| {
+                let rank = |p: &Primitive| match p.t.m.list {
+                    0 => 0,
+                    4 => 1,
+                    2 => 2,
+                    _ => 3,
+                };
+                let z = |p: &Primitive| p.t.v.iter().map(|v| v.z).fold(f32::INFINITY, f32::min);
+                rank(a).cmp(&rank(b)).then_with(|| {
+                    if pass.autosort && a.t.m.list == 2 {
+                        z(a).total_cmp(&z(b))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+            });
+            job.tiles(pass, &prims);
+        }
+        job.target.resolve(self, vram);
+        job.target
+    }
+    fn fog(&self, z: f32) -> f32 {
+        let d = self.read(0xb8);
+        let density = (d >> 8 & 255) as f32 / 128. * 2f32.powi(d as i8 as i32);
+        let arg = (density / z).clamp(1., 255.9999);
+        let exponent = arg.log2().floor();
+        let m = arg * 16. / 2f32.powf(exponent) - 16.;
+        let pair = self.read(0x200 + 4 * (16 * exponent as u32 + m as u32));
+        let first = (pair >> 8 & 255) as f32;
+        let next = (pair & 255) as f32;
+        (first + (next - first) * m.fract()) / 255.
+    }
+}
+impl Render<'_> {
+    fn tiles(&mut self, pass: &Pass, prims: &[Primitive]) {
+        // Bin a row at a time to bound temporary storage even for full-screen strips.
+        let mut bins = vec![Vec::new(); self.target.width / 32];
+        for y in (0..self.target.height).step_by(32) {
+            for prim in prims {
+                let [l, t, r, b] = prim.bounds;
+                if y >= b || y + 32 <= t {
+                    continue;
+                }
+                for (i, bin) in bins
+                    .iter_mut()
+                    .enumerate()
+                    .take(r.div_ceil(32))
+                    .skip(l / 32)
+                {
+                    if prim.visible(i * 32, y, &self.target) {
+                        bin.push(prim);
+                    }
+                }
+            }
+            for (i, bin) in bins.iter_mut().enumerate() {
+                let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
+                let (draws, volumes) = bin.split_at(mid);
+                for prim in draws {
+                    self.draw(pass, prim, volumes, i * 32, y);
+                }
+                bin.clear();
+            }
+        }
+    }
+    fn draw(
+        &mut self,
+        pass: &Pass,
+        prim: &Primitive,
+        volumes: &[&Primitive],
+        tx: usize,
+        ty: usize,
+    ) {
+        let m = prim.t.m;
+        let sorted = m.list == 2 && pass.autosort;
+        let mode = if sorted || m.list == 4 {
+            6
+        } else {
+            m.isp >> 29
+        };
+        let volume_list = if m.list == 2 && !pass.shared { 3 } else { 1 };
+        let [l, t, r, b] = prim.bounds;
+        for y in ty.max(t)..(ty + 32).min(b) {
+            for x in tx.max(l)..(tx + 32).min(r) {
+                let pixel = y * self.target.width + x;
+                let (sx, sy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let Some((weights, z)) = prim.sample(sx, sy) else {
+                    continue;
+                };
+                if !depth_test(mode, z, self.depth[pixel]) {
+                    continue;
+                }
+                let shadow = m.pcw & 128 != 0 && shadowed(volumes, volume_list, sx, sy, z);
+                let second = usize::from(shadow && m.pcw & 64 != 0);
+                let attr = prim.interpolate(second, weights, z);
+                let tsp = m.tsp[second];
+                let mut src = self.shade(m, second, attr, z, prim.lod);
+                if m.list == 4 {
+                    if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
+                        continue;
+                    }
+                    src[3] = 1.;
+                }
+                if shadow && second == 0 {
+                    for c in &mut src[..3] {
+                        *c *= (self.p.read(0x74) & 255) as f32 / 256.;
+                    }
+                }
+                if tsp & 1 << 25 != 0 {
+                    src = unpack(self.secondary[pixel]);
+                }
+                let dest = if tsp & 1 << 24 != 0 {
+                    &mut self.secondary[pixel]
+                } else {
+                    &mut self.target.pixels[pixel]
+                };
+                *dest = pack(blend(src, unpack(*dest), tsp));
+                if !sorted && (m.list == 4 || m.isp & (1 << 26) == 0) {
+                    self.depth[pixel] = z;
+                }
+            }
+        }
+    }
+    fn shade(&self, m: Material, index: usize, attr: Attr, z: f32, lod: f32) -> Color {
+        let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
+        let mut c = attr.color;
+        let off = attr.offset;
+        if tsp & 1 << 20 == 0 {
+            c[3] = 1.;
+        }
+        let fog = tsp >> 22 & 3;
+        if fog == 3 {
+            c = unpack(self.p.read(0xb0));
+            c[3] = self.p.fog(z);
+        }
+        let bump = tcw >> 27 & 7 == 4;
+        if m.pcw & 8 != 0 {
+            let mut tex = self.p.sample(self.vram, tsp, tcw, attr.uv, lod);
+            if bump {
+                let s = FRAC_PI_2 * (16. * tex[3] + tex[0]) / 17.;
+                let r = TAU * ((16. * tex[1] + tex[2]) / 17. - off[2]);
+                tex = [
+                    1.,
+                    1.,
+                    1.,
+                    (off[3] + off[0] * s.sin() + off[1] * s.cos() * r.cos()).clamp(0., 1.),
+                ];
+            } else if tsp & 1 << 19 != 0 {
+                tex[3] = 1.;
+            }
+            c = match tsp >> 6 & 3 {
+                0 => tex,
+                1 => [c[0] * tex[0], c[1] * tex[1], c[2] * tex[2], tex[3]],
+                2 => mix_rgb(c, tex, tex[3]),
+                _ => std::array::from_fn(|i| c[i] * tex[i]),
+            };
+            if m.pcw & 4 != 0 && !bump {
+                for i in 0..3 {
+                    c[i] += off[i];
+                }
+            }
+        }
+        if tsp & 1 << 21 != 0 {
+            let min = unpack(self.p.read(0xc0));
+            let max = unpack(self.p.read(0xbc));
+            c = std::array::from_fn(|i| c[i].max(min[i]).min(max[i]));
+        }
+        if fog == 0 {
+            c = mix_rgb(c, unpack(self.p.read(0xb0)), self.p.fog(z));
+        }
+        if fog == 1 && m.pcw & 4 != 0 && !bump {
+            c = mix_rgb(c, unpack(self.p.read(0xb4)), off[3]);
+        }
+        if m.pcw & 8 != 0 && tcw >> 31 != 0 && tsp & 0x4000 != 0 && m.list != 4 {
+            let alpha = (tsp >> 8 & 3) as f32 * 0.25;
+            c = c.map(|v| v * if tsp & 0x2000 == 0 { 1. - alpha } else { alpha });
+        }
+        c
+    }
+}
+fn mix_rgb(mut a: Color, b: Color, k: f32) -> Color {
+    for i in 0..3 {
+        a[i] += (b[i] - a[i]) * k;
+    }
+    a
+}

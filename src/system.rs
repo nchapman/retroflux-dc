@@ -1,0 +1,204 @@
+//! Dreamcast board execution, independent of host clocks and presentation.
+mod state;
+use crate::board::Board;
+use crate::sh4::{Bus, Cpu};
+
+// Flycast 6c97987, core/hw/sh4/sh4_sched.h and interpr/sh4_interpreter.cpp.
+// Interrupts are sampled after the instruction crossing this boundary.
+const SLICE: u64 = 448;
+const ENTRY: u32 = 0x8c01_0000;
+
+/// A running Dreamcast. Cloning captures a private in-memory checkpoint,
+/// including RAM, inactive register banks and partial scheduling budgets.
+#[derive(Clone)]
+pub struct Dreamcast {
+    program: std::sync::Arc<[u8]>,
+    content_id: [u8; 32],
+    cpu: Cpu,
+    board: Board,
+    requested: u64,
+    ticks: u64,
+    next_slice: u64,
+}
+
+impl Dreamcast {
+    /// Power on at the reset vector with a mounted retail GD-ROM CHD.
+    ///
+    /// # Errors
+    /// Returns an I/O error for unreadable media or a non-GD image.
+    pub fn from_chd(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("chd"))
+        {
+            return Err(std::io::Error::other("expected a CHD"));
+        }
+        let drive = crate::gdrom::Drive::open(path)?;
+        Self::mounted_chd(drive)
+    }
+
+    pub(crate) fn from_chd_file(file: std::fs::File) -> std::io::Result<Self> {
+        Self::mounted_chd(crate::gdrom::Drive::from_chd_file(file)?)
+    }
+
+    fn mounted_chd(drive: crate::gdrom::Drive) -> std::io::Result<Self> {
+        if drive.disc_type() != 0x80
+            || drive.base_fad() != 45150
+            || !drive
+                .tracks()
+                .iter()
+                .any(|t| t.start_fad == 45150 && t.is_data())
+        {
+            return Err(std::io::Error::other("expected a retail GD"));
+        }
+        let id = drive
+            .chd_id()
+            .ok_or_else(|| std::io::Error::other("missing CHD identity"))?;
+        Ok(Self::power_on(drive, id))
+    }
+
+    fn power_on(drive: crate::gdrom::Drive, content_id: [u8; 32]) -> Self {
+        Self {
+            content_id,
+            program: std::sync::Arc::default(),
+            cpu: Cpu::default(),
+            board: Board::retail(drive),
+            requested: 0,
+            ticks: 0,
+            next_slice: SLICE,
+        }
+    }
+
+    /// Start an original, little-endian SH-4 program in main RAM. This entry
+    /// point bypasses disc boot and is not a retail image loader.
+    ///
+    /// # Errors
+    /// Rejects empty or incomplete words and programs extending beyond RAM.
+    pub fn from_program(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(2) || bytes.len() > 0xff0000 {
+            return Err("invalid SH-4 RAM program size");
+        }
+        let mut board = Board::default();
+        for (index, &pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+            board
+                .write16(ENTRY + index as u32 * 2, u16::from_le_bytes(pair))
+                .map_err(|_| "SH-4 program outside RAM")?;
+        }
+        let mut cpu = Cpu::default();
+        cpu.pc = ENTRY;
+        Ok(Self {
+            program: bytes.into(),
+            content_id: *blake3::hash(bytes).as_bytes(),
+            cpu,
+            board,
+            requested: 0,
+            ticks: 0,
+            next_slice: SLICE,
+        })
+    }
+
+    /// Run an additional budget of ratio-one SH-4 cycles. A delayed branch
+    /// retires with its slot; excess cycles count against the next request.
+    ///
+    /// # Errors
+    /// Reports an unhandled device or blocked CPU exception at its issuing PC,
+    /// or an exhausted guest clock.
+    pub fn run_cycles(&mut self, cycles: u32) -> Result<(), String> {
+        self.requested = self
+            .requested
+            .checked_add(u64::from(cycles))
+            .ok_or("guest clock exhausted")?;
+        while self.ticks < self.requested {
+            let pc = self.cpu.pc;
+            let elapsed =
+                if self.cpu.sleeping {
+                    self.requested.min(self.next_slice) - self.ticks
+                } else {
+                    u64::from(self.cpu.step(&mut self.board).map_err(|fault| {
+                        format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks)
+                    })?)
+                };
+            self.ticks = self
+                .ticks
+                .checked_add(elapsed)
+                .ok_or("guest clock exhausted")?;
+            if self.ticks >= self.next_slice {
+                self.board.advance(SLICE as u32);
+                self.board
+                    .clock_bios(SLICE as u32)
+                    .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
+                self.cpu.poll_interrupt(&mut self.board);
+                self.next_slice = self
+                    .next_slice
+                    .checked_add(SLICE)
+                    .ok_or("guest clock exhausted")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Power-cycle with the same RAM program and persisted A1 image.
+    pub fn reset(&mut self) {
+        let mut fresh = if self.program.is_empty() {
+            Self::power_on(self.board.drive.clone(), self.content_id)
+        } else {
+            Self::from_program(&self.program).expect("validated program")
+        };
+        fresh.load_vmu(self.vmu());
+        *self = fresh;
+    }
+
+    /// Update port A using active-high Dreamcast button bits and full-range axes.
+    pub fn set_input(&mut self, pressed: u16, x: i16, y: i16, left: u16, right: u16) {
+        self.board.maple.set_input(pressed, x, y, left, right);
+    }
+
+    /// Persistent 128 KiB A1 card. This excludes the screen and alarm.
+    pub fn vmu(&self) -> &[u8] {
+        self.board.maple.vmu()
+    }
+
+    /// Import a full A1 image. Wrong-size input leaves the card unchanged.
+    pub fn load_vmu(&mut self, bytes: &[u8]) -> bool {
+        self.board.maple.load_vmu(bytes)
+    }
+
+    /// Decoded 48 by 32 grayscale VMU screen.
+    pub fn lcd(&self) -> &[u8] {
+        self.board.maple.lcd()
+    }
+
+    /// VMU alarm width and duty registers.
+    pub fn alarm(&self) -> [u8; 2] {
+        self.board.maple.beep()
+    }
+
+    /// Resolve current display registers and guest VRAM into width, height and pixels.
+    pub fn scanout(&self) -> (usize, usize, Vec<u32>) {
+        let frame = self.board.scanout();
+        (frame.width, frame.height, frame.pixels)
+    }
+
+    /// Consume completed AICA samples in guest order, left then right.
+    pub fn drain_audio(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
+        self.board.sound.drain_audio()
+    }
+
+    /// Address of the next instruction.
+    pub fn pc(&self) -> u32 {
+        self.cpu.pc
+    }
+    /// Guest cycles elapsed, including any instruction overshoot.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+    /// Physical main RAM in byte order.
+    pub fn ram(&self) -> &[u8] {
+        self.board.ram()
+    }
+    /// Physical video RAM in the wide bus layout.
+    pub fn vram(&self) -> &[u8] {
+        self.board.vram()
+    }
+}

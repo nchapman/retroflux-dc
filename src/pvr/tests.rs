@@ -1,0 +1,748 @@
+use super::*;
+
+fn setup() -> (Pvr, Vec<u8>) {
+    (Pvr::default(), vec![0; 8 << 20])
+}
+fn send(p: &mut Pvr, v: &mut [u8], w: [u32; 8]) -> u32 {
+    p.ta(0x10000000, &w.map(u32::to_le_bytes).concat(), v)
+}
+fn regs(p: &mut Pvr, v: &mut [u8], writes: &[(u32, u32)]) {
+    for &(a, d) in writes {
+        p.write(a, d, v);
+    }
+}
+
+#[test]
+fn reset_masks_and_command_ports() {
+    let (mut p, mut v) = setup();
+    assert_eq!(p.read(0x5f8000), 0x17fd11db);
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (4, 0),
+            (8, 1),
+            (0x60, u32::MAX),
+            (0x50, u32::MAX),
+            (0x148, u32::MAX),
+            (0xc8, u32::MAX),
+            (0x150, 1),
+            (0x164, 42),
+            (0x128, 99),
+            (0x144, 1 << 31),
+        ],
+    );
+    for (a, d) in [
+        (4, 17),
+        (8, 7),
+        (0x60, 0x1fffffc),
+        (0x50, 0xfffffc),
+        (0x148, 0xfffff8),
+        (0xc8, 0x3ff33ff),
+        (0x150, 0),
+        (0x134, 42),
+        (0x138, 99),
+        (0x144, 0),
+    ] {
+        assert_eq!(p.read(a), d);
+    }
+}
+#[test]
+fn fractional_lines_and_field_polarity_survive_clone() {
+    let (mut p, mut v) = setup();
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0xd8, 0x3001a),
+            (0xcc, 0x20001),
+            (0xdc, 0x30001),
+            (0xc8, 0x2000),
+            (0xd0, 16),
+        ],
+    );
+    assert_eq!(p.advance(199, &mut v), 0);
+    let mut q = p.clone();
+    assert_eq!(q.advance(1, &mut v), 0x28);
+    assert_eq!(q.read(0x10c), 0x2001);
+    assert_eq!(q.advance(600, &mut v), 0x30);
+    assert_eq!(q.read(0x10c), 0x400);
+    assert_eq!(p.advance(601, &mut v), 0x38);
+    assert_eq!(p.read(0x10c), 0x400);
+}
+#[test]
+fn transfer_boundaries_and_list_latch() {
+    let (mut p, mut v) = setup();
+    assert_eq!(send(&mut p, &mut v, [0; 8]), 0);
+    p.write(0x144, 1 << 31, &mut v);
+    for (list, irq) in [7, 8, 9, 10, 21].into_iter().enumerate() {
+        let mut header = [0; 8];
+        header[0] = 0x80000018 | (list as u32) << 24;
+        send(&mut p, &mut v, header);
+        send(&mut p, &mut v, [0xe0000000, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(send(&mut p, &mut v, [0; 8]), 0);
+        assert_eq!(send(&mut p, &mut v, [0; 8]), 1 << irq);
+    }
+}
+#[test]
+fn macroblock_assembly_and_counter() {
+    let (mut p, mut v) = setup();
+    p.write(0x14c, 1, &mut v);
+    let mut block = [123; 384];
+    block[0] = 8;
+    block[64] = 9;
+    block[192] = 5;
+    assert_eq!(p.ta(0x10800000, &block[..64], &mut v), 0);
+    assert_eq!(p.ta(0x10800000, &block[64..], &mut v), 0);
+    assert_eq!(p.read(0x150), 1);
+    assert_eq!(&v[..4], &[8, 123, 9, 123]);
+    assert_eq!(v[17], 5);
+    assert_eq!(p.ta(0x10800000, &block, &mut v), 64);
+    assert_eq!(p.read(0x150), 2);
+    assert_eq!(v[32], 8);
+}
+fn init(p: &mut Pvr, v: &mut [u8]) {
+    regs(
+        p,
+        v,
+        &[
+            (0x13c, 1),
+            (0x68, 63 << 16),
+            (0x6c, 31 << 16),
+            (0x48, 1),
+            (0x4c, 16),
+            (0x60, 0x10000),
+            (0x44, 5),
+            (0x50, 0x10000),
+            (0x5c, 1 << 20 | 31 << 10 | 31),
+            (0xe8, 0),
+            (0x144, 1 << 31),
+        ],
+    );
+}
+const REPLACE: u32 = 1 << 29 | 2 << 22 | 1 << 20;
+fn strip(p: &mut Pvr, v: &mut [u8], control: [u32; 4], color: u32, z: f32) {
+    let mut header = [0; 8];
+    header[..4].copy_from_slice(&control);
+    send(p, v, header);
+    for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.), (64., 32.)] {
+        send(
+            p,
+            v,
+            [
+                if x + y == 96. { 0xf0000000 } else { 0xe0000000 },
+                x.to_bits(),
+                y.to_bits(),
+                z.to_bits(),
+                (x / 64.).to_bits(),
+                (y / 32.).to_bits(),
+                color,
+                0,
+            ],
+        );
+    }
+    send(p, v, [0; 8]);
+}
+fn render(p: &mut Pvr, v: &mut [u8]) {
+    p.write(0x14, 1, v);
+    assert_eq!(p.advance(1500000, v) & 7, 7);
+}
+#[test]
+fn depth_tile_clip_and_scanout_are_distinct_from_vram() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 4 << 29, REPLACE, 0],
+        0xffff0000,
+        2.,
+    );
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 4 << 29, REPLACE, 0],
+        0xff0000ff,
+        1.,
+    );
+    send(&mut p, &mut v, [1 << 29, 0, 0, 0, 1, 0, 1, 0]);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80020000, 4 << 29, REPLACE, 0],
+        0xff00ff00,
+        3.,
+    );
+    render(&mut p, &mut v);
+    assert_eq!(&v[0x20000..0x20004], &[0, 248, 0, 248]);
+    let frame = p.scanout(&v);
+    assert_eq!((frame.width, frame.height), (64, 32));
+    for row in frame.pixels.chunks(64) {
+        assert_eq!(&row[..32], &[0xfff80000; 32]);
+        assert_eq!(&row[32..], &[0xff00fc00; 32]);
+    }
+}
+#[test]
+fn rtt_becomes_stride_texture_and_punch_rejects_low_alpha() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    p.write(0x60, 0x1040000, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xff0000ff,
+        1.,
+    );
+    render(&mut p, &mut v);
+    assert_eq!(&v[0x40000..0x40004], &[31, 0, 31, 0]);
+    init(&mut p, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000008, 7 << 29, REPLACE | 26, 0xc008000],
+        0,
+        1.,
+    );
+    strip(
+        &mut p,
+        &mut v,
+        [0x84000000, 7 << 29, REPLACE, 0],
+        0x80ff0000,
+        2.,
+    );
+    render(&mut p, &mut v);
+    assert_eq!(p.scanout(&v).pixels, vec![0xff0000f8; 2048]);
+}
+
+#[test]
+fn flycast_trace() {
+    use std::fmt::Write;
+    let (mut p, mut v) = setup();
+    let mut trace = format!(
+        "reset {:08x} {:08x} {}\n",
+        p.read(0),
+        p.read(0xd8),
+        p.line_cycles()
+    );
+    for a in [4, 8, 0x50, 0x60, 0xc8, 0x148, 0x150] {
+        p.write(a, u32::MAX, &mut v);
+        writeln!(trace, "{a:04x} {:08x}", p.read(a)).unwrap();
+    }
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0xd8, 0x3001a),
+            (0xcc, 0x20001),
+            (0xdc, 0x30001),
+            (0xc8, 0x2000),
+            (0xd0, 16),
+        ],
+    );
+    for cycles in [199, 1, 600, 200, 600] {
+        let irq = p.advance(cycles, &mut v);
+        writeln!(trace, "cycles {cycles} {:04x} {irq:02x}", p.read(0x10c)).unwrap();
+    }
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0xd0, 0),
+            (0x50, 0x400000),
+            (0x60, 0x400000),
+            (0xe8, 0),
+            (0x4c, 2),
+            (0x68, 3 << 16),
+            (0x6c, 1 << 16),
+        ],
+    );
+    let colors = [
+        0xff466888, 0x00ff9933, 0x77248ace, 0xff9531cc, 0xff0000ff, 0x8800ff00, 0x22ff0000,
+        0x11223344,
+    ];
+    let hash = |acc: u32, n: u32| acc.wrapping_mul(31).wrapping_add(n);
+    for (mode, format) in [0, 1, 0, 0, 2, 3, 3].into_iter().enumerate() {
+        let words = [2, 2, 3, 4][format];
+        regs(
+            &mut p,
+            &mut v,
+            &[
+                (0x48, 0x80aa00 | mode as u32),
+                (0x44, 0x51 | (format as u32) << 2),
+                (0x5c, ((5 - words) << 20) | 1024 | (words - 1)),
+            ],
+        );
+        let mut frame = Surface::new(&p);
+        frame.pixels[..4].copy_from_slice(&colors[..4]);
+        frame.pixels[32..36].copy_from_slice(&colors[4..]);
+        frame.commit(&mut v);
+        let out = p.scanout(&v);
+        writeln!(
+            trace,
+            "frame {mode} {} {} {:08x} {:08x}",
+            out.width,
+            out.height,
+            word(&v, 0x400000),
+            out.pixels.into_iter().fold(0, hash)
+        )
+        .unwrap();
+    }
+    v[..1024].fill(0);
+    regs(&mut p, &mut v, &[(0x148, 0), (0x14c, 1)]);
+    let data: Vec<_> = (0..768).map(|i| (i * 13 + 1) as u8).collect();
+    for chunk in [&data[..64], &data[64..384], &data[384..]] {
+        let irq = p.ta(0x10800000, chunk, &mut v);
+        writeln!(
+            trace,
+            "yuv {} {:08x} {irq:02x}",
+            p.read(0x150),
+            v[..1024].iter().map(|&b| b as u32).fold(0, hash)
+        )
+        .unwrap();
+    }
+    for (i, b) in v[..4096].iter_mut().enumerate() {
+        *b = (i * 13 + 1) as u8;
+    }
+    for i in 0..12 {
+        let tcw = (i % 4) << 27 | [0, 1 << 26, 1 << 30][i as usize / 4];
+        let mut sum = 0;
+        for y in 0..8 {
+            for x in 0..16 {
+                let uv = [x as f32 / 16., y as f32 / 8.];
+                sum = hash(sum, ta::pack(p.sample(&v, 8, tcw, uv, 0.)));
+            }
+        }
+        writeln!(trace, "texture {i} {sum:08x}").unwrap();
+    }
+    p.write(0x144, 1 << 31, &mut v);
+    for i in 0..5 {
+        let mut data = [0; 96];
+        data[..4].copy_from_slice(&(0x80000018u32 | i << 24).to_le_bytes());
+        data[35] = 0xe0;
+        let before = p.ta(0x10000000, &data, &mut v);
+        let after = before | send(&mut p, &mut v, [0; 8]);
+        writeln!(trace, "list {i} {before:08x} {after:08x}").unwrap();
+    }
+    assert_eq!(trace, include_str!("trace.txt"));
+}
+
+fn write_word(v: &mut [u8], addr: usize, value: u32) {
+    for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+        v[narrow(addr + i)] = b;
+    }
+}
+
+#[test]
+fn render_deadline_latches_target_and_restore() {
+    let (mut p, mut v) = setup();
+    p.write(0x14, 1, &mut v);
+    assert_eq!(p.advance(4095, &mut v) & 7, 0);
+    assert_eq!(p.advance(1, &mut v), 7);
+    init(&mut p, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xff00ff00,
+        1.,
+    );
+    regs(
+        &mut p,
+        &mut v,
+        &[(0x14, 1), (0x60, 0x30000), (0x48, 4), (0x68, 0)],
+    );
+    assert_eq!(p.advance(450000 + 6 * 32 * 100 - 1, &mut v) & 7, 0);
+    assert_eq!(word(&v, 0x10000), 0);
+    let (mut q, mut copy) = (p.clone(), v.clone());
+    assert_eq!(p.advance(1, &mut v), 7);
+    assert_eq!(q.advance(1, &mut copy), 7);
+    assert_eq!(word(&v, 0x10000), 0x07e007e0);
+    assert_eq!(word(&v, 0x30000), 0);
+    assert_eq!(copy, v);
+    assert_eq!(p.advance(1, &mut v), 0);
+}
+
+#[test]
+fn scanout_weaves_fields_or_picks_the_current_field_and_honors_blank() {
+    let (mut p, mut v) = setup();
+    for (i, c) in [1, 2, 3, 4].into_iter().enumerate() {
+        write_word(&mut v, i * 4, c);
+    }
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0xd0, 16),
+            (0x44, 13),
+            (0x50, 0),
+            (0x54, 4),
+            (0x5c, 2 << 20 | 1 << 10),
+            (0xe8, 0),
+        ],
+    );
+    let colors = [1, 2, 3, 4].map(|c| 0xff000000 | c);
+    assert_eq!(p.scanout(&v).pixels, colors);
+    p.write(0x54, 8, &mut v);
+    assert_eq!(p.scanout(&v).pixels, [colors[0], colors[2]]);
+    p.advance(p.line_cycles() * 263, &mut v);
+    assert_eq!(p.scanout(&v).pixels, [colors[2], 0xff000000]);
+    regs(&mut p, &mut v, &[(0x40, 0x123456), (0xe8, 8)]);
+    assert_eq!(p.scanout(&v).pixels, [0xff123456; 2]);
+}
+
+#[test]
+fn rectangular_twiddle_palette_banks_stride_vq_and_mips() {
+    let (mut p, mut v) = setup();
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0x108, 3),
+            (0x1000 + 4 * 0x252, 0xff112233),
+            (0x1000 + 4 * 0x355, 0xff445566),
+            (0xe4, 2),
+        ],
+    );
+    v[33] = 2;
+    v[66] = 0x55;
+    let pixel = |v: &[u8], tsp: u32, tcw: u32| ta::pack(p.sample(v, tsp, tcw, [9. / 16., 0.], 0.));
+    assert_eq!(pixel(&v, 8, 5 << 27 | 0x25 << 21), 0xff112233);
+    assert_eq!(pixel(&v, 8, 6 << 27 | 3 << 25), 0xff445566);
+    v[128..130].copy_from_slice(&0xf800u16.to_le_bytes());
+    assert_eq!(
+        ta::pack(p.sample(&v, 0, 1 << 27 | 3 << 25, [0., 0.125], 0.)),
+        0xffff0000
+    );
+    v[2048 + 6] = 7;
+    v[7 * 8 + 4..7 * 8 + 6].copy_from_slice(&0x7e0u16.to_le_bytes());
+    assert_eq!(
+        ta::pack(p.sample(&v, 0, 0xc8000000, [0.125, 0.], 0.)),
+        0xff00ff00
+    );
+    v[16..18].copy_from_slice(&0x1fu16.to_le_bytes());
+    assert_eq!(
+        ta::pack(p.sample(&v, 0, 0x88000000, [0., 0.], 1.)),
+        0xff0000ff
+    );
+}
+
+#[test]
+fn linear_filter_clamp_flip_and_yuv_chroma() {
+    let (p, mut v) = setup();
+    v[..4].copy_from_slice(&[0, 248, 31, 0]);
+    v[14..16].copy_from_slice(&[224, 7]);
+    let sample = |mode, u| ta::pack(p.sample(&v, mode, 0xc000000, [u, 0.0625], 0.));
+    assert_eq!(sample(1 << 13, 0.125), 0xff800080);
+    assert_eq!(sample(1 << 16, -0.01), 0xffff0000);
+    assert_eq!(sample(0, -0.01), 0xff00ff00);
+    assert_eq!(sample(1 << 18, 1.01), 0xff00ff00);
+    v[..4].copy_from_slice(&[128, 64, 128, 160]);
+    for (x, color) in [(0., 0xff404040), (0.125, 0xffa0a0a0)] {
+        assert_eq!(ta::pack(p.sample(&v, 0, 0x1c000000, [x, 0.], 0.)), color);
+    }
+}
+
+#[test]
+fn autosort_blends_far_to_near_but_presort_keeps_submission_order() {
+    for (cfg, want) in [(0, 0xff800040), (1, 0xff400080)] {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        p.write(0x98, cfg, &mut v);
+        let alpha = 4 << 29 | 5 << 26 | 2 << 22 | 1 << 20;
+        for (c, z) in [(0x80ff0000, 2.), (0x800000ff, 1.)] {
+            strip(
+                &mut p,
+                &mut v,
+                [0x82000000, 7 << 29 | 1 << 26, alpha, 0],
+                c,
+                z,
+            );
+        }
+        render(&mut p, &mut v);
+        assert!(
+            p.scanout(&v).pixels.iter().all(|&c| c == want),
+            "{cfg} {:x}",
+            p.scanout(&v).pixels[0]
+        );
+    }
+}
+
+#[test]
+fn modifier_volume_scales_only_shadow_receivers() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    p.write(0x74, 128, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000080, 7 << 29, REPLACE, 0],
+        0xffffffff,
+        1.,
+    );
+    send(&mut p, &mut v, [0x81000000, 1 << 29, 0, 0, 0, 0, 0, 0]);
+    send(
+        &mut p,
+        &mut v,
+        [
+            0xe0000000,
+            0,
+            0,
+            2f32.to_bits(),
+            64f32.to_bits(),
+            0,
+            2f32.to_bits(),
+            0,
+        ],
+    );
+    send(
+        &mut p,
+        &mut v,
+        [32f32.to_bits(), 2f32.to_bits(), 0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(send(&mut p, &mut v, [0; 8]), 1 << 8);
+    render(&mut p, &mut v);
+    let out = p.scanout(&v);
+    assert_eq!(out.pixels[0], 0xff808080);
+    assert_eq!(out.pixels[2047], 0xfff8fcf8);
+}
+
+#[test]
+fn sprite_and_split_float_vertices_reach_the_same_surface() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    let one = 1f32.to_bits();
+    let side = 16f32.to_bits();
+    send(
+        &mut p,
+        &mut v,
+        [0xa0000000, 7 << 29, REPLACE, 0, 0xffff0000, 0, 0, 0],
+    );
+    send(&mut p, &mut v, [0xf0000000, 0, 0, one, side, 0, one, side]);
+    send(&mut p, &mut v, [side, one, 0, side, 0, 0, 0, 0]);
+    send(&mut p, &mut v, [0; 8]);
+    v[0x40000..0x40002].fill(255);
+    send(
+        &mut p,
+        &mut v,
+        [0x80000019, 7 << 29, REPLACE | 3 << 6, 0xc008000, 0, 0, 0, 0],
+    );
+    for (x, y) in [(32f32, 0f32), (64., 0.), (32., 32.)] {
+        send(
+            &mut p,
+            &mut v,
+            [0xe0000000, x.to_bits(), y.to_bits(), one, 0, 0, 0, 0],
+        );
+        send(&mut p, &mut v, [one, 0, one, 0, 0, 0, 0, 0]);
+    }
+    send(&mut p, &mut v, [0; 8]);
+    render(&mut p, &mut v);
+    let out = p.scanout(&v);
+    assert_eq!(out.pixels[0], 0xfff80000);
+    assert_eq!(out.pixels[15 * 64 + 15], 0xfff80000);
+    assert_eq!(out.pixels[16], 0xff000000);
+    assert_eq!(out.pixels[32], 0xff00fc00);
+}
+
+#[test]
+fn region_links_two_contexts_and_preserves_depth() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    for (a, d) in [
+        (0x200, 0),
+        (0x204, 0x1000),
+        (0x214, 0xc0000000),
+        (0x218, 0x2000),
+    ] {
+        write_word(&mut v, a, d);
+    }
+    regs(
+        &mut p,
+        &mut v,
+        &[(0x2c, 0x200), (0x140, 1), (0x124, 0x1000), (0x144, 1 << 31)],
+    );
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 4 << 29, REPLACE, 0],
+        0xffff0000,
+        2.,
+    );
+    regs(&mut p, &mut v, &[(0x124, 0x2000), (0x160, 1)]);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 4 << 29, REPLACE, 0],
+        0xff0000ff,
+        1.,
+    );
+    assert_eq!(word(&v, 0x1020), 0x1000);
+    assert_eq!(word(&v, 0x2020), 0x2000);
+    render(&mut p, &mut v);
+    assert_eq!(p.scanout(&v).pixels[0], 0xfff80000);
+}
+
+#[test]
+fn intensity_is_clipped_before_fixed_point_modulation() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    regs(&mut p, &mut v, &[(0x48, 6), (0x4c, 32)]);
+    let one = 1f32.to_bits();
+    send(
+        &mut p,
+        &mut v,
+        [0x80000020, 7 << 29, REPLACE, 0, one, one, one, 0],
+    );
+    for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.)] {
+        send(
+            &mut p,
+            &mut v,
+            [
+                0xe0000000,
+                x.to_bits(),
+                y.to_bits(),
+                one,
+                0,
+                0,
+                2f32.to_bits(),
+                0,
+            ],
+        );
+    }
+    send(&mut p, &mut v, [0; 8]);
+    render(&mut p, &mut v);
+    assert_eq!(word(&v, 0x10000), 0xfffefe00);
+}
+
+mod snapshot;
+
+#[test]
+fn region_bounds_and_framebuffer_clip_preserve_untouched_tiles() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    write_word(&mut v, 0x200, 0x80000004);
+    regs(
+        &mut p,
+        &mut v,
+        &[(0x2c, 0x200), (0x68, 48 << 16), (0x6c, 20 << 16 | 1)],
+    );
+    for a in (0x10000..0x11000).step_by(4) {
+        write_word(&mut v, a, 0x001f001f);
+    }
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xffff0000,
+        1.,
+    );
+    render(&mut p, &mut v);
+    for (i, c) in p.scanout(&v).pixels.into_iter().enumerate() {
+        let touched = (32..=48).contains(&(i % 64)) && (1..=20).contains(&(i / 64));
+        assert_eq!(
+            c,
+            if touched { 0xfff80000 } else { 0xff0000f8 },
+            "pixel {i}"
+        );
+    }
+}
+
+#[test]
+fn half_width_scaler_is_applied_to_display_writes_but_not_rtt() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    p.write(0xf4, 0x10400, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xffff0000,
+        1.,
+    );
+    send(&mut p, &mut v, [1 << 29, 0, 0, 0, 1, 0, 1, 0]);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80020000, 7 << 29, REPLACE, 0],
+        0xff00ff00,
+        2.,
+    );
+    render(&mut p, &mut v);
+    let pixels = p.scanout(&v).pixels;
+    assert_eq!(pixels[15], 0xfff80000);
+    assert_eq!(pixels[16], 0xff00fc00);
+    assert_eq!(pixels[32], 0xff000000);
+    init(&mut p, &mut v);
+    p.write(0x60, 0x1040000, &mut v);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29, REPLACE, 0],
+        0xffff0000,
+        1.,
+    );
+    render(&mut p, &mut v);
+    assert_eq!(&v[0x4007e..0x40080], &[0, 248]);
+}
+
+#[test]
+fn background_tag_uses_narrow_bus_and_lut_fog_interpolates() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    regs(
+        &mut p,
+        &mut v,
+        &[
+            (0x8c, 1 << 24 | 0x400 << 1),
+            (0x88, 1f32.to_bits()),
+            (0xb0, 0x00ff00),
+            (0xb8, 0x8400),
+            (0x200, 0xff00),
+        ],
+    );
+    write_word(&mut v, 0x404, REPLACE & !(3 << 22));
+    for i in 0..3 {
+        write_word(&mut v, 0x418 + 16 * i, 0xffff0000);
+    }
+    render(&mut p, &mut v);
+    assert_eq!(p.scanout(&v).pixels[0], 0xff807c00);
+}
+
+#[test]
+fn last_mip_uses_bottom_right_codebook_sample_and_yuv_switches_to_rgb() {
+    let (p, mut v) = setup();
+    v[2048] = 9;
+    v[78..80].copy_from_slice(&0xf800u16.to_le_bytes());
+    assert_eq!(
+        ta::pack(p.sample(&v, 0, 0xc8000000, [0., 0.], 3.)),
+        0xffff0000
+    );
+    v[6..8].copy_from_slice(&0x001fu16.to_le_bytes());
+    assert_eq!(
+        ta::pack(p.sample(&v, 0, 0x98000000, [0., 0.], 3.)),
+        0xff0000ff
+    );
+}
+
+#[test]
+fn full_viewport_user_clip_is_disabled_and_culling_respects_strip_parity() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    send(&mut p, &mut v, [1 << 29, 0, 0, 0, 0, 0, 1, 0]);
+    strip(
+        &mut p,
+        &mut v,
+        [0x80030000, 7 << 29 | 2 << 27, REPLACE, 0],
+        0xffff0000,
+        1.,
+    );
+    strip(
+        &mut p,
+        &mut v,
+        [0x80000000, 7 << 29 | 3 << 27, REPLACE, 0],
+        0xff0000ff,
+        1.,
+    );
+    render(&mut p, &mut v);
+    assert!(p.scanout(&v).pixels.iter().all(|&c| c == 0xfff80000));
+}

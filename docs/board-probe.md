@@ -1,0 +1,99 @@
+# Motherboard differential probe
+
+Run from the repository root:
+
+```sh
+# Replay the checked-in observations through the Rust Board (no C++ needed).
+mise exec -- cargo test --locked --lib board::differential
+# Independently rebuild the reference and compare two processes and the fixture.
+tools/board-probe/run.sh --check
+```
+
+The optional final script argument is a local Flycast Git repository (default
+`.retroflux/upstream`). Bash, Git, tar and Clang C++17 are required. No network,
+ROM, firmware, disc, game input or prebuilt reference is used. `git archive`
+extracts only the pinned `core/` tree to temporary storage, ignoring working
+copy changes. The build uses the non-strict interpreter, no recompiler. Tested
+on little-endian macOS arm64, Apple Clang 21.0.0; Linux flags are unverified.
+Without `--check` the script writes the trace to stdout only after both
+processes agree. For an intentional workload change, redirect to a **new**
+file, inspect the diff, then replace `tools/board-probe/trace.txt` and update
+counts. Never regenerate expectations from the candidate.
+
+## What runs
+
+`tools/board-probe/probe.cpp` supplies register storage and original workloads.
+It registers G2 before TMU as in `mem_Init`, calls the actual register banks
+and `sb_ReadMem`/`sb_WriteMem`, and maps zeroed RAM, wide VRAM and wave RAM
+buffers with Flycast's `addrspace`. Manual transfers use upstream address-space
+reads and writes, block transfers use `WriteMemBlock_nommu_dma`. No substitute
+timer, IRQ arbiter, transfer loop or completion calculation produces the
+expectations. Unused TA, narrow PVR write and emulator reset hooks abort.
+
+The fixture contains **17 independent cases, 293 writes, 244 reads and 61 IRQ
+observations**, including 18 scheduler slices. It covers:
+
+- Three TMU channels, prescalers, stopping/resuming, zero, overshoot, reload,
+  sticky underflow, priority changes and tied sources.
+- Manual DMAC widths (byte through 32-byte blocks), increment, decrement,
+  fixed endpoints, forward overlap, programming order, completion, interrupt
+  ties and pending state after CHCR writes.
+- Channel 2 direct texture upload, invalid source, reverse PVR DMA, Holly
+  mask changes and selective write-one-to-clear acknowledgements.
+- Immediate reverse and deferred forward G2 sound transfers, data visibility
+  before IRQ, repeated start-register reads, exact slice deadlines and
+  arbitration between TMU, DMAC and Holly. In `three_way_tie`, pending level-6
+  DMTE1 is superseded by TMU0 when both timer and G2 mature. Clearing TMU0
+  exposes DMTE1 again, then clearing DMTE1 exposes Holly.
+
+These are **ordered observations at the board interface**, not a trace of
+internal memory beats or proof of callback order within one slice. They do not
+exercise instruction dispatch, MMU/cache paths, full address decoding, actual
+AICA synthesis, rendering, unrelated scheduled devices, save states, real
+hardware or gameplay. In particular the isolated scheduler can defer a deadline
+exactly on a boundary if no other device caused an earlier scheduler tick.
+
+## Trace protocol and diagnosis
+
+Whitespace-separated ASCII; numeric fields are unsigned hexadecimal. The Rust
+replay uses `Board::default`, `Bus` reads/writes, `Board::advance` and
+`Bus::interrupt`. It fails on the first differing observation **per case**,
+reporting the one-based trace line and cumulative decimal SH-4 cycles, then
+resumes only at a fresh reset. No expected failures or tolerances.
+
+- `@name` resets the participating devices, scheduler, memory and CPU context.
+  The probe CPU is privileged, unblocked, with SR.IMASK zero; there is no guest PC.
+- `wN address value` writes, `rN address value` compares a read. Width `N`
+  is in bytes. Reads may have side effects. No time passes between bus commands.
+- `irq level event` samples `UpdateINTC()` now. `slice level event` first
+  advances one 448-cycle interpreter timeslice via `UpdateSystem_INTC()`,
+  which also performs interrupt selection. `0 0` means no delivery. The event
+  is the actual CCN.INTEVT on entry. The driver restores CPU context while
+  retaining the updated scheduler countdown and device state, and measures
+  level by raising SR.IMASK until `SRdecode()` suppresses delivery. This avoids
+  inventing an interrupt handler or acknowledging sources on observation.
+
+Reference details useful when reducing a failure:
+
+| Case | Reference observation | Upstream reason |
+| --- | --- | --- |
+| `fixed_block` | `0c000124` repeats `40302010` | `WriteCHCR` expands a block into eight longwords; fixed addressing applies per longword. |
+| `enable_last` | `0c000104` remains zero | DMAOR is a masked storage register; writing it does not invoke `WriteCHCR`. |
+| `dma_ack` | Level 9 event `640` survives CHCR=0, then clears on CHCR=1 | The pending and mask updates in `WriteCHCR` are conditional on TE clear, DE and DME set. |
+| `sound_pending_read` | ADST reads `1`, then `0` with the sound IRQ pending | `Read_SB_ADST` uses a read-side latch. |
+| `sound_slice_boundary` | No IRQ at 896 cycles; level 6 event `320` at 1,344 | `UpdateSystem_INTC` ticks the scheduler on a **negative**, not zero, countdown. |
+
+## Source and notices
+
+[Flycast 6c97987589022eb883dcdc02c02ed69f1c44d247](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),
+flyinghead and contributors, derived from Reicast. Repository license: GNU
+GPL v2. The compiled files under `core/hw/` have no separate license notice:
+`sh4/interpr/sh4_interpreter.cpp`, `sh4/sh4_{core_regs,interrupts,sched,mem}.cpp`,
+`sh4/modules/{dmac,intc,tmu}.cpp`, `mem/addrspace.cpp`,
+`holly/{sb,holly_intc}.cpp`, `aica/aica_if.cpp` and `pvr/pvr_sb_regs.cpp`.
+Included `core/emulator.h` and `hw/sh4/sh4_cache.h` are Copyright 2020,
+`serialize.h` 2021, `hw/hwreg.h` and `hw/sh4/sh4_cycles.h` 2023 flyinghead,
+GPL-2.0-or-later, without warranty. `log/Log.h` is Copyright 2009 Dolphin
+Emulator Project (GPLv2+); Nowide `cstdlib.hpp` Copyright 2012 Artyom Beilis
+(Tonkikh), Boost Software License 1.0; GLM Copyright 2005– G-Truc Creation
+(MIT option). No upstream sources, binaries or tables are included here.

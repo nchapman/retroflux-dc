@@ -1,0 +1,380 @@
+//! Port A mapping, default deadzones and NTSC timing guided by Flycast
+//! 6c97987589022eb883dcdc02c02ed69f1c44d247, shell/libretro/libretro.cpp
+//! and libretro_core_options.h (flyinghead and contributors, GPL-2.0-or-later,
+//! without warranty). See docs/maple.md for the device-side contract.
+use crate::{
+    Dreamcast,
+    machine::{HEIGHT, Machine, WIDTH},
+};
+use retroflux_sdk::{
+    AvInfo, Button, Content, Control, CoreError, CoreInfo, Device, Emulator, Firmware,
+    FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Pixels, Step, StereoSample,
+};
+
+// 525 lines at 858 dots, rounded down per scanline as in the SPG. An
+// integer frame budget preserves the SH-4 scheduler's overshoot on restore.
+const FRAME_CYCLES: u32 = 525 * (858 * 200 / 27);
+const STATE_SIZE: usize = 64 << 20;
+
+/// Joypad B reverses the no-content bar.
+pub const REVERSE: Control = Button::B.control();
+
+/// Native adapter. The no-content fixture retains its original RGB565 output.
+pub type Core = Frontend<false>;
+/// Libretro must negotiate a single format, even for the no-content fixture.
+pub type ExportCore = Frontend<true>;
+
+/// Shared SDK adapter; the flag only affects no-content pixel packing.
+pub struct Frontend<const EXPORT: bool>(Mode);
+
+enum Mode {
+    Fixture(Machine),
+    Console(Box<Console>),
+}
+
+struct Console {
+    dc: Dreamcast,
+    av: AvInfo,
+    card: Vec<u8>,
+    audio: Vec<[i16; 2]>,
+}
+
+const fn button(key: Button, description: &'static str) -> InputDescriptor {
+    InputDescriptor {
+        port: 0,
+        control: key.control(),
+        description,
+    }
+}
+
+const fn analog(index: u32, id: u32) -> Control {
+    Control {
+        device: Device::Analog,
+        index,
+        id,
+    }
+}
+
+fn stick(x: i16, y: i16) -> [i16; 2] {
+    // Default 15% radial deadzone. Maple handles the circular gate.
+    const DEAD: f64 = 4915.;
+    let radius = f64::from(x).hypot(f64::from(y));
+    if radius <= DEAD {
+        return [0, 0];
+    }
+    let scale = (radius - DEAD) * f64::from(32768f32 / (32768. - DEAD as f32)) / radius;
+    [x, y].map(|v| (f64::from(v) * scale).round().clamp(-32767., 32767.) as i16)
+}
+
+fn trigger(value: i16, digital: bool) -> u16 {
+    if value > 0 {
+        value as u16 * 2
+    } else if digital {
+        65534
+    } else {
+        0
+    }
+}
+
+fn buttons(pad: Joypad) -> u16 {
+    use Button::*;
+    let mut pressed = 0;
+    for (key, bit) in [
+        (A, 1),
+        (B, 2),
+        (Start, 3),
+        (Up, 4),
+        (Down, 5),
+        (Left, 6),
+        (Right, 7),
+        (X, 9),
+        (Y, 10),
+    ] {
+        if pad.pressed(key) {
+            pressed |= 1 << bit;
+        }
+    }
+    pressed
+}
+
+impl Console {
+    fn new(dc: Dreamcast) -> Self {
+        Self {
+            card: dc.vmu().to_vec(),
+            dc,
+            audio: Vec::new(),
+            av: AvInfo {
+                geometry: Geometry {
+                    width: 640,
+                    height: 480,
+                    aspect_ratio: Some(4. / 3.),
+                },
+                frames_per_second: 200_000_000. / f64::from(FRAME_CYCLES),
+                sample_rate_hz: 44_100.,
+            },
+        }
+    }
+
+    fn step(&mut self, frame: &mut FrameContext<'_>) -> Result<(), CoreError> {
+        // SDK save RAM, not the checkpoint, owns persistence. Import on every
+        // boundary: hosts may replace the card between any two frames.
+        frame.copy_save_ram_into(&mut self.card)?;
+        if self.card != self.dc.vmu() && !self.dc.load_vmu(&self.card) {
+            return Err("invalid A1 VMU size".into());
+        }
+        let pad = frame.joypad(0);
+        let [x, y] = stick(frame.input(0, analog(0, 0)), frame.input(0, analog(0, 1)));
+        let axis = |key: Button| trigger(frame.input(0, analog(2, key as u32)), pad.pressed(key));
+        self.dc
+            .set_input(buttons(pad), x, y, axis(Button::L2), axis(Button::R2));
+        self.dc.run_cycles(FRAME_CYCLES)?;
+        frame.copy_save_ram_from(self.dc.vmu())?;
+        self.audio.clear();
+        self.audio.extend(self.dc.drain_audio());
+        frame.write_audio_pairs(&self.audio)?;
+        #[cfg(feature = "profile")]
+        crate::profile::console_frame(FRAME_CYCLES, self.audio.len());
+        let (w, h, pixels) = self.dc.scanout();
+        let mut mode = self.av;
+        mode.geometry.width = w as u32;
+        mode.geometry.height = h as u32;
+        if mode != self.av {
+            if !frame.configure(mode) {
+                // A host declining a viewport change still requires a fresh
+                // frame in the last accepted geometry, including after reset.
+                let g = self.av.geometry;
+                let width = g.width as usize;
+                let height = g.height as usize;
+                let mut scaled = vec![0; width * height];
+                for (y, row) in scaled.chunks_exact_mut(width).enumerate() {
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        *pixel = pixels[(y * h / height) * w + x * w / width];
+                    }
+                }
+                return frame.present_xrgb8888(&scaled, g.width, g.height, width);
+            }
+            self.av = mode;
+        }
+        frame.present_xrgb8888(&pixels, w as u32, h as u32, w)
+    }
+}
+
+impl<const EXPORT: bool> Emulator for Frontend<EXPORT> {
+    const INFO: CoreInfo = CoreInfo {
+        name: env!("CARGO_PKG_NAME"),
+        version: env!("CARGO_PKG_VERSION"),
+        extensions: &["chd"],
+        supports_no_content: true,
+    };
+    const NEED_FULLPATH: bool = true;
+    const STATE_BYTES: usize = STATE_SIZE;
+    const ATOMIC_RESTORE: bool = true;
+    const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &[
+        button(Button::B, "A"),
+        button(Button::A, "B"),
+        button(Button::Y, "X"),
+        button(Button::X, "Y"),
+        button(Button::Start, "Start"),
+        button(Button::Up, "Up"),
+        button(Button::Down, "Down"),
+        button(Button::Left, "Left"),
+        button(Button::Right, "Right"),
+        button(Button::L2, "L Trigger"),
+        button(Button::R2, "R Trigger"),
+        InputDescriptor {
+            port: 0,
+            control: analog(0, 0),
+            description: "Stick X",
+        },
+        InputDescriptor {
+            port: 0,
+            control: analog(0, 1),
+            description: "Stick Y",
+        },
+    ];
+
+    fn load(content: Content<'_>) -> Result<Self, CoreError> {
+        match content {
+            Content::None => Ok(Self(Mode::Fixture(Machine::default()))),
+            Content::Bytes(_) => Err("Dreamcast needs a CHD path".into()),
+        }
+    }
+    fn load_path(
+        content: PathContent,
+        _: &[(&str, &str)],
+        _: Firmware<'_>,
+    ) -> Result<Self, CoreError> {
+        let dc = Dreamcast::from_chd_file(content.file)?;
+        Ok(Self(Mode::Console(Box::new(Console::new(dc)))))
+    }
+    fn system_ram(&self) -> &[u8] {
+        match &self.0 {
+            Mode::Console(c) => c.dc.ram(),
+            _ => &[],
+        }
+    }
+    fn video_ram(&self) -> &[u8] {
+        match &self.0 {
+            Mode::Console(c) => c.dc.vram(),
+            _ => &[],
+        }
+    }
+    fn save_ram_bytes(&self) -> usize {
+        match &self.0 {
+            Mode::Console(c) => c.dc.vmu().len(),
+            _ => 0,
+        }
+    }
+    fn init_save_ram(&self, bytes: &mut [u8]) {
+        if let Mode::Console(c) = &self.0 {
+            bytes.copy_from_slice(c.dc.vmu());
+        }
+    }
+    fn state_bytes(&self) -> usize {
+        match self.0 {
+            Mode::Console(_) => Self::STATE_BYTES,
+            Mode::Fixture(_) => 1,
+        }
+    }
+    fn serialize(&self, bytes: &mut [u8]) -> Result<(), CoreError> {
+        match &self.0 {
+            Mode::Fixture(m) => Ok(retroflux_state::encode(&m.column, bytes)?),
+            Mode::Console(c) => {
+                let state = c.dc.save_state()?;
+                if bytes.len() != STATE_SIZE || state.len() > STATE_SIZE - 4 {
+                    return Err("invalid Dreamcast state size".into());
+                }
+                bytes[..4].copy_from_slice(&(state.len() as u32).to_le_bytes());
+                bytes[4..4 + state.len()].copy_from_slice(&state);
+                bytes[4 + state.len()..].fill(0);
+                Ok(())
+            }
+        }
+    }
+    fn unserialize(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        match &mut self.0 {
+            Mode::Fixture(m) => {
+                let column: u8 = retroflux_state::decode(bytes)?;
+                if usize::from(column) >= WIDTH {
+                    return Err("invalid column".into());
+                }
+                m.column = column;
+            }
+            Mode::Console(c) => {
+                if bytes.len() != STATE_SIZE {
+                    return Err("invalid Dreamcast envelope".into());
+                }
+                let n = u32::from_le_bytes(bytes[..4].try_into()?) as usize;
+                let (state, padding) = bytes[4..]
+                    .split_at_checked(n)
+                    .ok_or("invalid Dreamcast state length")?;
+                if padding.iter().any(|&b| b != 0) {
+                    return Err("invalid Dreamcast padding".into());
+                }
+                c.dc.restore_state(state)?;
+            }
+        }
+        Ok(())
+    }
+    fn reset(&mut self) {
+        match &mut self.0 {
+            Mode::Console(c) => c.dc.reset(),
+            Mode::Fixture(m) => *m = Machine::default(),
+        }
+    }
+    fn av_info(&self) -> AvInfo {
+        match &self.0 {
+            Mode::Console(c) => c.av,
+            Mode::Fixture(_) => AvInfo {
+                geometry: Geometry {
+                    width: WIDTH as u32,
+                    height: HEIGHT as u32,
+                    aspect_ratio: None,
+                },
+                frames_per_second: 60.,
+                sample_rate_hz: 48000.,
+            },
+        }
+    }
+    fn run_frame(&mut self, frame: &mut FrameContext<'_>) -> Result<Step, CoreError> {
+        match &mut self.0 {
+            Mode::Console(c) => c.step(frame)?,
+            Mode::Fixture(m) => {
+                let pixels = m.step(frame.input(0, REVERSE) != 0);
+                if EXPORT {
+                    let rgb = pixels.map(|row| {
+                        row.map(|p| match p {
+                            0xf800 => 0xff0000,
+                            0x07e0 => 0xff00,
+                            _ => 0,
+                        })
+                    });
+                    frame.present(Pixels::Xrgb8888(&rgb));
+                } else {
+                    frame.present(Pixels::Rgb565(&pixels));
+                }
+                let samples: [_; 800] = std::array::from_fn(|i| {
+                    let left = if i % 100 < 50 { 2048 } else { -2048 };
+                    StereoSample { left, right: -left }
+                });
+                frame.write_audio(&samples)?;
+            }
+        }
+        Ok(Step::Continue)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
+    fn run_observed(
+        &mut self,
+        frame: &mut FrameContext<'_>,
+        watch: &mut retroflux_trace::watch::Watch,
+    ) -> Result<Step, CoreError> {
+        let location = retroflux_sdk::Location {
+            region: "display",
+            offset: 0,
+        };
+        let Mode::Fixture(m) = &self.0 else {
+            return Err("display watch requires no content".into());
+        };
+        if watch.target() != location {
+            return Err("expected display byte zero".into());
+        }
+        watch.begin_frame();
+        // The fixture commits exactly one column store per step.
+        let before = m.column;
+        let result = self.run_frame(frame)?;
+        let Mode::Fixture(m) = &self.0 else {
+            unreachable!()
+        };
+        watch.store(location, 0, None, before, m.column);
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_a_uses_dreamcast_labels_and_left_stick_deadzone() {
+        for (key, mask) in [
+            (Button::A, 2),
+            (Button::B, 4),
+            (Button::X, 512),
+            (Button::Y, 1024),
+            (Button::Start, 8),
+            (Button::L2, 0),
+        ] {
+            assert_eq!(buttons(Joypad(1 << key as usize)), mask);
+        }
+        assert_eq!(buttons(Joypad(u16::MAX)), 0x06fe);
+        assert_eq!(stick(3000, -3000), [0, 0]);
+        assert_eq!(stick(20000, 0), [17747, 0]);
+        assert_eq!(stick(i16::MIN, i16::MAX), [-32767, 32767]);
+        assert_eq!(trigger(0, true), 65534);
+        assert_eq!(trigger(123, true), 246);
+        assert_eq!(trigger(0, false), 0);
+    }
+}

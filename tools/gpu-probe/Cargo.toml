@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "gpu-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pollster = "0.4"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "wgsl"] }
+
+[lints.rust]
+unsafe_code = "forbid"

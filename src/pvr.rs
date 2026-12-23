@@ -1,0 +1,244 @@
+//! Dreamcast CLX2. See docs/pvr.md for upstream references and bus contract.
+mod framebuffer;
+mod raster;
+mod state;
+mod ta;
+#[cfg(test)]
+mod tests;
+mod texture;
+
+pub(crate) use framebuffer::Scanout;
+use framebuffer::Surface;
+use ta::Ta;
+
+#[derive(Clone)]
+pub(crate) struct Pvr {
+    regs: Box<[u32]>,
+    line: u32,
+    phase: u32,
+    remaining: u32,
+    pending: Option<Surface>,
+    ta: Ta,
+    yuv: Vec<u8>,
+    yuv_ready: bool,
+}
+
+impl Default for Pvr {
+    fn default() -> Self {
+        let mut p = Self {
+            regs: vec![0; 0x8000 / 4].into_boxed_slice(),
+            line: 0,
+            phase: 0,
+            remaining: 0,
+            pending: None,
+            ta: Ta::default(),
+            yuv: Vec::new(),
+            yuv_ready: false,
+        };
+        for (addr, value) in [
+            (0, 0x17fd11db),
+            (4, 17),
+            (8, 7),
+            (0x7c, 0x7df77),
+            (0x80, 7),
+            (0x98, 0x402000),
+            (0xa0, 32),
+            (0xa4, 31),
+            (0xa8, 0x15f28997),
+            (0xc8, 0x031d0000),
+            (0xcc, 0x150104),
+            (0xd4, 0x7e0345),
+            (0xd8, 0x1060359),
+            (0xdc, 0x1500104),
+            (0xe0, 0x07f1933f),
+            (0xe8, 0x108),
+            (0xec, 0x9d),
+            (0xf0, 0x150015),
+            (0xf4, 0x400),
+            (0x110, 0x90639),
+            (0x11c, 255),
+        ] {
+            p.regs[addr / 4] = value;
+        }
+        p
+    }
+}
+
+impl Pvr {
+    pub(crate) fn read(&self, addr: u32) -> u32 {
+        self.regs[(addr as usize & 0x7ffc) / 4]
+    }
+
+    pub(crate) fn write(&mut self, addr: u32, mut value: u32, vram: &mut [u8]) {
+        let addr = addr & 0x7ffc;
+        let changed = self.read(addr) ^ value;
+        match addr {
+            0 | 4 | 0x150 => return,
+            8 => {
+                if value & 1 != 0 {
+                    self.ta.reset_parser();
+                }
+                return;
+            }
+            0x14 => {
+                let passes = self.take_passes(vram);
+                let bytes = passes.iter().map(|pass| pass.bytes).sum::<usize>();
+                self.remaining = if passes.is_empty() {
+                    4096
+                } else {
+                    (450000 + bytes * 100).min(1500000) as u32
+                };
+                self.pending = (!passes.is_empty()).then(|| self.render(vram, passes));
+                self.reset_yuv();
+                return;
+            }
+            0x144 => {
+                if value >> 31 != 0 {
+                    self.start_list(false, vram);
+                    self.regs[0x134 / 4] = self.read(0x164);
+                    self.regs[0x138 / 4] = self.read(0x128);
+                }
+                return;
+            }
+            0x160 => self.start_list(true, vram),
+            0x148 => {
+                value &= 0xfffff8;
+                self.reset_yuv();
+            }
+            0x14c => self.reset_yuv(),
+            0x50 | 0x54 => value &= 0xfffffc,
+            0x60 | 0x64 => value &= 0x1fffffc,
+            0xc8 => value &= 0x3ff33ff,
+            0xd0 | 0xd8 | 0x44
+                if changed & (if addr == 0x44 { 1 << 23 } else { u32::MAX }) != 0 =>
+            {
+                self.line = 0;
+                self.phase = 0;
+            }
+            _ => {}
+        }
+        self.regs[addr as usize / 4] = value;
+    }
+
+    fn line_cycles(&self) -> u32 {
+        let clocks = (self.read(0xd8) & 1023) + 1;
+        let divider = if self.read(0x44) & (1 << 23) != 0 {
+            1
+        } else {
+            2
+        };
+        (clocks * 200 * divider / 27) >> ((self.read(0xd0) >> 4) & 1)
+    }
+
+    /// Advance in SH-4 cycles. Return the OR of Holly ISTNRM edges encountered.
+    pub(crate) fn advance(&mut self, cycles: u32, vram: &mut [u8]) -> u32 {
+        let mut irq = 0;
+        if self.remaining != 0 {
+            self.remaining = self.remaining.saturating_sub(cycles);
+            if self.remaining == 0 {
+                if let Some(surface) = self.pending.take() {
+                    surface.commit(vram);
+                }
+                irq |= 7;
+            }
+        }
+        let period = self.line_cycles();
+        let mut lines = cycles / period;
+        self.phase += cycles % period;
+        if self.phase >= period {
+            self.phase -= period;
+            lines += 1;
+        }
+        let total = ((self.read(0xd8) >> 16) & 1023) + 1;
+        // Two complete fields leave the same field parity and repeat all IRQs.
+        if lines >= total * 2 {
+            lines = total * 2 + lines % (total * 2);
+        }
+        for _ in 0..lines {
+            self.line = (self.line + 1) % total;
+            let vb = self.read(0xcc);
+            let hb = self.read(0xc8);
+            let sync = self.read(0xdc);
+            if self.line == vb & 1023 {
+                irq |= 8;
+            }
+            if self.line == (vb >> 16) & 1023 {
+                irq |= 16;
+            }
+            if hb & 0x3000 == 0x2000 || (hb & 0x3000 == 0 && self.line == hb & 1023) {
+                irq |= 32;
+            }
+            let mut status = (self.read(0x10c) & !1023) | self.line;
+            if self.line == sync & 1023 {
+                status |= 0x2000;
+            }
+            if self.line == (sync >> 16) & 1023 {
+                status &= !0x2000;
+            }
+            if self.line == 0 {
+                if self.read(0xd0) & 16 != 0 {
+                    status ^= 1024;
+                } else {
+                    status &= !1024;
+                }
+            }
+            self.regs[0x10c / 4] = status;
+        }
+        irq
+    }
+
+    /// TA FIFO (bit 23 clear) or YUV converter (bit 23 set). Partial transfers
+    /// are retained so DMA, store queues and CPU writes share the same parser.
+    pub(crate) fn ta(&mut self, addr: u32, data: &[u8], vram: &mut [u8]) -> u32 {
+        if addr & 0x800000 == 0 {
+            return self.ta.feed(data);
+        }
+        let config = self.read(0x14c);
+        if !self.yuv_ready || config & (1 << 24) != 0 {
+            return 0;
+        }
+        let width = (config & 63) + 1;
+        let total = width * (((config >> 8) & 63) + 1);
+        let mut irq = 0;
+        for &byte in data {
+            if self.read(0x150) == total {
+                self.reset_yuv();
+            }
+            self.yuv.push(byte);
+            if self.yuv.len() == 384 {
+                self.macroblock(vram, width as usize, self.read(0x150) as usize);
+                self.yuv.clear();
+                self.regs[0x150 / 4] += 1;
+                if self.read(0x150) == total {
+                    irq = 64;
+                }
+            }
+        }
+        irq
+    }
+    fn reset_yuv(&mut self) {
+        self.yuv_ready = true;
+        self.regs[0x150 / 4] = 0;
+        self.yuv.clear();
+    }
+    fn macroblock(&self, vram: &mut [u8], width: usize, n: usize) {
+        let start = self.read(0x148) as usize + (n / width * 16 * width + n % width) * 32;
+        for y in 0..16 {
+            for x in 0..16 {
+                let dst = start + y * width * 32 + x * 2;
+                let chroma = (x % 2) * 64 + y / 2 * 8 + x / 2;
+                let luma = 128 + (y / 8 * 2 + x / 8) * 64 + (y % 8) * 8 + x % 8;
+                vram[dst & 0x7fffff] = self.yuv[chroma];
+                vram[(dst + 1) & 0x7fffff] = self.yuv[luma];
+            }
+        }
+    }
+}
+
+/// Narrow VRAM bus selects a bank with A22. Texture fetches use the wide bus.
+fn narrow(addr: usize) -> usize {
+    ((addr & 0x3ffffc) << 1) | ((addr >> 20) & 4) | (addr & 3)
+}
+fn word(vram: &[u8], addr: usize) -> u32 {
+    u32::from_le_bytes(std::array::from_fn(|i| vram[narrow(addr + i)]))
+}

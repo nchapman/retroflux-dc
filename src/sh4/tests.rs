@@ -1,0 +1,102 @@
+use super::*;
+use crate::board::Board;
+
+const START: u32 = 0x8c00_0000;
+
+#[test]
+fn every_word_has_exactly_the_expected_dispatch() {
+    let mut bus = Board::default();
+    for op in 0..=u16::MAX {
+        let mut cpu = Cpu::default();
+        let control =
+            Cpu::control_name(op).is_some() && cpu.control(op, &mut bus) != Err(Fault::Illegal);
+        let claims = [
+            Cpu::alu_name(op).is_some(),
+            Cpu::transfer_name(op).is_some(),
+            Cpu::fpu_name(op).is_some(),
+            control,
+        ];
+        assert_eq!(
+            claims.into_iter().filter(|v| *v).count(),
+            usize::from(super::timing::defined(op)),
+            "{op:04x}: alu/transfer/fpu/control {claims:?}"
+        );
+    }
+}
+
+fn program(words: &[u16]) -> (Cpu, Board) {
+    let mut board = Board::default();
+    for (i, word) in words.iter().enumerate() {
+        board.write16(START + 2 * i as u32, *word).unwrap();
+    }
+    let mut cpu = Cpu {
+        pc: START,
+        ..Cpu::default()
+    };
+    cpu.set_sr(0x4000_0000);
+    (cpu, board)
+}
+
+#[test]
+fn call_latches_target_and_publishes_link_after_slot() {
+    let (mut cpu, mut board) = program(&[0x410b, 0x012a, 0x0009, 0x000b, 0x7201]);
+    cpu.r[1] = START + 6;
+    cpu.pr = 42;
+    cpu.step(&mut board).unwrap();
+    assert_eq!((cpu.pc, cpu.r[1], cpu.pr), (START + 6, 42, START + 4));
+    cpu.step(&mut board).unwrap();
+    assert_eq!((cpu.pc, cpu.r[2]), (START + 4, 1));
+}
+
+#[test]
+fn slot_fault_saves_branch_pc_and_switches_banks() {
+    let (mut cpu, mut board) = program(&[0xa001, 0xffff]);
+    cpu.r[0] = 42;
+    cpu.r[15] = 123;
+    cpu.vbr = START + 0x400;
+    cpu.step(&mut board).unwrap();
+    assert_eq!((cpu.spc, cpu.sgr, cpu.pc), (START, 123, START + 0x500));
+    assert_eq!((cpu.r[0], cpu.bank[0]), (0, 42));
+    assert_eq!(board.read32(0xff00_0024).unwrap(), 0x1a0);
+}
+
+#[test]
+fn return_slot_reads_restored_status_before_bank_swap() {
+    let (mut cpu, mut board) = program(&[0x002b, 0x0002]);
+    cpu.set_sr(0x7000_0000);
+    cpu.ssr = 1;
+    cpu.spc = START + 12;
+    cpu.step(&mut board).unwrap();
+    assert_eq!((cpu.pc, cpu.sr, cpu.bank[0]), (START + 12, 1, 1));
+}
+
+#[test]
+fn return_slot_fault_stops_instead_of_entering_a_second_exception() {
+    let (mut cpu, mut board) = program(&[0x002b, 0x6012]); // mov.l @r1,r0
+    cpu.set_sr(0x7000_0000);
+    cpu.r[1] = 1;
+    cpu.ssr = 0;
+    assert!(cpu.step(&mut board).is_err());
+    assert_eq!((cpu.sr, cpu.r[1]), (0x7000_0000, 1));
+}
+
+#[test]
+fn load_status_increments_old_bank_and_masks_reserved_bits() {
+    let (mut cpu, mut board) = program(&[0x4207]);
+    cpu.r[2] = START + 8;
+    board.write32(START + 8, u32::MAX).unwrap();
+    cpu.step(&mut board).unwrap();
+    assert_eq!(
+        (cpu.bank[2], cpu.r[2], cpu.sr),
+        (START + 12, 0, 0x7000_83f3)
+    );
+}
+
+#[test]
+fn trap_saves_next_pc_and_records_scaled_vector() {
+    let (mut cpu, mut board) = program(&[0xc3ff]);
+    cpu.step(&mut board).unwrap();
+    assert_eq!((cpu.pc, cpu.spc), (0x100, START + 2));
+    assert_eq!(board.read32(0xff00_0020).unwrap(), 1020);
+    assert_eq!(board.read32(0xff00_0024).unwrap(), 0x160);
+}

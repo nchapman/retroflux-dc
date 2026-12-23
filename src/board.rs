@@ -1,0 +1,384 @@
+//! Dreamcast motherboard, in SH-4 clock cycles. Source-guided Rust port from
+//! Flycast 6c97987589022eb883dcdc02c02ed69f1c44d247 (flyinghead and contributors,
+//! derived from Reicast, GPL v2; see PLAN.md). Sources under core/hw:
+//! sh4/{sh4_mem,sh4_mmr,sh4_interrupts,storeq}.cpp and sh4/modules/{bsc,ccn,
+//! dmac,intc,mmu,rtc,serial,tmu}.cpp, holly/{sb,sb_mem,holly_intc}.cpp,
+//! pvr/{pvr_mem,pvr_regs,pvr_sb_regs,spg,ta}.cpp, aica/aica_if.cpp and
+//! flashrom/flashrom.{h,cpp}, including corresponding register declarations.
+//! storeq.cpp and flashrom.{h,cpp} carry Flycast GPL-2.0-or-later notices.
+
+mod cache;
+#[cfg(test)]
+mod differential;
+mod dma;
+mod firmware;
+mod flash;
+mod holly;
+mod maple_bus;
+mod mmu;
+mod onchip;
+#[cfg(test)]
+mod tests;
+
+use crate::sh4::{Bus, Fault};
+use flash::Flash;
+use holly::Holly;
+use mmu::{Access, Mmu};
+use onchip::OnChip;
+
+const CLOCK: u32 = 200_000_000;
+const MIB: usize = 1 << 20;
+
+#[derive(Clone)]
+pub(crate) struct Board {
+    boot: Box<[u8]>,
+    firmware: Option<firmware::Firmware>,
+    flash: Flash,
+    ram: Box<[u8]>,
+    vram: Box<[u8]>,
+    pub(crate) sound: crate::sound::Sound,
+    cdda: [i16; 1176],
+    cdda_pos: usize,
+    queues: [u8; 64],
+    ocr: Box<[u8]>,
+    caches: cache::Caches,
+    mmu: Mmu,
+    chip: OnChip,
+    holly: Holly,
+    pvr: crate::pvr::Pvr,
+    pub(crate) drive: crate::gdrom::Drive,
+    pub(crate) maple: crate::maple::Maple,
+    maple_delay: u32,
+    maple_wait: bool,
+}
+
+crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
+ skip {boot}
+ check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
+ => crate::snapshot::invalid("board DMA or audio cursor"));
+
+impl Default for Board {
+    fn default() -> Self {
+        Self::with_boot_rom(vec![0; 2 * MIB].into_boxed_slice())
+    }
+}
+
+impl Board {
+    pub(crate) fn with_boot_rom(boot: Box<[u8]>) -> Self {
+        assert_eq!(boot.len(), 2 * MIB, "expected 2 MiB boot ROM");
+        Self {
+            boot,
+            firmware: None,
+            flash: Flash::default(),
+            ram: vec![0; 16 * MIB].into_boxed_slice(),
+            vram: vec![0; 8 * MIB].into_boxed_slice(),
+            sound: crate::sound::Sound::default(),
+            cdda: [0; 1176],
+            cdda_pos: 1176,
+            queues: [0; 64],
+            ocr: vec![0; 8192].into_boxed_slice(),
+            caches: cache::Caches::default(),
+            mmu: Mmu::default(),
+            chip: OnChip::default(),
+            holly: Holly::default(),
+            pvr: crate::pvr::Pvr::default(),
+            drive: crate::gdrom::Drive::default(),
+            maple: crate::maple::Maple::default(),
+            maple_delay: 0,
+            maple_wait: false,
+        }
+    }
+
+    pub(crate) fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+    pub(crate) fn vram(&self) -> &[u8] {
+        &self.vram
+    }
+
+    fn update_sound_irq(&mut self) {
+        let external = self.holly.reg(0x6904) & !2;
+        self.holly
+            .set(0x6904, external | (u32::from(self.sound.irq()) << 1));
+    }
+
+    fn update_drive_irq(&mut self) {
+        let external = self.holly.reg(0x6904) & !1;
+        self.holly
+            .set(0x6904, external | u32::from(self.drive.command_irq()));
+    }
+
+    pub(crate) fn advance(&mut self, cycles: u32) {
+        if self.drive.advance(cycles, &mut self.ram) {
+            self.holly.raise(1 << 14);
+        }
+        self.update_drive_irq();
+        self.sound.advance(cycles, || {
+            if self.cdda_pos == self.cdda.len() {
+                self.drive.cdda_sector(&mut self.cdda);
+                self.cdda_pos = 0;
+            }
+            let i = self.cdda_pos;
+            self.cdda_pos += 2;
+            [self.cdda[i], self.cdda[i + 1]]
+        });
+        self.update_sound_irq();
+        self.chip.advance(cycles);
+        self.advance_maple(cycles);
+        self.holly.advance(cycles);
+        let edges = self.pvr.advance(cycles, &mut self.vram);
+        if edges & 16 != 0 {
+            self.maple_vblank();
+        }
+        self.holly.raise(edges);
+    }
+
+    pub(crate) fn scanout(&self) -> crate::pvr::Scanout {
+        self.pvr.scanout(&self.vram)
+    }
+
+    fn video_offset(&self, addr: u32) -> (usize, bool) {
+        let banked = match addr >> 24 {
+            0x11 => self.holly.reg(0x6884) != 0,
+            0x13 => self.holly.reg(0x6888) != 0,
+            _ => addr & 0x0100_0000 != 0,
+        };
+        let off = addr as usize & 0x7f_ffff;
+        // The narrow bus selects a bank with bit 22; the wide bus stripes
+        // consecutive longwords across banks instead.
+        let index = if banked {
+            ((off & 0x3f_fffc) << 1) | ((off >> 20) & 4) | (off & 3)
+        } else {
+            off
+        };
+        (index, banked)
+    }
+
+    // Physical transfers are at most one longword; DMA bypasses the CPU's
+    // address translation, but not the device's own bus-width rules.
+    fn load(&mut self, addr: u32, size: usize) -> u32 {
+        let off = addr as usize;
+        match addr >> 24 {
+            0x0c..=0x0f => get(&self.ram, off & 0xff_ffff, size),
+            0x04..=0x07 | 0x11 | 0x13 => get(&self.vram, self.video_offset(addr).0, size),
+            0x00 | 0x02 => match addr & 0xff_ffff {
+                0..=0x1f_ffff if addr < 0x20_0000 => get(&self.boot, off, size),
+                0x20_0000..=0x21_ffff if addr < 0x22_0000 => self.flash.read(off & 0x1ffff, size),
+                0x5f7018 | 0x5f7080..=0x5f709f | 0x5f7404..=0x5f741b | 0x5f74f4..=0x5f74fb => {
+                    let data = self.drive.read(addr, size);
+                    self.update_drive_irq();
+                    data
+                }
+                0x5f6800..=0x5f7cff => self.holly.read(addr & 0xffff),
+                0x5f8000..=0x5f9fff if size == 4 => self.pvr.read(addr),
+                0x700000..=0x707fff => self.sound.read(addr, size),
+                0x710000..=0x71000b => self.holly.read_rtc(addr & 15),
+                0x800000..=0xffffff => get(&self.sound.wave, off & 0x1f_ffff, size),
+                _ => 0,
+            },
+            0x7c..=0x7f if self.mmu.ocr_enabled() => {
+                get(&self.ocr, self.mmu.ocr_offset(addr), size)
+            }
+            0xe0..=0xe3 => get(&self.queues, off & 63, size),
+            0xf0 | 0xf1 | 0xf4 | 0xf5 => self.caches.array(addr),
+            0xf2 | 0xf3 | 0xf6 | 0xf7 => self.mmu.array(addr),
+            0xff if addr < 0xff01_0000 => self.mmu.read(addr & 0xffff),
+            0xff => self.chip.read(addr),
+            _ => 0,
+        }
+    }
+
+    fn store(&mut self, addr: u32, size: usize, value: u32) {
+        let off = addr as usize;
+        match addr >> 24 {
+            0x0c..=0x0f => put(&mut self.ram, off & 0xff_ffff, size, value),
+            0x04..=0x07 | 0x11 | 0x13 => {
+                let (index, banked) = self.video_offset(addr);
+                if !banked || size > 1 {
+                    put(&mut self.vram, index, size, value);
+                }
+            }
+            0x00 | 0x02 => match addr & 0xff_ffff {
+                0x20_0000..=0x21_ffff if addr < 0x22_0000 => {
+                    self.flash.write(off & 0x1ffff, value as u8)
+                }
+                0x5f6c00..=0x5f6cff => self.write_maple(addr & 0xffff, value),
+                0x5f7018 | 0x5f7080..=0x5f709f | 0x5f7404..=0x5f741b | 0x5f74f4..=0x5f74fb => {
+                    self.drive.write(addr, size, value);
+                    self.update_drive_irq();
+                }
+                0x5f6800..=0x5f7cff => self.write_system(addr & 0xffff, value),
+                0x5f8000..=0x5f9fff if size == 4 => self.pvr.write(addr, value, &mut self.vram),
+                0x700000..=0x707fff => {
+                    self.sound.write(addr, size, value);
+                    self.update_sound_irq();
+                }
+                0x710000..=0x71000b => self.holly.write_rtc(addr & 15, value),
+                0x800000..=0xffffff => put(&mut self.sound.wave, off & 0x1f_ffff, size, value),
+                _ => (),
+            },
+            0x7c..=0x7f if self.mmu.ocr_enabled() => {
+                put(&mut self.ocr, self.mmu.ocr_offset(addr), size, value)
+            }
+            0xe0..=0xe3 => put(&mut self.queues, off & 63, size, value),
+            0xf2 | 0xf3 | 0xf6 | 0xf7 => self.mmu.write_array(addr, value),
+            0xff if addr < 0xff01_0000 => {
+                if addr == 0xff00_001c {
+                    self.caches.invalidate(value);
+                }
+                self.mmu.write(addr & 0xffff, value);
+            }
+            0xff if addr >> 16 == 0xffa0 => self.write_dmac(addr & 0xffff, value),
+            0xff => self.chip.write(addr, value),
+            _ => (),
+        }
+    }
+
+    fn read(&mut self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
+        let mapped = self.mmu.translate(addr, size, access)?;
+        Ok(self.read_mapped(addr, size, access, mapped))
+    }
+    fn read_mapped(
+        &mut self,
+        addr: u32,
+        size: usize,
+        access: Access,
+        (phys, policy): (u32, u32),
+    ) -> u32 {
+        if let Some(index) = self.caches.index(self.mmu.ccr(), addr, policy, access) {
+            self.fill(index, phys);
+            return self.caches.read(index, phys, size);
+        }
+        self.load(phys, size)
+    }
+    fn write(&mut self, addr: u32, size: usize, value: u32) -> Result<(), Fault> {
+        let mapped = self.mmu.translate(addr, size, Access::Write)?;
+        self.write_mapped(addr, size, value, mapped)
+    }
+    fn write_mapped(
+        &mut self,
+        addr: u32,
+        size: usize,
+        value: u32,
+        (phys, policy): (u32, u32),
+    ) -> Result<(), Fault> {
+        if matches!(phys >> 24, 0xf0 | 0xf1 | 0xf4 | 0xf5) {
+            return self.write_cache_array(phys, value);
+        }
+        let ccr = self.mmu.ccr();
+        if let Some(index) = self.caches.index(ccr, addr, policy, Access::Write) {
+            let copy_back = policy & 1 == 0
+                && if addr >> 29 == 4 {
+                    ccr & 4 != 0
+                } else {
+                    ccr & 2 == 0
+                };
+            if copy_back {
+                self.fill(index, phys);
+                self.caches.write(index, phys, size, value, true);
+                return Ok(());
+            }
+            if self.caches.hit(index, phys) {
+                self.caches.write(index, phys, size, value, false);
+            }
+        }
+        self.store(phys, size, value);
+        Ok(())
+    }
+}
+
+fn get(mem: &[u8], i: usize, size: usize) -> u32 {
+    match size {
+        1 => u32::from(mem[i]),
+        2 => u32::from(u16::from_le_bytes([mem[i], mem[i + 1]])),
+        _ => u32::from_le_bytes([mem[i], mem[i + 1], mem[i + 2], mem[i + 3]]),
+    }
+}
+fn put(mem: &mut [u8], i: usize, size: usize, value: u32) {
+    mem[i..i + size].copy_from_slice(&value.to_le_bytes()[..size]);
+}
+
+impl Bus for Board {
+    fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
+        Ok(self.read(addr, 1, Access::Read)? as u8)
+    }
+    fn read16(&mut self, addr: u32) -> Result<u16, Fault> {
+        Ok(self.read(addr, 2, Access::Read)? as u16)
+    }
+    fn read32(&mut self, addr: u32) -> Result<u32, Fault> {
+        self.read(addr, 4, Access::Read)
+    }
+    // An SH-4 doubleword performs one translation, followed by two bus
+    // beats. Check each beat against its own cache line and device bank.
+    fn read64(&mut self, addr: u32) -> Result<u64, Fault> {
+        let (phys, policy) = self.mmu.translate(addr, 4, Access::Read)?;
+        let lo = self.read_mapped(addr, 4, Access::Read, (phys, policy));
+        let hi = self.read_mapped(
+            addr.wrapping_add(4),
+            4,
+            Access::Read,
+            (phys.wrapping_add(4), policy),
+        );
+        Ok(u64::from(lo) | (u64::from(hi) << 32))
+    }
+    fn write64(&mut self, addr: u32, value: u64) -> Result<(), Fault> {
+        let (phys, policy) = self.mmu.translate(addr, 4, Access::Write)?;
+        self.write_mapped(addr, 4, value as u32, (phys, policy))?;
+        self.write_mapped(
+            addr.wrapping_add(4),
+            4,
+            (value >> 32) as u32,
+            (phys.wrapping_add(4), policy),
+        )
+    }
+    fn write8(&mut self, addr: u32, value: u8) -> Result<(), Fault> {
+        self.write(addr, 1, value.into())
+    }
+    fn write16(&mut self, addr: u32, value: u16) -> Result<(), Fault> {
+        self.write(addr, 2, value.into())
+    }
+    fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        self.write(addr, 4, value)
+    }
+    fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
+        Ok(self.read(addr, 2, Access::Fetch)? as u16)
+    }
+    fn bios(&mut self, cpu: &mut crate::sh4::Cpu) -> Result<(), Fault> {
+        self.dispatch_bios(cpu)
+    }
+    fn gd_start(&mut self, value: u32) -> Result<(), Fault> {
+        self.drive.latch_start(value);
+        Ok(())
+    }
+    fn status(&mut self, sr: u32) {
+        self.mmu.privileged = sr & (1 << 30) != 0;
+    }
+    fn event(&mut self, offset: u32, value: u32) {
+        self.mmu.write(offset, value);
+    }
+    fn interrupt(&self) -> Option<(u8, u32)> {
+        self.chip.interrupt(self.holly.interrupt())
+    }
+    fn cache(&mut self, op: u16, addr: u32) -> Result<(), Fault> {
+        match op & 0xf0ff {
+            0x38 if op == 0x38 => self.mmu.ldtlb()?,
+            0x83 if addr >> 26 == 0x38 => {
+                let (dst, _) = self.mmu.translate(addr & !31, 4, Access::Flush)?;
+                if matches!(dst >> 24, 0x10 | 0x12) {
+                    let i = (addr & 32) as usize;
+                    self.holly
+                        .raise(self.pvr.ta(dst, &self.queues[i..i + 32], &mut self.vram));
+                    return Ok(());
+                }
+                for offset in (0..32).step_by(4) {
+                    let word = get(&self.queues, ((addr & 32) + offset) as usize, 4);
+                    self.store(dst + offset, 4, word);
+                }
+            }
+            0x83 => self.prefetch(addr),
+            0x93 | 0xa3 | 0xb3 => self.maintain(op as u8, addr)?,
+            _ => return Err(Fault::Illegal),
+        }
+        Ok(())
+    }
+}

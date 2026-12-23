@@ -1,0 +1,209 @@
+use super::{Attr, BTreeMap, Material, Parser, Pass, Ta, Triangle, Vertex};
+use crate::pvr::state::{load_vec, save_vec};
+use crate::snapshot::{Field, invalid, record};
+use retroflux_state::{Reader, Result, Writer};
+
+fn valid_clip([x, y, u, v]: [u32; 4]) -> bool {
+    x < 64 && y < 32 && u < 64 && v < 32
+}
+
+// Coordinates and UVs are raw guest floats, including possible NaN payloads.
+// Colors, unlike coordinates, have already been saturated by the parser.
+record!(Attr { uv, color, offset }
+    check |a| a.color.iter().chain(&a.offset).all(|v| (0.0..=1.0).contains(v)) => invalid("TA color"));
+record!(Vertex { x, y, z, attr });
+record!(Material { pcw, isp, tsp, tcw, list, clip }
+    check |m| m.list <= 4 && matches!(m.pcw >> 29, 4 | 5) && valid_clip(m.clip) => invalid("TA material"));
+record!(Triangle { m, v });
+record!(Ta { contexts, current, pass, parser }
+    check |ta| ta.pass < (u32::MAX / 24) as usize && (ta.current.is_some() || (ta.contexts.is_empty() && ta.pass == 0))
+    => invalid("TA context"));
+
+// Bound snapshot metadata to one context per 32-byte block of VRAM.
+const MAX_CONTEXTS: usize = (8 << 20) / 32;
+impl Field for BTreeMap<u32, Pass> {
+    fn size(&self) -> usize {
+        4 + self.values().map(|p| 4 + p.size()).sum::<usize>()
+    }
+
+    fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        if self.len() > MAX_CONTEXTS {
+            return Err(invalid("TA context count"));
+        }
+        w.write(&(self.len() as u32))?;
+        for (key, pass) in self {
+            key.save(w)?;
+            pass.save(w)?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let count = r.read::<u32>()? as usize;
+        if count > MAX_CONTEXTS {
+            return Err(invalid("TA context count"));
+        }
+        self.clear();
+        for _ in 0..count {
+            let key = r.read::<u32>()?;
+            if self.last_key_value().is_some_and(|(&last, _)| last >= key) {
+                return Err(invalid("TA context order"));
+            }
+            let mut pass = Pass::default();
+            pass.load(r)?;
+            self.insert(key, pass);
+        }
+        Ok(())
+    }
+}
+
+impl Field for Pass {
+    fn size(&self) -> usize {
+        self.bytes.size()
+            + self.autosort.size()
+            + self.keep_z.size()
+            + self.shared.size()
+            + 4
+            + self.triangles.len() * Triangle::default().size()
+    }
+
+    fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        let Self {
+            bytes,
+            autosort,
+            keep_z,
+            shared,
+            triangles,
+        } = self;
+        bytes.save(w)?;
+        autosort.save(w)?;
+        keep_z.save(w)?;
+        shared.save(w)?;
+        save_vec(triangles, w)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.bytes.load(r)?;
+        self.autosort.load(r)?;
+        self.keep_z.load(r)?;
+        self.shared.load(r)?;
+        if self.bytes > 8 << 20 {
+            return Err(invalid("TA pass bytes"));
+        }
+        // Each 32-byte vertex can emit one triangle; 64-byte sprites emit two.
+        load_vec(&mut self.triangles, 0..=self.bytes / 32, r)
+    }
+}
+
+impl Field for Parser {
+    fn size(&self) -> usize {
+        self.list.size()
+            + self.header.size()
+            + self.face.size()
+            + self.odd.size()
+            + self.clip.size()
+            + 4
+            + self.partial.len()
+            + 4
+            + Vertex::slice_size(&self.strip)
+    }
+
+    fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        let Self {
+            list,
+            header,
+            face,
+            odd,
+            clip,
+            partial,
+            strip,
+        } = self;
+        list.save(w)?;
+        header.save(w)?;
+        face.save(w)?;
+        odd.save(w)?;
+        clip.save(w)?;
+        save_vec(partial, w)?;
+        save_vec(strip, w)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.list.load(r)?;
+        self.header.load(r)?;
+        self.face.load(r)?;
+        self.odd.load(r)?;
+        self.clip.load(r)?;
+        load_vec(&mut self.partial, 0..=63, r)?;
+        load_vec(&mut self.strip, 0..=2, r)?;
+        if !valid_clip(self.clip)
+            || self.list.is_some_and(|n| n > 7)
+            || self.header.map(|m| m.list) != self.list.filter(|&n| n <= 4)
+            || (!self.strip.is_empty()
+                && !self
+                    .header
+                    .is_some_and(|m| m.list & 1 == 0 && m.pcw >> 29 == 4))
+        {
+            return Err(invalid("TA strip"));
+        }
+        if self.partial.len() >= 32
+            && let Some(&word) = self.partial.first_chunk()
+            && !self.needs_more(u32::from_le_bytes(word))
+        {
+            return Err(invalid("TA packet length"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(value: &impl Field) -> Vec<u8> {
+        let mut bytes = vec![0; value.size()];
+        let mut writer = Writer::new(&mut bytes[..]);
+        value.save(&mut writer).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    #[test]
+    fn rejects_duplicate_or_oversized_contexts() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        for _ in 0..2 {
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(encode(&Pass::default()));
+        }
+        let mut contexts = BTreeMap::<u32, Pass>::new();
+        assert!(contexts.load(&mut Reader::new(&bytes[..])).is_err());
+        assert!(
+            contexts
+                .load(&mut Reader::new(&u32::MAX.to_le_bytes()[..]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_geometry_before_allocating_and_impossible_partial_packets() {
+        let mut bytes = encode(&Pass {
+            bytes: 8 << 20,
+            ..Pass::default()
+        });
+        let offset = bytes.len() - 4;
+        bytes[offset..].copy_from_slice(&(1u32 << 18).to_le_bytes());
+        let mut pass = Pass::default();
+        assert!(pass.load(&mut Reader::new(&bytes[..])).is_err());
+        assert_eq!(pass.triangles.capacity(), 0);
+        for len in [32, 64] {
+            let bytes = encode(&Parser {
+                partial: vec![0; len],
+                ..Parser::default()
+            });
+            assert!(
+                Parser::default()
+                    .load(&mut Reader::new(&bytes[..]))
+                    .is_err()
+            );
+        }
+    }
+}

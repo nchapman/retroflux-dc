@@ -1,0 +1,56 @@
+# SH-4 encoding and issue timing
+
+The test-only `timing::defined` answers whether Flycast installs an opcode
+handler, **not** whether an instruction is legal in a particular CPU mode or
+delay slot. The pinned table has 213 entries covering 59,051 words (including
+`0000` as a NOP and `085b` as the REIOS trap); 6,485 words are unassigned.
+This checks encoding coverage independently of the Rust decoder, not operand
+selection or execution semantics.
+
+From the repository root with the pinned commit in `.retroflux/upstream`:
+
+```sh
+python3 tools/sh4/timing.py          # regenerate
+python3 tools/sh4/timing.py --check  # compare against the checked-in table
+```
+
+The script uses `git show` at the full revision, not the local working tree.
+It expands the masks and combines issue cost, unit and the memory classification
+of each exception type. The generated numeric observations deduplicate 64-word
+pages: 1,024 page indices, 25 distinct pages, and 19 classes including the
+missing descriptor. Unit numbers in order are CO, MT, EX, BR, LS, FE. Normal
+builds and tests require neither Flycast nor the generator.
+
+## Charging contract
+
+`Timing::default()` starts a new accounting interval. Retain the state between
+instructions and across checkpoints. `charge` models `countCycles` with ratio
+one, non-strict rules and MMU off. Control-unit instructions cannot pair;
+otherwise different units or two MT operations can share one issue slot.
+The second instruction then pays no issue cost. The first three memory-class
+operations per interval each add two cycles, even when paired. This class is
+not simply a count of bus transactions (for example, it includes LDTLB).
+
+These are normalized issue costs, not elapsed hardware cycles. In particular:
+
+- Flycast's non-strict interpreter multiplies by eight; strict builds use one
+  but omit the memory surcharge. Its dynamic decoder uses ratio one and resets
+  accounting per block, whereas interpreter resets are CPU resets. `charge`
+  does not infer block boundaries or reset at a branch or scheduler tick.
+- The interpreter charges on successful return from an instruction handler,
+  so a nested delay slot is charged **before** its branch. Faults, exception
+  pipeline drain, cache and external access costs are separate. A missing
+  descriptor's zero issue cost is not permission to execute a reserved word.
+- This does not model the MMU-on surcharge, data dependencies, latency stalls,
+  dynamic recompiler transformations or device scheduling.
+
+## Source and notices
+
+[Flycast 6c97987589022eb883dcdc02c02ed69f1c44d247](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),
+flyinghead and contributors, derived from Reicast; the repository `LICENSE`
+contains GNU GPL version 2. `core/hw/sh4/sh4_cycles.cpp` and `sh4_cycles.h`
+carry **Copyright 2023 flyinghead**, GPL-2.0-or-later, without warranty.
+`sh4_opcode_list.cpp`, `sh4_opcode_list.h`, `sh4_interpreter.h`,
+`interpr/sh4_interpreter.cpp`, `dyna/decoder.cpp` under `core/hw/sh4/` and
+`core/reios/reios.h` have no separate license notice. The generated table
+contains numeric observations, not upstream handlers or disassembly text.

@@ -1,0 +1,553 @@
+use super::*;
+
+const RAM: u32 = 0x8c00_0000;
+const CCN: u32 = 0xff00_0000;
+const DMA: u32 = 0xffa0_0000;
+const TMU: u32 = 0xffd8_0000;
+const SB: u32 = 0xa05f_0000;
+
+#[test]
+fn channel_two_and_store_queue_share_yuv_assembly() {
+    let mut b = Board::default();
+    b.write32(SB + 0x814c, 0).unwrap();
+    b.write32(DMA + 0x20, RAM).unwrap();
+    b.write32(DMA + 0x40, 0x8201).unwrap();
+    b.write32(SB + 0x6800, 0x10800000).unwrap();
+    b.write32(SB + 0x6804, 352).unwrap();
+    b.write32(SB + 0x6808, 1).unwrap();
+    assert_eq!(b.read32(SB + 0x8150).unwrap(), 0);
+    b.write32(CCN + 0x38, 16).unwrap();
+    b.cache(0x0083, 0xe0800000).unwrap();
+    assert_eq!(b.read32(SB + 0x8150).unwrap(), 1);
+    assert_ne!(b.read32(SB + 0x6900).unwrap() & 64, 0);
+}
+
+#[test]
+fn gdrom_irq_follows_command_status_not_alternate_status() {
+    let mut b = Board::default();
+    b.write32(SB + 0x6924, 1).unwrap();
+    b.write8(SB + 0x709c, 0x90).unwrap();
+    assert_eq!(b.interrupt(), Some((4, 0x360)));
+    assert_eq!(b.read32(SB + 0x6904).unwrap(), 1);
+    let status = b.read8(SB + 0x7018).unwrap();
+    assert_eq!(b.interrupt(), Some((4, 0x360)));
+    assert_eq!(b.read8(SB + 0x709c).unwrap(), status);
+    assert_eq!(b.interrupt(), None);
+    b.write32(SB + 0x7404, RAM + 63).unwrap();
+    assert_eq!(b.read32(SB + 0x7404).unwrap(), 0x0c00_0020);
+}
+
+#[test]
+fn aica_timer_and_gdrom_command_share_external_interrupt_lines() {
+    let mut b = Board::default();
+    b.write32(SB + 0x6924, 3).unwrap();
+    b.write8(SB + 0x709c, 0x90).unwrap();
+    b.write16(0xa07028b4, 64).unwrap();
+    b.write16(0xa0702890, 255).unwrap();
+    b.advance(4534);
+    assert_eq!(b.read32(SB + 0x6904).unwrap(), 1);
+    b.advance(1);
+    assert_eq!(b.read32(SB + 0x6904).unwrap(), 3);
+    b.read8(SB + 0x709c).unwrap();
+    assert_eq!(b.read32(SB + 0x6904).unwrap(), 2);
+    b.write16(0xa07028bc, 64).unwrap();
+    assert_eq!(b.interrupt(), None);
+}
+
+#[test]
+fn retail_power_on_has_valid_us_factory_and_partition_records() {
+    let mut b = Board::retail(crate::gdrom::Drive::default());
+    let mut read = |offset: u32, n: u32| {
+        (0..n)
+            .map(|i| b.read8(0xa0200000 + offset + i).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for offset in [0x1a000, 0x1a0a0] {
+        assert_eq!(read(offset, 16), b"00110Dreamcast  ");
+        let id = read(offset + 0x56, 10);
+        let check = id[2..8].iter().copied().fold(0u8, u8::wrapping_add);
+        assert_eq!(id[..2], [!check, check]);
+        assert_eq!(id[9], 0xfe);
+    }
+    for (offset, part) in [(0, 4), (0x10000, 3), (0x1c000, 2)] {
+        assert_eq!(read(offset, 16), b"KATANA_FLASH____");
+        assert_eq!(read(offset + 16, 2), [part, 0]);
+    }
+    let settings = read(0x1c040, 64);
+    assert_eq!(&settings[..10], &[5, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
+    assert_eq!(read(0x1ffc0, 1)[0] & 128, 0);
+}
+
+fn maple_poll() -> Board {
+    let mut b = Board::default();
+    for (i, word) in [0x80000001, RAM + 64, 0x01002009, 0x01000000]
+        .into_iter()
+        .enumerate()
+    {
+        b.write32(RAM + i as u32 * 4, word).unwrap();
+    }
+    b.write32(SB + 0x6c04, RAM).unwrap();
+    b.write32(SB + 0x6c14, 1).unwrap();
+    b.write32(SB + 0x6930, 1 << 12).unwrap();
+    b
+}
+
+#[test]
+fn maple_reply_and_irq_arrive_together_unless_disabled() {
+    let mut b = maple_poll();
+    b.write32(SB + 0x6c18, 1).unwrap();
+    b.advance(11 * 800 + 19 * CLOCK / 92_500 - 1);
+    assert_eq!(b.read32(SB + 0x6c18).unwrap(), 1);
+    assert_eq!(b.interrupt(), None);
+    assert_eq!(b.read32(RAM + 64).unwrap(), 0);
+    let mut aborted = b.clone();
+    aborted.write32(SB + 0x6c14, 0).unwrap();
+    aborted.advance(1);
+    assert_eq!(aborted.read32(RAM + 64).unwrap(), 0);
+    assert_eq!(aborted.interrupt(), None);
+    b.advance(1);
+    assert_eq!(b.read32(RAM + 64).unwrap(), 0x03210008);
+    assert_eq!(b.read32(SB + 0x6c18).unwrap(), 0);
+    assert_eq!(b.interrupt(), Some((6, 0x320)));
+}
+
+#[test]
+fn maple_hardware_trigger_requires_manual_rearm_even_with_sticky_scan_irq() {
+    let mut b = maple_poll();
+    b.write32(SB + 0x6c10, 1).unwrap();
+    b.write32(SB + 0x6c80, 1 << 12).unwrap();
+    for expected in [1, 0, 1] {
+        if expected == 1 {
+            b.write32(SB + 0x6c88, 1).unwrap();
+        }
+        b.advance(12711 * 21);
+        assert_eq!(b.read32(SB + 0x6c18).unwrap(), expected);
+        b.advance(12711 * (263 - 21));
+        assert_eq!(b.read32(SB + 0x6c18).unwrap(), 0);
+    }
+}
+
+#[test]
+fn aliases_and_little_endian_lanes() {
+    let mut b = Board::default();
+    b.write64(RAM + 4, 0x76543210_fedcba98).unwrap();
+    assert_eq!(b.read16(0xaf00_0006).unwrap(), 0xfedc);
+    assert_eq!(b.fetch(0x0d00_0004).unwrap(), 0xba98);
+    assert_eq!(&b.ram()[8..12], &[16, 50, 84, 118]);
+    b.write32(0xa0e0_0004, 0xdeadbeef).unwrap();
+    assert_eq!(b.read32(0x0280_0004).unwrap(), 0xdeadbeef);
+    assert!(matches!(b.write16(RAM + 1, 1), Err(Fault::Write)));
+    assert_eq!(b.read32(CCN + 12).unwrap(), RAM + 1);
+    assert!(matches!(b.fetch(1), Err(Fault::Read)));
+    b.status(0);
+    assert!(matches!(b.read32(RAM), Err(Fault::Read)));
+}
+
+#[test]
+fn interleaved_framebuffer_paths() {
+    let mut b = Board::default();
+    b.write64(0xa500_0000, 0x99887766_55443322).unwrap();
+    b.write32(0x0740_0000, 0xaabbccdd).unwrap();
+    b.write8(0x0500_0004, 1).unwrap();
+    assert_eq!(b.read64(0x0680_0000).unwrap(), 0xaabbccdd_55443322);
+    assert_eq!(b.vram()[8], 0x66);
+    b.write32(SB + 0x6888, 1).unwrap();
+    assert_eq!(b.read32(0xb300_0004).unwrap(), 0x99887766);
+}
+
+#[test]
+fn queue_select_and_writeback_are_independent() {
+    let mut b = Board::default();
+    b.write32(CCN + 0x38, 12).unwrap();
+    b.write32(CCN + 0x3c, 4).unwrap();
+    for i in 0..16 {
+        b.write32(0xe000_0000 + i * 4, i + 1).unwrap();
+    }
+    assert_eq!(b.read32(RAM).unwrap(), 0);
+    b.cache(0x0283, 0xe000_013c).unwrap();
+    assert_eq!(b.read32(0x0400_013c).unwrap(), 16);
+    b.cache(0x0083, 0xe000_0100).unwrap();
+    assert_eq!(b.read32(RAM + 0x11c).unwrap(), 8);
+}
+
+#[test]
+fn translation_hits_misses_permissions_and_invalidation() {
+    let mut b = Board::default();
+    b.write16(RAM + 6, 0x1234).unwrap();
+    b.write32(CCN, 0x4005).unwrap();
+    b.write32(CCN + 4, 0x0c00_0130).unwrap();
+    b.cache(0x38, 0).unwrap();
+    b.write32(CCN + 16, 1).unwrap();
+    assert_eq!(b.fetch(0x4006).unwrap(), 0x1234);
+    assert!(matches!(b.write32(0x4004, 1), Err(Fault::InitialWrite)));
+    b.write32(0xf600_0080, 0x4305).unwrap();
+    b.write32(0x4004, 1).unwrap();
+    assert_eq!(b.read32(RAM + 4).unwrap(), 1);
+    b.status(0);
+    assert!(matches!(b.read8(0x4000), Err(Fault::ProtectionRead)));
+    b.status(1 << 30);
+    b.write32(CCN, 6).unwrap();
+    assert!(matches!(b.read8(0x4000), Err(Fault::TlbRead)));
+    assert_eq!(b.read32(CCN).unwrap(), 0x4006);
+    b.write32(CCN + 16, 5).unwrap();
+    b.write32(CCN, 5).unwrap();
+    assert!(matches!(b.fetch(0x4000), Err(Fault::TlbRead)));
+}
+
+#[test]
+fn timer_underflow_priority_clear_and_checkpoint() {
+    let mut b = Board::default();
+    b.write16(0xffd0_0004, 0x5600).unwrap();
+    for ch in [0, 12] {
+        b.write32(TMU + 8 + ch, 3).unwrap();
+        b.write32(TMU + 12 + ch, 1).unwrap();
+        b.write16(TMU + 16 + ch, 32).unwrap();
+    }
+    b.write8(TMU + 4, 3).unwrap();
+    b.advance(31);
+    assert_eq!(b.interrupt(), None);
+    let mut c = b.clone();
+    b.advance(1);
+    assert_eq!(b.interrupt(), Some((6, 0x420)));
+    b.write16(TMU + 28, 32).unwrap();
+    assert_eq!(b.interrupt(), Some((5, 0x400)));
+    c.advance(1);
+    assert_eq!(c.read32(TMU + 12).unwrap(), 2);
+    assert_eq!(c.read32(TMU + 12).unwrap(), b.read32(TMU + 12).unwrap());
+    assert_eq!(c.interrupt(), Some((6, 0x420)));
+}
+
+#[test]
+fn manual_dma_order_and_acknowledgement() {
+    let mut b = Board::default();
+    b.write32(RAM, 1234).unwrap();
+    b.write32(DMA, RAM).unwrap();
+    b.write32(DMA + 4, RAM + 4).unwrap();
+    b.write32(DMA + 8, 3).unwrap();
+    b.write16(0xffd0_000c, 0x900).unwrap();
+    b.write32(DMA + 0x40, 1).unwrap();
+    b.write32(DMA + 12, 0x5435).unwrap();
+    assert_eq!(b.read32(RAM + 12).unwrap(), 1234);
+    assert_eq!(b.read32(DMA + 4).unwrap(), RAM + 16);
+    assert_eq!(b.read32(DMA + 8).unwrap(), 0);
+    assert_eq!(b.interrupt(), Some((9, 0x640)));
+    b.write32(DMA + 12, 0).unwrap();
+    assert_eq!(b.interrupt(), Some((9, 0x640)));
+    b.write32(DMA + 12, 1).unwrap();
+    assert_eq!(b.interrupt(), None);
+}
+
+#[test]
+fn texture_dma_and_holly_masking() {
+    let mut b = Board::default();
+    b.write32(RAM + 28, 123).unwrap();
+    b.write32(DMA + 0x20, RAM).unwrap();
+    b.write32(DMA + 0x40, 0x8201).unwrap();
+    b.write32(SB + 0x6800, 0x1100_0100).unwrap();
+    b.write32(SB + 0x6804, 32).unwrap();
+    b.write32(SB + 0x6808, 1).unwrap();
+    assert_eq!(b.read32(0x0400_011c).unwrap(), 123);
+    assert_eq!(b.read32(SB + 0x6804).unwrap(), 0);
+    assert_eq!(b.interrupt(), None);
+    b.write32(SB + 0x6930, 1 << 19).unwrap();
+    assert_eq!(b.interrupt(), Some((6, 0x320)));
+    b.write32(SB + 0x6900, 1 << 19).unwrap();
+    assert_eq!(b.interrupt(), None);
+}
+
+#[test]
+fn sound_dma_completion_deadline() {
+    let mut b = Board::default();
+    b.write32(RAM, 456).unwrap();
+    for (offset, value) in [(0, 0x00800000), (4, RAM), (8, 0x80000100), (20, 1), (24, 1)] {
+        b.write32(SB + 0x7800 + offset, value).unwrap();
+    }
+    b.write32(SB + 0x6910, 1 << 15).unwrap();
+    assert_eq!(b.read32(0x00800000).unwrap(), 456);
+    b.advance(1024);
+    assert_eq!(b.interrupt(), None);
+    b.advance(1);
+    assert_eq!(b.interrupt(), Some((2, 0x3a0)));
+    assert_eq!(b.read32(SB + 0x7814).unwrap(), 0);
+}
+
+#[test]
+fn flash_requires_unlock_and_only_programs_zeroes() {
+    let mut b = Board::default();
+    let base = 0xa020_0000;
+    b.write8(base, 0).unwrap();
+    assert_eq!(b.read8(base).unwrap(), 255);
+    for (offset, byte) in [(0, 0xa5), (0, 0x3f), (0x1a000, 0)] {
+        for (a, v) in [
+            (0x5555, 0xaa),
+            (0x2aaa, 0x55),
+            (0x5555, 0xa0),
+            (offset, byte),
+        ] {
+            b.write8(base + a, v).unwrap();
+        }
+    }
+    assert_eq!(b.read8(base).unwrap(), 0x25);
+    assert_eq!(b.read8(base + 0x1a000).unwrap(), 255);
+    b.write32(0xa000_0000, 123).unwrap();
+    assert_eq!(b.read32(0xa000_0000).unwrap(), 0);
+}
+
+#[test]
+fn rtc_write_gate_and_rollover() {
+    let mut b = Board::default();
+    let rtc = 0xa071_0000;
+    for (o, v) in [(8, 1), (4, 65535), (0, 3), (4, 0)] {
+        b.write16(rtc + o, v).unwrap();
+    }
+    b.advance(199_999_999);
+    assert_eq!(b.read16(rtc + 4).unwrap(), 65535);
+    b.advance(1);
+    assert_eq!(b.read16(rtc).unwrap(), 4);
+}
+
+#[test]
+fn writeback_invalidation_and_split_instruction_cache() {
+    let mut b = Board::default();
+    let uncached = 0xac00_0000;
+    b.write32(uncached, 0x0009).unwrap();
+    b.write32(CCN + 0x1c, 0x105).unwrap();
+    assert_eq!(b.fetch(RAM).unwrap(), 9);
+    b.write32(RAM, 0xe011).unwrap();
+    assert_eq!(b.read32(uncached).unwrap(), 9);
+    assert_eq!(b.read32(0xf400_0000).unwrap(), 0x0c00_0003);
+    b.cache(0x01b3, RAM).unwrap();
+    assert_eq!(b.read32(uncached).unwrap(), 0xe011);
+    assert_eq!(b.fetch(RAM).unwrap(), 9);
+    b.write32(CCN + 0x1c, 0x905).unwrap();
+    assert_eq!(b.fetch(RAM).unwrap(), 0xe011);
+    b.write8(RAM, 77).unwrap();
+    b.cache(0x0093, RAM).unwrap();
+    assert_eq!(b.read8(RAM).unwrap(), 0x11);
+    b.write16(RAM, 0xbeef).unwrap();
+    b.cache(0x00a3, RAM).unwrap();
+    assert_eq!(b.read16(uncached).unwrap(), 0xbeef);
+    assert_eq!(b.read32(0xf400_0000).unwrap() & 3, 0);
+}
+
+#[test]
+fn eviction_and_prefetch_observe_bus_aliases() {
+    let mut b = Board::default();
+    b.write32(CCN + 0x1c, 5).unwrap();
+    b.write32(RAM, 10).unwrap();
+    b.cache(0x0083, RAM + 0x4000).unwrap();
+    assert_eq!(b.read32(0xac00_0000).unwrap(), 10);
+    b.write32(0xac00_4000, 20).unwrap();
+    assert_eq!(b.read32(RAM + 0x4000).unwrap(), 0);
+    b.write32(CCN + 0x1c, 9).unwrap();
+    assert_eq!(b.read32(RAM + 0x4000).unwrap(), 20);
+    b.write32(RAM + 0x4000, 30).unwrap();
+    assert_eq!(b.read32(0xac00_4000).unwrap(), 30);
+    assert_eq!(b.read32(0xf500_0000).unwrap(), 30);
+}
+
+#[test]
+fn on_chip_ram_banks_and_self_clearing_cache_bits() {
+    let mut b = Board::default();
+    b.write32(CCN + 0x1c, 0x828).unwrap();
+    assert_eq!(b.read32(CCN + 0x1c).unwrap(), 0x20);
+    b.write32(0x7c00_0000, 10).unwrap();
+    b.write32(0x7c00_2000, 11).unwrap();
+    b.write32(CCN + 0x1c, 0xa0).unwrap();
+    assert_eq!(b.read32(0x7c00_2000).unwrap(), 10);
+    assert_eq!(b.read32(0x7e00_0000).unwrap(), 11);
+}
+
+#[test]
+fn line_deadlines_mask_and_acknowledgement() {
+    let mut b = Board::default();
+    b.write32(SB + 0x80d8, 0x0003_0000).unwrap();
+    b.write32(SB + 0x80cc, 0x0002_0001).unwrap();
+    b.write32(SB + 0x6920, 8).unwrap();
+    b.advance(13);
+    assert_eq!(b.interrupt(), None);
+    b.advance(1);
+    assert_eq!(b.interrupt(), Some((4, 0x360)));
+    b.advance(14);
+    assert_eq!(b.read32(SB + 0x810c).unwrap() & 1023, 2);
+    assert_eq!(b.read32(SB + 0x6900).unwrap(), 24);
+    b.write32(SB + 0x6900, 8).unwrap();
+    assert_eq!(b.interrupt(), None);
+    assert_eq!(b.read32(SB + 0x6900).unwrap(), 16);
+}
+
+#[test]
+fn flash_identification_consumes_only_first_byte_of_wide_read() {
+    let mut b = Board::default();
+    let base = 0xa020_0000;
+    for (offset, expected) in [(0, 0xff04), (2, 0xff00), (0x1a002, 0xff01)] {
+        for (a, v) in [(0x5555, 0xaa), (0x2aaa, 0x55), (0x5555, 0x90)] {
+            b.write8(base + a, v).unwrap();
+        }
+        assert_eq!(b.read16(base + offset).unwrap(), expected);
+        assert_eq!(b.read16(base + offset).unwrap(), 0xffff);
+    }
+}
+
+#[test]
+fn tmu_counter_and_underflow_match_sampled_flycast_deadlines() {
+    // Pinned modules/tmu.cpp, explicit scheduler callbacks at the ticks below.
+    let mut b = Board::default();
+    b.write32(TMU + 8, 3).unwrap();
+    b.write32(TMU + 12, 1).unwrap();
+    b.write16(TMU + 16, 32).unwrap();
+    b.write8(TMU + 4, 1).unwrap();
+    let mut previous = 0;
+    for (tick, count) in [
+        (0, 1),
+        (15, 1),
+        (16, 0),
+        (31, 0),
+        (32, 2),
+        (47, 2),
+        (48, 1),
+        (64, 0),
+        (80, 2),
+        (448, 0),
+        (896, 0),
+    ] {
+        b.advance(tick - previous);
+        assert_eq!(b.read32(TMU + 12).unwrap(), count, "tick {tick}");
+        assert_eq!(
+            b.read16(TMU + 16).unwrap(),
+            if tick < 32 { 32 } else { 0x120 }
+        );
+        previous = tick;
+    }
+}
+
+#[test]
+fn equal_priority_timers_follow_interrupt_source_order() {
+    let mut b = Board::default();
+    b.write16(0xffd0_0004, 0x4440).unwrap();
+    for i in 0..3 {
+        b.write32(TMU + 12 + i * 12, 0).unwrap();
+        b.write16(TMU + 16 + i * 12, 32).unwrap();
+    }
+    b.write8(TMU + 4, 7).unwrap();
+    b.advance(16);
+    for i in (0..3).rev() {
+        assert_eq!(b.interrupt(), Some((4, 0x400 + 32 * i)));
+        b.write16(TMU + 16 + i * 12, 32).unwrap();
+    }
+    assert_eq!(b.interrupt(), None);
+}
+
+#[test]
+fn page_sizes_and_protected_store_queues() {
+    let mut b = Board::default();
+    for (size, mask) in [(0, 0x3ff), (0x10, 0xfff), (0x80, 0xffff), (0x90, 0xfffff)] {
+        b.write32(CCN + 16, 4).unwrap();
+        b.write32(CCN, 0x1000_0003).unwrap();
+        b.write32(CCN + 4, 0x0c00_0166 | size).unwrap();
+        b.cache(0x38, 0).unwrap();
+        b.write32(CCN + 16, 1).unwrap();
+        b.write8(0x1000_0000 + mask, 0xcc).unwrap();
+        assert_eq!(b.read8(RAM + mask).unwrap(), 0xcc);
+        assert_eq!(b.write8(0x1000_0001 + mask, 1), Err(Fault::TlbWrite));
+    }
+    b.write32(CCN + 16, 4).unwrap();
+    b.write32(CCN, 0xe000_0000).unwrap();
+    b.write32(CCN + 4, 0x0c00_0164).unwrap();
+    b.cache(0x38, 0).unwrap();
+    b.write32(CCN + 16, 1).unwrap();
+    b.status(0);
+    b.write32(0xe000_0020, 111).unwrap();
+    b.cache(0x0083, 0xe000_0020).unwrap();
+    b.status(1 << 30);
+    assert_eq!(b.read32(RAM + 32).unwrap(), 111);
+    b.write32(CCN + 16, 0x201).unwrap();
+    b.status(0);
+    assert_eq!(b.write32(0xe000_0020, 222), Err(Fault::Write));
+}
+
+#[test]
+fn invalid_dma_destination_latches_error_without_device_recursion() {
+    let mut b = Board::default();
+    b.write32(DMA, RAM).unwrap();
+    b.write32(DMA + 4, SB + 0x6808).unwrap();
+    b.write32(DMA + 8, 1).unwrap();
+    b.write16(0xffd0_000c, 0x700).unwrap();
+    b.write32(DMA + 0x40, 1).unwrap();
+    b.write32(DMA + 12, 0x5435).unwrap();
+    assert_eq!(b.read32(DMA + 8).unwrap(), 1);
+    assert_eq!(b.interrupt(), Some((7, 0x6c0)));
+    assert_eq!(b.read32(DMA + 0x40).unwrap(), 5);
+}
+
+#[test]
+fn unaligned_flash_read_faults_before_reaching_device() {
+    let mut b = Board::default();
+    assert_eq!(b.read32(0xa021ffff), Err(Fault::Read));
+    assert_eq!(b.read32(0xa021fffc), Ok(u32::MAX));
+}
+
+#[test]
+fn restore_rejects_unaligned_dma_registers_that_mmio_would_mask() {
+    use crate::snapshot::Field;
+    use retroflux_state::{Reader, Writer};
+    for reg in [0x6810, 0x6814, 0x7800, 0x7804, 0x7c00, 0x7c04] {
+        let mut h = Holly::default();
+        h.set(reg, 0x0cff_ffff);
+        let mut bytes = vec![0; h.size()];
+        h.save(&mut Writer::new(&mut bytes)).unwrap();
+        assert!(
+            Holly::default().load(&mut Reader::new(&bytes)).is_err(),
+            "{reg:x}"
+        );
+    }
+}
+
+#[test]
+fn sort_dma_walks_link_table_and_signals_list_end() {
+    let mut b = Board::default();
+    b.write32(SB + 0x8144, 1 << 31).unwrap();
+    b.write16(RAM, 4).unwrap();
+    b.write16(RAM + 2, 2).unwrap();
+    b.write32(RAM + 0x180, 0x8200_0000).unwrap();
+    b.write32(RAM + 0x198, 2).unwrap();
+    b.write32(RAM + 0x19c, 1).unwrap();
+    for (offset, value) in [
+        (0x6810, RAM),
+        (0x6814, RAM + 0x100),
+        (0x681c, 1),
+        (0x6820, 1),
+    ] {
+        b.write32(SB + offset, value).unwrap();
+    }
+    assert_eq!(b.read32(SB + 0x6860).unwrap(), 2);
+    assert_eq!(b.read32(SB + 0x6810).unwrap(), 0x0c00_0020);
+    assert_eq!(b.read32(SB + 0x6900).unwrap(), (1 << 20) | (1 << 9));
+}
+
+#[test]
+fn sort_dma_invalid_chain_cannot_spin_or_acknowledge_completion() {
+    let mut b = Board::default();
+    b.write32(SB + 0x6810, RAM).unwrap();
+    b.write32(SB + 0x6814, RAM + 0x100).unwrap();
+    b.write32(SB + 0x6938, 1 << 7).unwrap();
+    b.write32(SB + 0x6820, 1).unwrap();
+    assert_eq!(b.read32(SB + 0x6900).unwrap(), 1 << 31);
+    assert_eq!(b.interrupt(), Some((6, 0x320)));
+    b.write32(SB + 0x6908, 1 << 7).unwrap();
+    assert_eq!(b.interrupt(), None);
+}
+
+#[test]
+fn doubleword_translation_increments_urc_once_per_instruction() {
+    let mut b = Board::default();
+    b.write32(CCN, 0x4000).unwrap();
+    b.write32(CCN + 4, 0x0c00_0164).unwrap();
+    b.cache(0x38, 0).unwrap();
+    b.write32(CCN + 16, 1).unwrap();
+    b.write64(0x4004, 0xaabb_ccdd_eeff_0011).unwrap();
+    assert_eq!(b.read32(CCN + 16).unwrap(), 0x401);
+    assert_eq!(b.read64(0x4004).unwrap(), 0xaabb_ccdd_eeff_0011);
+    assert_eq!(b.read32(CCN + 16).unwrap(), 0x801);
+    assert_eq!(b.read32(RAM + 8).unwrap(), 0xaabb_ccdd);
+}

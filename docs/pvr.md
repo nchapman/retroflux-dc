@@ -1,0 +1,131 @@
+# Dreamcast PowerVR2 (CLX2)
+
+`src/pvr.rs` owns the register file, beam, render deadline and YUV converter.
+The TA and software renderer in `src/pvr/` run without a graphics context. This
+is a guest VRAM implementation, not a host GPU backend or a claim of gameplay
+parity. There is no frame generator or game-specific path.
+
+## Board contract
+
+- `Pvr::default()` is hard reset. `Clone` includes in-flight FIFO fragments,
+  contexts, YUV data, timing and any pending surface. VRAM belongs to the board:
+  pair the device with the same **8 MiB, wide-bus byte order** image on restore.
+- `read(addr) -> u32` and `write(addr, value, &mut vram)` take aligned 32-bit
+  accesses, either byte offsets or addresses under `0x005f8000`. Command ports
+  are not ordinary storage. Changing line timing restarts the divider. A write
+  to SOFTRESET with bit 0 set resets the submission parser, not display setup.
+- `ta(addr, bytes, &mut vram) -> u32` takes little-endian byte streams. Address
+  bit 23 distinguishes polygons from 384-byte planar YUV420 macroblocks. The
+  board routes direct VRAM stores separately, including the LMMODE selection.
+  DMA and store queues can split even a two-block TA parameter. The result is a
+  Holly **normal interrupt mask**, not an interrupt number: YUV bit 6, opaque,
+  opaque modifier, translucent and translucent modifier bits 7 through 10,
+  punch-through bit 21. The board latches and acknowledges interrupts.
+- `advance(sh4_cycles, &mut vram) -> u32` uses the 200 MHz SH-4 timebase. The
+  line timer divides by the selected 13.5 or 27 MHz clock and halves the
+  integer period for interlace. The result ORs render completion bits 0–2,
+  VBlank-in/out bits 3/4 and HBlank bit 5. The board forwards bit 4 to Maple.
+  Call often enough for each required edge: several fields in one call will
+  update parity and status but coalesce repeated edges of the same kind.
+- `scanout(&vram) -> Scanout` samples **current guest memory**. `width`,
+  `height` (both `usize`) and `pixels: Vec<u32>` describe tightly packed,
+  top-down `0xffRRGGBB` at native active dimensions. Reading does not advance
+  guest time. Blanking or disabling the display produces border color. A pair
+  of alternating field addresses with matching stride is woven; otherwise the
+  field bit selects the address. RGB555/565 use FB_CONCAT, not the texture
+  unpacker's bit replication. RGB888 packed padding is converted to whole
+  pixels and each row is fetched on aligned longwords.
+
+## Submission to feedback
+
+`ta.rs` latches the list from the first header, handles end markers only at
+parameter boundaries and assembles triangles with alternating strip winding.
+Headers and vertices cover packed, float, intensity, 16/32-bit UV, two-volume,
+sprite and modifier formats. Sprite vertex four is reconstructed on the plane
+of the first three. LIST_INIT and LIST_CONT mark object pointer blocks (OPBs)
+with their context address on the narrow bus. STARTRENDER follows region
+pointers, not simply the most recent FIFO, for up to ten linked passes. The
+background comes from PARAM_BASE and the ISP tag, not the video border color.
+
+`raster.rs` bins a row of 32×32 tiles at once. It applies user clip, winding,
+top-left sample coverage, reciprocal depth and perspective interpolation. It
+orders opaque and punch-through before translucent geometry, with stable
+minimum-Z triangle sorting when enabled. Shadow receivers evaluate modifier
+triangles for intensity or a second material. The fragment path includes
+texture combine and offset, bump, alpha rejection, fog LUT/vertex fog, clamp,
+blend factors and secondary accumulation. `texture.rs` reads the wide bus for
+planar/stride, rectangular Morton and VQ textures including palettes, YUV422,
+mips and wrapping, mirroring, clamping and bilinear filtering.
+
+`framebuffer.rs` intersects region bounds with the framebuffer clip, scales
+display writes, packs guest formats and distinguishes the narrow framebuffer
+bus from bit-24 wide render-to-texture (RTT). Rasterization samples memory at
+STARTRENDER, then keeps a private latched target. A matched render takes
+`min(450000 + 100 * submitted_bytes, 1500000)` cycles; a missing context
+schedules a 4096-cycle completion without a write. The pending target becomes
+visible at completion before its interrupt is returned. A later render reads
+those bytes directly, so feedback also observes CPU modifications and does
+not depend on a host texture cache.
+
+## Verification
+
+```sh
+bash src/pvr/probe.sh
+cargo test --locked --lib pvr::
+```
+
+The first command exports only the pinned upstream `core` tree to a temporary
+directory, builds a C++17 harness and requires two identical runs matching
+`src/pvr/trace.txt`. There is no ROM or installed reference core dependency.
+The second includes `flycast_trace`, which compares the Rust production paths
+against those same 40 records: reset and masks, timed SPG edges and status,
+seven framebuffer pack/read combinations (first VRAM word plus scanout
+checksum), split YUV conversion, twelve rectangular texture conversions and
+all five list-end interrupts. Pixel and byte checksums use wrapping
+`acc = 31 * acc + value` in stream order. The harness stubs external delivery,
+scheduling and presentation; **no reference GPU draw** runs in this check.
+The comparison exposed packed RGB888 row alignment and RGB555/565 low-bit
+expansion differences. The tests also exercise render timing, cloned and
+restored mid-transfer state, geometry, clipping, depth, modifiers, sorting,
+scaling, palette/stride/mips and RTT followed by textured draw and scanout.
+
+## Remaining limits
+
+- A software coverage and shading model, not bit-exact ISP precision, GPU
+  derivatives, stencil behavior or a pinned hardware renderer. Triangle-area
+  LOD, two-pass filter weighting, ordered dithering and modifier inclusion /
+  exclusion are approximations. Complex overlapping or nested volumes and
+  per-pixel translucent ordering need image comparisons. The display scaler
+  caps generated rows at 512. Scanout does not model analog overscan, beam-
+  synchronous tearing, lightgun triggers or frontend presentation/repeats.
+- Context markers are Flycast-style links, not a complete hardware ISP
+  parameter/OPB memory dump. Malformed streams, overflow error IRQs, full
+  FIFO/back-pressure timing, concurrent STARTRENDERs and bus contention are
+  not modeled. A second start replaces the pending job. The input limit is
+  8 MiB per context. Region arrays without an end flag fall back to the global
+  clip. The unsupported 512-byte YUV form is ignored; the alternate YUV
+  texture mode has no distinct conversion. No NAOMI/ELAN support.
+- The dedicated probe is subsystem evidence, not a frozen gameplay replay,
+  native/export comparison, hardware-transfer benchmark or acceptance result.
+
+## Source and notices
+
+Source-guided behavioral port, not a transcription. Reference: [Flycast
+6c97987589022eb883dcdc02c02ed69f1c44d247](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),
+by flyinghead and contributors, derived from Reicast. The project distributes
+[GNU GPL version 2](https://github.com/flyinghead/flycast/blob/6c97987589022eb883dcdc02c02ed69f1c44d247/LICENSE).
+The following file notices specify GPL-2.0-or-later, without warranty:
+
+- `core/hw/pvr/pvr.cpp` and `pvr.h`: Copyright 2021 flyinghead;
+  `ta_util.cpp`: Copyright 2022 flyinghead.
+- `core/rend/transform_matrix.h`: Copyright 2019 flyinghead;
+  `transform_matrix.cpp`: Copyright 2026 flyinghead.
+- `core/rend/TexCache.{cpp,h}` and `texconv.{cpp,h}` carry Flycast GPL
+  notices; `sorter.{cpp,h}` carry Reicast GPL notices.
+
+Also consulted `core/hw/pvr/{pvr_regs,pvr_mem,spg,ta,ta_ctx,ta_vtx,Renderer_if}`,
+`ta_structs.h`, `ta_const_df.h`, `core/hw/holly/holly_intc.h` and
+`core/rend/gles/{gldraw,gles}.cpp` for the machine contract and rendering rules.
+No additional copyright headers were found there. The probe includes source
+from the local pin at build time; no upstream source archive, executable,
+firmware or game content is shipped here.
