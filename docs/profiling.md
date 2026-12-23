@@ -86,7 +86,9 @@ mise run build:pgo -- target/trained "$DISC" target/drive.bin "$SECOND_DISC" tar
 
 The task requires a new directory. It trains LLVM on native SDK replay, not
 on the bar or a reference core. It discards instrumented times and rebuilds
-the replay example and workspace with `-Cprofile-use`. The final binaries
+the replay example and workspace with `-Cprofile-use`. Both passes use one
+codegen unit per crate for cross-module optimization. This trades longer
+builds for faster replay without targeting a specific CPU. The final binaries
 have neither LLVM generation nor the `profile` feature enabled. No runtime
 code generation or training files are needed to run them. The final line
 prints the release directory (`BIN` below). Keep this whole tree private.

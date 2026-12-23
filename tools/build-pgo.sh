@@ -21,6 +21,9 @@ out=$(cd -- "$1" && pwd -P)
 shift
 mkdir "$out/raw"
 export CARGO_TARGET_DIR="$out/build"
+# Let LLVM optimize across the core's module boundaries in both passes.
+# Keep the normal release profile and its incremental build costs unchanged.
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 DC_TOOLCHAIN=$(rustc --version)
 DC_REVISION=$(git rev-parse HEAD)
 if [ -n "$(git status --porcelain)" ]; then
