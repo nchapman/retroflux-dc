@@ -25,16 +25,58 @@ fn every_word_has_exactly_the_expected_dispatch() {
 }
 
 fn program(words: &[u16]) -> (Cpu, Board) {
+    program_at(START, words)
+}
+
+fn program_at(pc: u32, words: &[u16]) -> (Cpu, Board) {
     let mut board = Board::default();
     for (i, word) in words.iter().enumerate() {
-        board.write16(START + 2 * i as u32, *word).unwrap();
+        board.write16(pc + 2 * i as u32, *word).unwrap();
     }
     let mut cpu = Cpu {
-        pc: START,
+        pc,
         ..Cpu::default()
     };
     cpu.set_sr(0x4000_0000);
     (cpu, board)
+}
+
+const CODE: u32 = START + 0x10000;
+
+#[test]
+fn decoded_conditionals_charge_the_folded_exit_on_both_paths() {
+    // CMP/EQ #4,R0; BT +1; BRA +2; NOP
+    for (r0, destination) in [(4, 8), (0, 12)] {
+        let (mut cpu, mut board) = program_at(CODE, &[0x8804, 0x8901, 0xa002, 9]);
+        cpu.r[0] = r0;
+        let cycles = cpu.step_decoded(&mut board).unwrap() + cpu.step_decoded(&mut board).unwrap();
+        assert_eq!(cycles, 2);
+        assert_eq!(cpu.pc, CODE + destination);
+    }
+}
+
+#[test]
+fn decoded_branch_folding_respects_slots_and_page_boundaries() {
+    let (mut cpu, mut board) = program_at(CODE, &[0xa000, 9, 0xa001, 0x7101]);
+    cpu.step_decoded(&mut board).unwrap();
+    assert_eq!(cpu.pc, CODE + 4);
+    cpu.pc = CODE + 0xffa;
+    board.write16(cpu.pc, 0xa000).unwrap();
+    board.write16(cpu.pc + 2, 9).unwrap();
+    board.write16(cpu.pc + 4, 0xa001).unwrap();
+    board.write16(cpu.pc + 6, 9).unwrap();
+    cpu.step_decoded(&mut board).unwrap();
+    assert_eq!(cpu.pc, CODE + 0xffe);
+}
+
+#[test]
+fn decoded_branch_chain_is_bounded_and_excludes_boot_ram() {
+    let words = [0xa000, 9].repeat(8);
+    for (pc, distance) in [(START, 4), (CODE, 24)] {
+        let (mut cpu, mut board) = program_at(pc, &words);
+        cpu.step_decoded(&mut board).unwrap();
+        assert_eq!(cpu.pc, pc + distance);
+    }
 }
 
 #[test]

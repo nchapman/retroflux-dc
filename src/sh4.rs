@@ -62,6 +62,9 @@ pub(crate) trait Bus {
         self.write32(addr, value as u32)?;
         self.write32(addr.wrapping_add(4), (value >> 32) as u32)
     }
+    fn peek_code(&self, _addr: u32) -> Option<u16> {
+        None
+    }
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
         self.read16(addr)
     }
@@ -197,9 +200,59 @@ impl Cpu {
         Ok(Flow::Next)
     }
 
+    // Flycast dyna/ssa.{h,cpp}, Copyright 2019 flyinghead, GPL-2.0-or-later.
+    // The pinned block optimizer includes up to five local BRA/NOP
+    // trampolines in the issuing block. It charges the branch path first,
+    // or the sequential path if the branch path had no trampoline, even
+    // when execution follows the other edge.
+    fn fold_exits(&mut self, bus: &impl Bus, pc: u32, op: u16) -> u32 {
+        let mut cycles = 0;
+        let selected_pc = self.pc;
+        let mut follow = |mut addr: u32, charge: bool| {
+            let selected = addr == selected_pc;
+            let mut folded = false;
+            for _ in 0..5 {
+                if addr >> 12 != pc >> 12 || addr & 4095 > 4092 {
+                    break;
+                }
+                let Some(branch) = bus.peek_code(addr) else {
+                    break;
+                };
+                if branch >> 12 != 10 || branch == 0xaffe {
+                    break;
+                }
+                let Some(slot @ (0 | 9)) = bus.peek_code(addr + 2) else {
+                    break;
+                };
+                folded = true;
+                if charge {
+                    cycles += self.timing.charge(branch) + self.timing.charge(slot);
+                }
+                let displacement = i32::from((branch << 4) as i16) >> 3;
+                addr = addr.wrapping_add_signed(4 + displacement);
+            }
+            if selected {
+                self.pc = addr;
+            }
+            folded
+        };
+        if op & 0xf900 == 0x8900 {
+            let target = pc.wrapping_add_signed(4 + i32::from(op as i8) * 2);
+            let folded = follow(target, true);
+            follow(
+                pc.wrapping_add(if op & 0x400 == 0 { 2 } else { 4 }),
+                !folded,
+            );
+        } else if op >> 13 == 5 {
+            follow(selected_pc, true);
+        }
+        cycles
+    }
+
     // Both paths execute the same instructions. The interpreter charges on
     // return from handlers (slot first); the decoder charges in fetch order.
     fn issue<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
+        let pc = self.pc;
         let op = self.fetch(bus)?;
         let mut cycles = if BLOCK { self.timing.charge(op) } else { 0 };
         let mut flow = self.execute(bus, op)?;
@@ -263,6 +316,9 @@ impl Cpu {
                 || matches!(op >> 8, 0x89 | 0x8b | 0xc3)
                 || matches!(op, 0x001b | 0x085b)
                 || matches!(op & 0xf0ff, 0x400e | 0x4007 | 0x406a | 0x4066);
+            if end {
+                cycles += self.fold_exits(bus, pc, op);
+            }
             self.timing.retire(cycles, end);
         } else {
             cycles += self.timing.charge(op);

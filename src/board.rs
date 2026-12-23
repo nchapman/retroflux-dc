@@ -362,6 +362,23 @@ impl Bus for Board {
     fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
         self.write(addr, 4, value)
     }
+    fn peek_code(&self, addr: u32) -> Option<u16> {
+        // Never speculate through an MMIO read or a TLB walk.
+        let phys = addr & 0x1fff_ffff;
+        if phys & 0x1c00_0001 != 0x0c00_0000
+            || phys >> 16 == 0x0c00 // boot RAM isn't write-protected
+            || self.mmu.read(0x10) & 1 != 0
+            || addr >> 29 >= 6
+        {
+            return None;
+        }
+        if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch)
+            && self.caches.hit(index, phys)
+        {
+            return Some(self.caches.read(index, phys, 2) as u16);
+        }
+        Some(get(&self.ram, phys as usize & 0xff_ffff, 2) as u16)
+    }
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
         // Direct RAM needs neither TLB bookkeeping nor device dispatch.
         // Recheck every fetch: the previous instruction may
