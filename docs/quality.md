@@ -7,12 +7,30 @@ devices and samples pending interrupts. [Snapshots](../src/system/state.rs)
 bind the guest image to its content. Host A1 storage is imported separately.
 Only no-content sessions use the moving bar.
 
+The SDK and export step to the next SPG field boundary, including a clock
+restart during boot. The US libretro default is composite (PDTRA pins 8–9
+high), not VGA. The initial AV rate is 200 MHz / (263 × 12,711); a new
+picture can reconfigure the rate and geometry. Enabling display alone does
+not generate a first picture. The narrow VRAM watch, pending SPG callback
+and presentation latch are part of the v2 machine state. Direct scanout
+still exposes guest memory regardless of presentation.
+
 ## Machine checks
 
 - `mise run test:parity` builds the sibling export and runs an original CHD.
   Check [controller DMA and cold A1 persistence](maple.md), normalized video,
   PCM, AV mode, RAM, VRAM and byte-identical states across reset and restore.
   Pass `-- /absolute/path/to/disc.chd 420` for the neutral retail comparison.
+- `mise run test:parity -- "$DISC" --replay "$RFR"` compares the two Rust
+  adapters with an existing recording. This does **not** compare Flycast.
+  To locate the first difference on each channel with the trusted Mac Lab,
+  run `mise run build:export` then
+  `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 12`
+  with `drive-05`. The composite/field-clock build first differed at frame 1
+  (1,465 vs 1,464 stereo pairs), then frame 2 (no reference image vs a
+  640×480 presentation and rate change). This diagnostic is not frozen
+  acceptance. See [the GL investigation](gl-investigation.md) for the
+  independent reference stability problem.
 - `mise run test:hardware` requires a physical adapter. In addition to
   [compute tests](pvr-hardware.md), a guest uploads an asymmetric texture,
   submits a strip via store queue 0 and enters sleep. The direct machine must

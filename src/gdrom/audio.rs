@@ -17,7 +17,7 @@ pub(super) struct Audio {
     start: u32,
     current: u32,
     end: u32,
-    repeats: u8,
+    repeats: u32,
 }
 impl Audio {
     pub fn stop(&mut self) {
@@ -45,30 +45,93 @@ fn crc(bytes: &[u8]) -> u16 {
     !value
 }
 impl Drive {
+    pub(crate) fn unit_playing(&self) -> bool {
+        self.unit == PLAY
+    }
+
+    pub(crate) fn hle_dma_complete(&mut self) {
+        self.unit = STANDBY;
+    }
+
+    // BIOS commands change the transport and unit, not the ATA packet phase or IRQ.
+    pub(crate) fn hle_audio(&mut self, code: u32, [a, b, repeats, _]: [u32; 4]) {
+        match code {
+            0x10 | 0x11 | 0x18 | 0x21 => {
+                self.audio.stop();
+                match code {
+                    0x10 => self.unit = PAUSE,
+                    0x21 => self.unit = STANDBY,
+                    _ => (),
+                }
+            }
+            0x14 | 0x15 => {
+                let (start, end) = if code == 0x14 {
+                    let track =
+                        |num: u32| self.tracks().iter().find(|t| u32::from(t.number) == num);
+                    (
+                        track(a).map_or(self.audio.start, |t| t.start_fad),
+                        track(b).map_or(self.audio.end, |t| t.end_fad),
+                    )
+                } else {
+                    (a & 0xffffff, b & 0xffffff)
+                };
+                self.play(start, end, repeats);
+            }
+            0x16 => self.pause(),
+            0x17 => {
+                if self.audio.state == Playback::Paused {
+                    self.audio.state = Playback::Playing;
+                }
+                self.unit = PLAY;
+            }
+            0x1b => {
+                self.audio.start = a & 0xffffff;
+                self.audio.current = self.audio.start;
+                self.audio.state = Playback::Paused;
+                self.unit = PAUSE;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn play(&mut self, start: u32, end: u32, repeats: u32) {
+        self.audio = Audio {
+            state: Playback::Playing,
+            start,
+            current: start,
+            end,
+            repeats,
+        };
+        self.unit = PLAY;
+    }
+
+    fn pause(&mut self) {
+        self.unit = PAUSE;
+        if self.audio.state == Playback::Playing {
+            self.audio.state = Playback::Paused;
+        }
+    }
+
     pub(super) fn audio_command(&mut self, p: [u8; 12]) {
         let param = p[1] & 7;
         if p[0] == 0x21 {
-            self.unit = PAUSE;
-            if self.audio.state == Playback::Playing {
-                self.audio.state = Playback::Paused;
-            }
+            self.pause();
         }
         match (p[0], param) {
             (0x20 | 0x21, 1 | 2) => {
                 let start = fad(&p[2..], param == 2);
-                self.audio.start = start;
-                self.audio.current = start;
                 self.status |= DSC;
                 if p[0] == 0x20 {
                     let end = fad(&p[8..], param == 2);
-                    self.audio.end = if end == 0 {
+                    let end = if end == 0 {
                         self.media().map_or(0, |d| d.lead_out)
                     } else {
                         end
                     };
-                    self.audio.repeats = p[6] & 15;
-                    self.audio.state = Playback::Playing;
-                    self.unit = PLAY;
+                    self.play(start, end, u32::from(p[6] & 15));
+                } else {
+                    self.audio.start = start;
+                    self.audio.current = start;
                 }
             }
             (0x20, 7) => {
@@ -131,11 +194,11 @@ impl Drive {
         self.audio.state = Playback::Ended;
         self.unit = PAUSE;
     }
-    fn location(&self) -> (u32, u8, u8, u32) {
+    fn location(&self, data: u32) -> (u32, u8, u8, u32) {
         let address = if matches!(self.audio.state, Playback::Playing | Playback::Paused) {
             self.audio.current
         } else {
-            self.next_fad.wrapping_sub(1)
+            data
         };
         match self.media().and_then(|disc| disc.track(address)) {
             Some(t) => (
@@ -148,11 +211,11 @@ impl Drive {
         }
     }
     pub(super) fn position(&self) -> [u8; 10] {
-        let (address, n, control, _) = self.location();
+        let (address, n, control, _) = self.location(self.next_fad.wrapping_sub(1));
         let [_, a, b, c] = address.to_be_bytes();
         [
             self.unit,
-            self.disc_type() & 0xf0 | self.audio.repeats,
+            self.disc_type() & 0xf0 | self.audio.repeats as u8,
             control,
             n,
             1,
@@ -163,10 +226,33 @@ impl Drive {
             0,
         ]
     }
+    pub(crate) fn hle_status(&self, data: u32) -> [u32; 4] {
+        let (fad, number, control, _) = self.location(data);
+        let unit = if self.unit == STANDBY {
+            PAUSE
+        } else {
+            self.unit
+        };
+        [
+            self.audio.repeats << 8 | u32::from(unit),
+            number.into(),
+            u32::from(control.rotate_left(4)) << 24 | (fad & 0xffffff),
+            1,
+        ]
+    }
+    pub(crate) fn hle_subcode(&self, data: &mut u32, format: u32) -> [u8; 100] {
+        if self.audio.state == Playback::Playing {
+            *data = self.audio.current;
+        }
+        self.subcode_at(*data, format)
+    }
     pub(crate) fn subcode(&self, format: u8) -> [u8; 100] {
+        self.subcode_at(self.next_fad.wrapping_sub(1), format.into())
+    }
+    fn subcode_at(&self, data: u32, format: u32) -> [u8; 100] {
         let mut result = [0; 100];
         result[1] = self.audio.state as u8;
-        let (address, n, control, elapsed) = self.location();
+        let (address, n, control, elapsed) = self.location(data);
         match format {
             0 => {
                 result[3] = 100;

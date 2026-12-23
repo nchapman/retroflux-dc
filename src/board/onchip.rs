@@ -60,12 +60,13 @@ fn register_index(addr: u32) -> Option<usize> {
 impl OnChip {
     pub(super) fn read(&self, addr: u32) -> u32 {
         if addr == 0xff80_0030 {
-            // VGA cable, with the two loopback pins driven by PCTRA/PDTRA.
-            return match (self.bsc[11] & 15, self.bsc[12] & 15) {
-                (11, 2) => 0,
-                (8 | 11, _) | (12, 2) => 3,
-                _ => 0,
-            };
+            // Flycast libretro's default TV composite cable drives pins 8–9.
+            return 0x300
+                | match (self.bsc[11] & 15, self.bsc[12] & 15) {
+                    (11, 2) => 0,
+                    (8 | 11, _) | (12, 2) => 3,
+                    _ => 0,
+                };
         }
         let block: &[u32] = match addr >> 16 {
             0xff80 => &self.bsc,

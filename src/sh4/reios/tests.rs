@@ -1,8 +1,11 @@
 use super::*;
 use crate::board::Board;
 
-#[derive(Default)]
+mod cdda;
+
+#[derive(Default, Clone)]
 struct Image {
+    board: Board,
     wince: bool,
     malformed: bool,
     irq: bool,
@@ -16,7 +19,34 @@ fn record(bytes: &mut [u8], fad: u32, size: u32, name: &[u8]) {
     bytes[33..33 + name.len()].copy_from_slice(name);
 }
 
-impl Disc for Image {
+impl Bus for Image {
+    fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
+        self.board.read8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> Result<u16, Fault> {
+        self.board.read16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> Result<u32, Fault> {
+        self.board.read32(addr)
+    }
+    fn write8(&mut self, addr: u32, value: u8) -> Result<(), Fault> {
+        self.board.write8(addr, value)
+    }
+    fn write16(&mut self, addr: u32, value: u16) -> Result<(), Fault> {
+        self.board.write16(addr, value)
+    }
+    fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        self.board.write32(addr, value)
+    }
+    fn gd_start(&mut self, value: u32) -> Result<(), Fault> {
+        self.board.gd_start(value)
+    }
+}
+
+impl GdBus for Image {
+    fn drive(&mut self) -> &mut crate::gdrom::Drive {
+        &mut self.board.drive
+    }
     fn read_sector(&mut self, fad: u32, data: &mut [u8; 2048]) -> Result<(), Fault> {
         data.fill(0);
         match fad {
@@ -40,17 +70,6 @@ impl Disc for Image {
         }
         Ok(())
     }
-    fn toc(&self, high: bool) -> [u8; 408] {
-        let mut table = [255; 408];
-        let (index, start, end) = if high {
-            (2, 45150u32, 549300u32)
-        } else {
-            (0, 150, 1000)
-        };
-        table[index * 4..index * 4 + 4].copy_from_slice(&(0x4100_0000 | start).to_be_bytes());
-        table[404..].copy_from_slice(&(0x4100_0000 | end).to_be_bytes());
-        table
-    }
     fn dma_irq(&mut self, raised: bool) {
         self.irq = raised;
     }
@@ -60,8 +79,7 @@ impl Disc for Image {
 struct Rig {
     bios: Reios,
     cpu: Cpu,
-    bus: Board,
-    image: Image,
+    bus: Image,
 }
 
 const DATA: u32 = 0x8c02_0000;
@@ -70,8 +88,7 @@ const RESULT: u32 = PARAM + 16;
 impl Rig {
     fn call(&mut self, addr: u32) -> Result<(), Fault> {
         self.cpu.pc = addr + 2;
-        self.bios
-            .trap(&mut self.cpu, &mut self.bus, &mut self.image)
+        self.bios.trap(&mut self.cpu, &mut self.bus)
     }
     fn gd(&mut self, op: u32, a: u32, b: u32) -> u32 {
         self.cpu.r[4..8].copy_from_slice(&[a, b, 0, op]);
@@ -90,7 +107,7 @@ impl Rig {
 fn boot_loads_exact_file_and_vectors_before_entering_ip() {
     for wince in [false, true] {
         let mut r = Rig::default();
-        r.image.wince = wince;
+        r.bus.wince = wince;
         r.call(0xa000_0000).unwrap();
         assert_eq!(
             (r.cpu.pc, r.cpu.sr, r.cpu.r[15]),
@@ -119,7 +136,7 @@ fn boot_loads_exact_file_and_vectors_before_entering_ip() {
 #[test]
 fn malformed_directory_does_not_jump_to_ip() {
     let mut r = Rig::default();
-    r.image.malformed = true;
+    r.bus.malformed = true;
     assert_eq!(r.call(0xa000_0000), Err(Fault::Read));
 }
 
@@ -167,19 +184,18 @@ fn dma_deadlines_and_progress_survive_clone() {
     assert_eq!(r.request(17, [300, 6, DATA, 0]), 2);
     assert_eq!(r.gd(1, 2, RESULT), 1);
     r.gd(2, 0, 0);
-    r.bios.advance(999999, &mut r.bus, &mut r.image).unwrap();
+    r.bios.advance(999999, &mut r.bus).unwrap();
     assert_eq!(r.bus.read8(DATA).unwrap(), 0);
     let restored = Rig {
         bios: r.bios.clone(),
         cpu: r.cpu.clone(),
         bus: r.bus.clone(),
-        image: Image::default(),
     };
     for mut r in [r, restored] {
-        r.bios.advance(1, &mut r.bus, &mut r.image).unwrap();
+        r.bios.advance(1, &mut r.bus).unwrap();
         assert_eq!(r.gd(1, 2, RESULT), 1);
         assert_eq!(r.bus.read32(RESULT + 8).unwrap(), 10240);
-        r.bios.advance(4096, &mut r.bus, &mut r.image).unwrap();
+        r.bios.advance(4096, &mut r.bus).unwrap();
         assert_eq!(r.gd(1, 3, RESULT), 0);
         assert_eq!(r.gd(1, 2, RESULT), 2);
         assert_eq!(r.bus.read32(RESULT + 8).unwrap(), 12288);
@@ -207,9 +223,9 @@ fn multi_pio_defers_callback_and_dma_signals_completion() {
     assert_eq!(r.gd(6, 2, PARAM), u32::MAX);
     r.bus.write32(PARAM + 4, 2047).unwrap();
     assert_eq!(r.gd(6, 2, PARAM), 0);
-    assert!(r.image.irq);
+    assert!(r.bus.irq);
     r.gd(5, 0x8c00_8002, 77);
-    assert!(!r.image.irq);
+    assert!(!r.bus.irq);
     assert_eq!((r.cpu.pc, r.cpu.r[4]), (0x8c00_8002, 77));
     assert_eq!(r.gd(1, 3, RESULT), 0);
     assert_eq!(r.gd(1, 2, RESULT), 2);
@@ -219,7 +235,9 @@ fn multi_pio_defers_callback_and_dma_signals_completion() {
 
 #[test]
 fn toc_mode_and_subcode_observe_device_order_and_playback() {
+    let image = crate::gdrom::tests::Image::new();
     let mut r = Rig::default();
+    r.bus.board.drive = image.gdi();
     for (code, params) in [
         (19, [1, DATA, 0, 0]),
         (31, [3, 450, 0x119, 8]),
@@ -258,11 +276,14 @@ fn abort_resets_remaining_and_init_restarts_request_ids() {
 #[test]
 fn reset_opcode_reaches_program_via_guest_bootstrap() {
     let mut r = Rig {
-        bus: Board::with_boot_rom(Reios::boot_rom()),
+        bus: Image {
+            board: Board::with_boot_rom(Reios::boot_rom()),
+            ..Image::default()
+        },
         ..Rig::default()
     };
     assert_eq!(r.cpu.fetch(&mut r.bus).unwrap(), 0x085b);
-    r.bios.trap(&mut r.cpu, &mut r.bus, &mut r.image).unwrap();
+    r.bios.trap(&mut r.cpu, &mut r.bus).unwrap();
     r.cpu.step(&mut r.bus).unwrap();
     r.cpu.step(&mut r.bus).unwrap();
     assert_eq!(r.cpu.pc, 0x8c01_0000);

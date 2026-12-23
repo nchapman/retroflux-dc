@@ -1,5 +1,4 @@
 //! Retail Dreamcast REIOS. Flycast 6c97987; sources and notices in docs/reios.md.
-mod audio;
 mod boot;
 mod flash;
 mod gd;
@@ -9,10 +8,11 @@ mod tests;
 use super::{Bus, Cpu, Fault};
 
 /// Mounted retail GD. Addresses are absolute frame addresses, not LBAs.
-pub(crate) trait Disc {
-    fn read_sector(&mut self, fad: u32, data: &mut [u8; 2048]) -> Result<(), Fault>;
-    /// Device order (control/ADR first, then big-endian FAD), as on the packet interface.
-    fn toc(&self, high_density: bool) -> [u8; 408];
+pub(crate) trait GdBus: Bus {
+    fn drive(&mut self) -> &mut crate::gdrom::Drive;
+    fn read_sector(&mut self, fad: u32, data: &mut [u8; 2048]) -> Result<(), Fault> {
+        self.drive().read_sector(fad, data).map_err(|_| Fault::Read)
+    }
     fn dma_irq(&mut self, _raised: bool) {}
 }
 
@@ -32,15 +32,10 @@ crate::snapshot::record!(Reios {boot_sectors,gd}
 
 impl Reios {
     /// Call with PC pointing just past the HLE opcode, including on reset.
-    pub(crate) fn trap(
-        &mut self,
-        cpu: &mut Cpu,
-        bus: &mut impl Bus,
-        disc: &mut impl Disc,
-    ) -> Result<(), Fault> {
+    pub(crate) fn trap(&mut self, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
         let next = cpu.pc;
         match next.wrapping_sub(2) & 0x1fff_ffff {
-            0 => self.boot(cpu, bus, disc)?,
+            0 => self.boot(cpu, bus)?,
             0x0c00_1000 => flash::system(cpu, bus)?,
             0x0c00_1002 => match cpu.r[1] {
                 0 => cpu.r[0] = 0xa010_0020,
@@ -48,7 +43,7 @@ impl Reios {
                 _ => (),
             },
             0x0c00_1004 => flash::call(cpu, bus)?,
-            0x0c00_1006 | 0x0c00_10f0 => self.gd.call(cpu, bus, disc)?,
+            0x0c00_1006 | 0x0c00_10f0 => self.gd.call(cpu, bus)?,
             0x0c00_1008 => match cpu.r[4] {
                 0 => {
                     bus.gd_start(0x0c01_0000 + self.boot_sectors * 2048)?;
@@ -58,7 +53,7 @@ impl Reios {
                 }
                 1 => cpu.pc = 0xa000_0000,
                 2 => {
-                    sectors(bus, disc, BASE, 7 * 2048, RAM + 0x8100)?;
+                    sectors(bus, BASE, 7 * 2048, RAM + 0x8100)?;
                     cpu.r[0] = 0;
                 }
                 _ => (),
@@ -72,13 +67,8 @@ impl Reios {
     }
 
     /// Clock the regular DMA command independently of guest server polling.
-    pub(crate) fn advance(
-        &mut self,
-        cycles: u32,
-        bus: &mut impl Bus,
-        disc: &mut impl Disc,
-    ) -> Result<(), Fault> {
-        self.gd.advance(cycles, bus, disc)
+    pub(crate) fn advance(&mut self, cycles: u32, bus: &mut impl GdBus) -> Result<(), Fault> {
+        self.gd.advance(cycles, bus)
     }
 }
 
@@ -100,16 +90,10 @@ fn store(bus: &mut impl Bus, mut addr: u32, mut bytes: &[u8]) -> Result<(), Faul
     Ok(())
 }
 
-fn sectors(
-    bus: &mut impl Bus,
-    disc: &mut impl Disc,
-    fad: u32,
-    size: u32,
-    dest: u32,
-) -> Result<(), Fault> {
+fn sectors(bus: &mut impl GdBus, fad: u32, size: u32, dest: u32) -> Result<(), Fault> {
     let mut sector = [0; 2048];
     for offset in (0..size).step_by(2048) {
-        disc.read_sector(
+        bus.read_sector(
             fad.checked_add(offset / 2048).ok_or(Fault::Read)?,
             &mut sector,
         )?;

@@ -1,4 +1,4 @@
-use super::{BASE, Bus, Cpu, Disc, Fault, OPCODE, RAM, Reios, flash, sectors, store};
+use super::{BASE, Bus, Cpu, Fault, GdBus, OPCODE, RAM, Reios, flash, sectors, store};
 
 impl Reios {
     pub(crate) fn boot_rom() -> Box<[u8]> {
@@ -14,12 +14,7 @@ impl Reios {
         rom.into_boxed_slice()
     }
 
-    pub(super) fn boot(
-        &mut self,
-        cpu: &mut Cpu,
-        bus: &mut impl Bus,
-        disc: &mut impl Disc,
-    ) -> Result<(), Fault> {
+    pub(super) fn boot(&mut self, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
         for offset in (0..65536).step_by(4) {
             bus.write32(RAM + offset, u32::MAX)?;
         }
@@ -36,24 +31,24 @@ impl Reios {
         }
         bus.write32(0x8080_0000, 0xeaff_fffe)?;
         let mut header = [0; 2048];
-        disc.read_sector(BASE, &mut header)?;
+        bus.read_sector(BASE, &mut header)?;
         store(bus, RAM + 0x8000, &header)?;
-        sectors(bus, disc, BASE + 1, 15 * 2048, RAM + 0x8800)?;
+        sectors(bus, BASE + 1, 15 * 2048, RAM + 0x8800)?;
         let name = header[0x60..0x70]
             .split(|&b| b == 0)
             .next()
             .unwrap_or_default()
             .trim_ascii_end();
-        let (mut fad, mut size) = locate(disc, name)?;
+        let (mut fad, mut size) = locate(bus, name)?;
         if header[62] == b'1' {
             size = size.checked_sub(2048).ok_or(Fault::Read)?;
-            sectors(bus, disc, fad, 2048, 0x8ce0_1000)?;
+            sectors(bus, fad, 2048, 0x8ce0_1000)?;
             fad = fad.checked_add(1).ok_or(Fault::Read)?;
         }
         if size > 0xff_0000 {
             return Err(Fault::Read);
         }
-        sectors(bus, disc, fad, size, RAM + 0x10000)?;
+        sectors(bus, fad, size, RAM + 0x10000)?;
         self.boot_sectors = size / 2048;
         flash::sysinfo(bus, true)?;
         checksum(bus)?;
@@ -89,15 +84,15 @@ fn extent(record: &[u8]) -> Result<(u32, u32), Fault> {
     Ok((lba.checked_add(150).ok_or(Fault::Read)?, len))
 }
 
-fn locate(disc: &mut impl Disc, name: &[u8]) -> Result<(u32, u32), Fault> {
+fn locate(bus: &mut impl GdBus, name: &[u8]) -> Result<(u32, u32), Fault> {
     let mut sector = [0; 2048];
-    disc.read_sector(BASE + 16, &mut sector)?;
+    bus.read_sector(BASE + 16, &mut sector)?;
     if name.is_empty() || !sector.starts_with(b"\x01CD001\x01") {
         return Err(Fault::Read);
     }
     let (root, len) = extent(&sector[156..])?;
     for i in 0..len.div_ceil(2048) {
-        disc.read_sector(root.checked_add(i).ok_or(Fault::Read)?, &mut sector)?;
+        bus.read_sector(root.checked_add(i).ok_or(Fault::Read)?, &mut sector)?;
         if sector[0] == 0 {
             break;
         }

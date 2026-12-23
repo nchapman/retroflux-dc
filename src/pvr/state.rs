@@ -33,6 +33,9 @@ impl Field for Pvr {
         self.regs.size()
             + self.line.size()
             + self.phase.size()
+            + self.deferred.size()
+            + self.callback.size()
+            + self.display.size()
             + self.remaining.size()
             + self.pending.size()
             + self.ta.size()
@@ -46,6 +49,9 @@ impl Field for Pvr {
             regs,
             line,
             phase,
+            deferred,
+            callback,
+            display,
             remaining,
             pending,
             ta,
@@ -57,6 +63,9 @@ impl Field for Pvr {
         regs.save(w)?;
         line.save(w)?;
         phase.save(w)?;
+        deferred.save(w)?;
+        callback.save(w)?;
+        display.save(w)?;
         remaining.save(w)?;
         pending.save(w)?;
         ta.save(w)?;
@@ -82,8 +91,16 @@ impl Field for Pvr {
         }
         self.line.load(r)?;
         self.phase.load(r)?;
+        self.deferred.load(r)?;
+        self.callback.load(r)?;
+        self.display.load(r)?;
         self.remaining.load(r)?;
-        if self.line > (self.read(0xd8) >> 16 & 1023) || self.phase >= self.line_cycles() {
+        let total = (self.read(0xd8) >> 16 & 1023) + 1;
+        if self.line >= total
+            || self.callback > total - self.line
+            || self.deferred >= self.callback
+            || self.phase >= self.line_cycles()
+        {
             return Err(invalid("PVR scan timing"));
         }
         self.pending.load(r)?;

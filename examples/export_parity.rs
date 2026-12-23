@@ -37,7 +37,7 @@ fn start(path: &Path, root: &Path, compute: bool) -> Result<Pair> {
     // Only one session is live, on this thread, and close deinitializes callbacks.
     let plugin = unsafe { LibretroCore::open_reusable(library)? };
     Ok(Parity::start(native, |host| {
-        let session = plugin.start_with_options(
+        let mut session = plugin.start_with_options(
             host,
             Some(path),
             Directories {
@@ -50,6 +50,10 @@ fn start(path: &Path, root: &Path, compute: bool) -> Result<Pair> {
                 Default::default()
             },
         )?;
+        // Apply the same explicit A–D layout required by the pilot recording.
+        for (port, device) in [(0, 1), (1, 0), (2, 0), (3, 0)] {
+            session.set_controller(host, port, device)?;
+        }
         if compute {
             let requested = [("retroflux_dc_renderer".into(), "compute".into())].into();
             session
@@ -154,9 +158,73 @@ fn retail(path: &Path, root: &Path, frames: usize) -> Result<()> {
     Ok(())
 }
 
+// Diagnostic only. No prefix extension, state loads, save import or new inputs.
+fn replay(path: &Path, root: &Path, recording: &Path) -> Result<()> {
+    use retroflux_recording::{ControllerLayout, Frame, Replay, content_id};
+    let mut inputs = Replay::open(recording)?;
+    inputs.check_content(content_id(Some(fs::File::open(path)?))?)?;
+    let ports = vec![(0, 1), (1, 0), (2, 0), (3, 0)];
+    inputs.check_layout(
+        false,
+        &ControllerLayout {
+            reference: ports.clone(),
+            candidate: ports,
+        },
+    )?;
+    let frames = inputs.remaining_frames();
+    if frames == 0 {
+        return Err("empty replay".into());
+    }
+    let mut pair = start(path, root, false)?;
+    let mut active = 0;
+    let mut audible = 0;
+    let mut changes = 0;
+    let mut last = None;
+    let mut times = Vec::new();
+    for frame in 1..=frames {
+        let input = Frame(inputs.read_frame()?);
+        active += usize::from(input != Frame::default());
+        let start = std::time::Instant::now();
+        let out = pair.step(input)?;
+        times.push(start.elapsed());
+        audible += usize::from(out.audio.iter().any(|&v| v != 0));
+        let hash = blake3::hash(out.screen);
+        changes += usize::from(last.replace(hash).is_some_and(|prev| prev != hash));
+        if frame % 300 == 0 || frame == frames {
+            println!(
+                "SDK/export {frame}/{frames}: {active} active inputs, {audible} audible frames, {changes} image changes"
+            );
+        }
+    }
+    pair.memory(Channel::System, |s, h| {
+        s.read_memory(h, MemoryRegion::SystemRam)
+    })?;
+    pair.memory(Channel::Vram, |s, h| {
+        s.read_memory(h, MemoryRegion::VideoRam)
+    })?;
+    pair.battery()?;
+    pair.checkpoint()?;
+    pair.close(LibretroSession::close)?;
+    times.sort_unstable();
+    let percentile = |p| times[(times.len() - 1) * p / 100];
+    println!(
+        "diagnostic SDK/export match, paired step p50={:?} p95={:?} p99={:?}; no Flycast comparison",
+        percentile(50usize),
+        percentile(95),
+        percentile(99)
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let temp = tempfile::tempdir()?;
     if let Some(path) = env::args_os().nth(1) {
+        if env::args_os().nth(2).as_deref() == Some("--replay".as_ref()) {
+            let recording = env::args_os()
+                .nth(3)
+                .ok_or("--replay requires an RFR file")?;
+            return replay(&fs::canonicalize(path)?, temp.path(), Path::new(&recording));
+        }
         let frames = env::args()
             .nth(2)
             .map(|n| n.parse())

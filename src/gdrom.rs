@@ -5,7 +5,7 @@ mod dma;
 mod media;
 mod state;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use audio::Audio;
 use dma::Dma;

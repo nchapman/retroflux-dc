@@ -16,6 +16,9 @@ pub(crate) struct Pvr {
     regs: Box<[u32]>,
     line: u32,
     phase: u32,
+    deferred: u32,
+    callback: u32,
+    display: DisplayWatch,
     remaining: u32,
     pending: Option<Surface>,
     ta: Ta,
@@ -25,12 +28,29 @@ pub(crate) struct Pvr {
     hardware: raster::Hardware,
 }
 
+// Renderer_if.cpp: watch the narrow framebuffer aperture until vblank.
+// Once presented, an unchanged image is still available on duplicate fields.
+#[derive(Clone, Default)]
+struct DisplayWatch {
+    start: u32,
+    end: u32,
+    dirty: bool,
+    rendered: bool,
+    ready: bool,
+}
+crate::snapshot::record!(DisplayWatch { start,end,dirty,rendered,ready }
+    check |w| w.start < 0x800000 && (w.start..=w.start+1024*2046*4).contains(&w.end)
+    => crate::snapshot::invalid("framebuffer watch range"));
+
 impl Default for Pvr {
     fn default() -> Self {
         let mut p = Self {
             regs: vec![0; 0x8000 / 4].into_boxed_slice(),
             line: 0,
             phase: 0,
+            deferred: 0,
+            callback: 1,
+            display: DisplayWatch::default(),
             remaining: 0,
             pending: None,
             ta: Ta::default(),
@@ -85,6 +105,7 @@ impl Pvr {
                 return;
             }
             0x14 => {
+                self.display.rendered = true;
                 let passes = self.take_passes(vram);
                 let bytes = passes.iter().map(|pass| pass.bytes).sum::<usize>();
                 self.remaining = if passes.is_empty() {
@@ -118,10 +139,74 @@ impl Pvr {
             {
                 self.line = 0;
                 self.phase = 0;
+                self.deferred = 0;
+                self.callback = 1;
             }
             _ => {}
         }
         self.regs[addr as usize / 4] = value;
+        if addr == 0xc8 && changed & 0x3ff33ff != 0 {
+            self.deferred = 0;
+            self.callback = self.next_callback();
+        }
+        if addr == 0x5c && changed != 0 {
+            self.display.dirty = false;
+            self.watch_framebuffer();
+        }
+    }
+
+    fn watch_framebuffer(&mut self) {
+        let size = self.read(0x5c);
+        let rows = ((size >> 10) & 1023) + 1;
+        let pitch = (size & 1023) + ((size >> 20) & 1023);
+        self.display.start = self.read(if self.read(0xd0) & 16 != 0 {
+            0x54
+        } else {
+            0x50
+        }) & 0x7fffff;
+        self.display.end = self.display.start + rows * pitch * 4;
+    }
+
+    pub(crate) fn framebuffer_write(&mut self, addr: u32) {
+        self.display.dirty |= (self.display.start..self.display.end).contains(&(addr & 0x7fffff));
+    }
+
+    pub(crate) fn has_image(&self) -> bool {
+        self.display.ready
+    }
+
+    pub(crate) fn field_rate(&self) -> f64 {
+        let lines = ((self.read(0xd8) >> 16) & 1023) + 1;
+        200_000_000. / f64::from(lines * self.line_cycles())
+    }
+
+    pub(crate) fn cycles_to_field_end(&self) -> u32 {
+        let lines = ((self.read(0xd8) >> 16) & 1023) + 1;
+        (lines - self.line - self.deferred) * self.line_cycles() - self.phase
+    }
+
+    // spg.cpp schedules only the next active line. In between, polling
+    // SPG_STATUS sees the last callback, not the continuously moving beam.
+    fn next_callback(&self) -> u32 {
+        let hb = self.read(0xc8);
+        if hb & 0x3000 == 0x2000 {
+            return 1;
+        }
+        let mut next = ((self.read(0xd8) >> 16) & 1023) + 1;
+        let mut consider = |line: u32| {
+            let line = line & 1023;
+            if line > self.line {
+                next = next.min(line);
+            }
+        };
+        for reg in [self.read(0xcc), self.read(0xdc)] {
+            consider(reg);
+            consider(reg >> 16);
+        }
+        if hb & 0x3000 == 0 {
+            consider(hb);
+        }
+        next - self.line
     }
 
     fn line_cycles(&self) -> u32 {
@@ -141,13 +226,14 @@ impl Pvr {
             self.remaining = self.remaining.saturating_sub(cycles);
             if self.remaining == 0 {
                 if let Some(surface) = self.pending.take() {
+                    self.display.ready |= !surface.is_texture();
                     surface.commit(vram);
                 }
                 irq |= 7;
             }
         }
         let period = self.line_cycles();
-        let mut lines = cycles / period;
+        let mut lines = self.deferred + cycles / period;
         self.phase += cycles % period;
         if self.phase >= period {
             self.phase -= period;
@@ -158,36 +244,48 @@ impl Pvr {
         if lines >= total * 2 {
             lines = total * 2 + lines % (total * 2);
         }
-        for _ in 0..lines {
-            self.line = (self.line + 1) % total;
-            let vb = self.read(0xcc);
-            let hb = self.read(0xc8);
-            let sync = self.read(0xdc);
-            if self.line == vb & 1023 {
-                irq |= 8;
-            }
-            if self.line == (vb >> 16) & 1023 {
-                irq |= 16;
-            }
-            if hb & 0x3000 == 0x2000 || (hb & 0x3000 == 0 && self.line == hb & 1023) {
-                irq |= 32;
-            }
-            let mut status = (self.read(0x10c) & !1023) | self.line;
-            if self.line == sync & 1023 {
-                status |= 0x2000;
-            }
-            if self.line == (sync >> 16) & 1023 {
-                status &= !0x2000;
-            }
-            if self.line == 0 {
-                if self.read(0xd0) & 16 != 0 {
-                    status ^= 1024;
-                } else {
-                    status &= !1024;
+        while lines >= self.callback {
+            let batch = self.callback;
+            lines -= batch;
+            for _ in 0..batch {
+                self.line = (self.line + 1) % total;
+                let vb = self.read(0xcc);
+                let hb = self.read(0xc8);
+                let sync = self.read(0xdc);
+                if self.line == vb & 1023 {
+                    irq |= 8;
                 }
+                if self.line == (vb >> 16) & 1023 {
+                    irq |= 16;
+                }
+                if hb & 0x3000 == 0x2000 || (hb & 0x3000 == 0 && self.line == hb & 1023) {
+                    irq |= 32;
+                }
+                let mut status = (self.read(0x10c) & !1023) | self.line;
+                if self.line == sync & 1023 {
+                    status |= 0x2000;
+                }
+                if self.line == (sync >> 16) & 1023 {
+                    status &= !0x2000;
+                }
+                if self.line == 0 {
+                    if !self.display.rendered && self.display.dirty && self.read(0x44) & 1 != 0 {
+                        self.display.ready = true;
+                        self.display.dirty = false;
+                    }
+                    self.display.rendered = false;
+                    self.watch_framebuffer();
+                    if self.read(0xd0) & 16 != 0 {
+                        status ^= 1024;
+                    } else {
+                        status &= !1024;
+                    }
+                }
+                self.regs[0x10c / 4] = status;
             }
-            self.regs[0x10c / 4] = status;
+            self.callback = self.next_callback();
         }
+        self.deferred = lines;
         irq
     }
 

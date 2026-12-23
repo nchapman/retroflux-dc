@@ -48,6 +48,21 @@ fn reset_masks_and_command_ports() {
     }
 }
 #[test]
+fn scanline_status_latches_only_at_scheduled_spg_callbacks() {
+    let (mut p, mut v) = setup();
+    let line = p.line_cycles();
+    p.advance(line, &mut v);
+    assert_eq!(p.read(0x10c), 1);
+    p.advance(19 * line, &mut v);
+    assert_eq!(p.read(0x10c), 1);
+    assert_eq!(p.advance(line, &mut v), 16);
+    assert_eq!(p.read(0x10c), 21);
+    p.write(0xc8, 0x2000, &mut v);
+    assert_eq!(p.advance(line, &mut v), 32);
+    assert_eq!(p.read(0x10c), 22);
+}
+
+#[test]
 fn fractional_lines_and_field_polarity_survive_clone() {
     let (mut p, mut v) = setup();
     regs(

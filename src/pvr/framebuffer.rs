@@ -85,6 +85,10 @@ pub(super) struct Surface {
     control: u32,
 }
 impl Surface {
+    pub(super) fn is_texture(&self) -> bool {
+        self.base & 0x1000000 != 0
+    }
+
     pub fn new(p: &Pvr) -> Self {
         let tiles = p.read(0x13c) as usize;
         let width = ((tiles & 63) + 1) * 32;

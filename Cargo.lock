@@ -901,6 +901,7 @@ dependencies = [
  "retroflux-cpu",
  "retroflux-dsp",
  "retroflux-libretro",
+ "retroflux-recording",
  "retroflux-sdk",
  "retroflux-state",
  "retroflux-test-host",

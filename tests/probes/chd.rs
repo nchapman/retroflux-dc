@@ -1,5 +1,9 @@
 //! Original bootable CHD shared by the SDK and ABI probes.
 pub fn disc() -> Vec<u8> {
+    display_disc(true)
+}
+
+pub fn display_disc(write: bool) -> Vec<u8> {
     // Uncompressed V5 CHD. One metadata hunk, two low-density tracks and
     // twenty high-density sectors containing an original IP program.
     const SECTOR: usize = 2448;
@@ -37,9 +41,26 @@ pub fn disc() -> Vec<u8> {
     }
     let ip = &mut image[3 * HUNK..];
     ip[0x60..0x64].copy_from_slice(b"TEST");
-    // Set FB_R_SIZE to 32 by 8, then SLEEP. The border is opaque black.
-    let words: [u16; 8] = [0xd101, 0xd202, 0x2122, 0x001b, 0x805c, 0xa05f, 0x1c0f, 0];
-    ip[0x300..0x310].copy_from_slice(&words.map(u16::to_le_bytes).concat());
+    // Set FB_R_SIZE to 32 by 8, enable FB_R_CTRL, then SLEEP.
+    let words: [u16; 16] = [
+        0xd104,
+        0xd205,
+        0x2122,
+        0x71e8,
+        0xe205,
+        0x2122,
+        0xd103,
+        if write { 0x2112 } else { 9 },
+        0x001b,
+        9,
+        0x805c,
+        0xa05f,
+        0x1c0f,
+        0,
+        0,
+        0xa500,
+    ];
+    ip[0x300..0x320].copy_from_slice(&words.map(u16::to_le_bytes).concat());
     let pvd = &mut ip[16 * SECTOR..];
     pvd[..7].copy_from_slice(b"\x01CD001\x01");
     pvd[162..166].copy_from_slice(&45017u32.to_be_bytes());

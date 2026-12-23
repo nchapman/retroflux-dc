@@ -24,6 +24,17 @@ fn load(path: &Path) -> TestHost<Core> {
 }
 
 #[test]
+fn display_enable_alone_does_not_present_a_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("idle.chd");
+    fs::write(&path, chd::display_disc(false)).unwrap();
+    let mut host = load(&path);
+    host.run_frames(2).unwrap();
+    assert!(host.video.last_frame().is_none());
+    assert!(!host.audio.samples().is_empty());
+}
+
+#[test]
 fn sdk_boot_replay_and_independent_a1_persistence() {
     assert_eq!(Core::INFO.extensions, ["chd"]);
     assert!(NativeSession::<Core>::load(Content::Bytes(&disc())).is_err());
@@ -36,6 +47,10 @@ fn sdk_boot_replay_and_independent_a1_persistence() {
     drop(file);
     let mut direct = Dreamcast::from_chd(&path).unwrap();
     let mut host = load(&path);
+    assert_eq!(
+        host.session().av_info().frames_per_second,
+        200_000_000. / (263. * 12711.)
+    );
     fs::remove_file(path).unwrap();
     assert_eq!(host.session().system_ram().len(), 16 << 20);
     assert_eq!(host.session().video_ram().len(), 8 << 20);
@@ -66,7 +81,7 @@ fn sdk_boot_replay_and_independent_a1_persistence() {
     );
     assert_eq!(&frame.data[..4], &0xff000000u32.to_ne_bytes());
     assert_eq!(host.session().av_info().sample_rate_hz, 44100.0);
-    assert_eq!(host.audio.samples().len(), 735);
+    assert_eq!(host.audio.samples().len(), 737);
     assert_eq!(host.session().state_bytes(), 64 << 20);
     let mut state = vec![0xaa; 64 << 20];
     host.session().serialize(&mut state).unwrap();
@@ -75,8 +90,8 @@ fn sdk_boot_replay_and_independent_a1_persistence() {
     // scheduler phase, not just two adapters agreeing on the same bug.
     assert!(direct.load_vmu(&save));
     direct.set_input(2, 17747, 0, 246, 65534);
-    direct.run_cycles(3_336_375).unwrap();
-    assert_eq!(direct.drain_audio().count(), 735);
+    direct.run_cycles(3_343_424).unwrap();
+    assert_eq!(direct.drain_audio().count(), 737);
     assert!(direct.save_state().unwrap() == state[4..4 + n]);
     drop(direct);
     assert!(state[4 + n..].iter().all(|b| *b == 0));
@@ -112,28 +127,39 @@ fn local_chd_matches_direct_execution() {
         .unwrap();
     let mut host = load(&path);
     let mut direct = Dreamcast::from_chd(&path).unwrap();
-    host.run_frames(1).unwrap();
-    direct.run_cycles(3_336_375).unwrap();
-    let (width, height, pixels) = direct.scanout();
-    let frame = host.video.last_frame().unwrap();
-    assert_eq!(
-        (width, height),
-        (frame.width as usize, frame.height as usize)
-    );
-    assert!(
-        frame
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .eq(pixels.iter().map(|p| p.to_ne_bytes()))
-    );
-    assert!(
-        direct
-            .drain_audio()
-            .eq(host.audio.samples().iter().map(|s| [s.left, s.right]))
-    );
-    assert!(host.session().system_ram() == direct.ram());
-    assert!(host.save_ram().unwrap() == direct.vmu());
+    // Boot can leave the first field blank. Compare every field until an
+    // image arrives, and fail if both paths silently stop presenting.
+    for _ in 0..10 {
+        let start = host.audio.samples().len();
+        host.run_frames(1).unwrap();
+        let display = direct.run_field().unwrap();
+        assert_eq!(host.video.last_frame().is_some(), display);
+        assert!(
+            direct.drain_audio().eq(host.audio.samples()[start..]
+                .iter()
+                .map(|s| [s.left, s.right]))
+        );
+        assert!(host.session().system_ram() == direct.ram());
+        assert!(host.save_ram().unwrap() == direct.vmu());
+        if !display {
+            continue;
+        }
+        let (width, height, pixels) = direct.scanout();
+        let frame = host.video.last_frame().unwrap();
+        assert_eq!(
+            (width, height),
+            (frame.width as usize, frame.height as usize)
+        );
+        assert!(
+            frame
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .eq(pixels.iter().map(|p| p.to_ne_bytes()))
+        );
+        return;
+    }
+    panic!("no image in first ten boot fields");
 }

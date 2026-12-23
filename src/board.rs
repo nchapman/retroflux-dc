@@ -195,6 +195,9 @@ impl Board {
             0x04..=0x07 | 0x11 | 0x13 => {
                 let (index, banked) = self.video_offset(addr);
                 if !banked || size > 1 {
+                    if banked {
+                        self.pvr.framebuffer_write(addr);
+                    }
                     put(&mut self.vram, index, size, value);
                 }
             }
@@ -341,6 +344,20 @@ impl Bus for Board {
         self.write(addr, 4, value)
     }
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
+        // Direct, uncached instruction RAM needs neither TLB bookkeeping nor
+        // device dispatch. Recheck every fetch: the previous instruction may
+        // have changed CCR, MMUCR or privilege, including in a delay slot.
+        let phys = addr & 0x1fff_ffff;
+        if phys & 0x1c00_0001 == 0x0c00_0000
+            && match addr >> 29 {
+                0..=3 => self.mmu.read(0x10) & 1 == 0 && self.mmu.ccr() & 0x100 == 0,
+                4 => self.mmu.privileged && self.mmu.ccr() & 0x100 == 0,
+                5 => self.mmu.privileged,
+                _ => false,
+            }
+        {
+            return Ok(get(&self.ram, phys as usize & 0xff_ffff, 2) as u16);
+        }
         Ok(self.read(addr, 2, Access::Fetch)? as u16)
     }
     fn bios(&mut self, cpu: &mut crate::sh4::Cpu) -> Result<(), Fault> {

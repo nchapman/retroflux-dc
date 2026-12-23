@@ -1,37 +1,28 @@
 //! Route BIOS accesses through the same bus as guest instructions. The packet
-//! engine and BIOS share the underlying immutable disc, not their seek state.
+//! engine and BIOS operate on the same mounted drive and CD-DA transport.
 use super::Board;
 use crate::gdrom::Drive;
 use crate::sh4::{
     Cpu, Fault,
-    reios::{Disc, Reios},
+    reios::{GdBus, Reios},
 };
 
 #[derive(Clone)]
 pub(super) struct Firmware {
     bios: Reios,
-    media: Media,
 }
 
-#[derive(Clone)]
-struct Media {
-    reader: Drive,
-    irq: Option<bool>,
-}
-
-impl Disc for Media {
-    fn read_sector(&mut self, fad: u32, data: &mut [u8; 2048]) -> Result<(), Fault> {
-        self.reader.read_sector(fad, data).map_err(|_| Fault::Read)
-    }
-    fn toc(&self, high: bool) -> [u8; 408] {
-        self.reader.toc(high)
+impl GdBus for Board {
+    fn drive(&mut self) -> &mut Drive {
+        &mut self.drive
     }
     fn dma_irq(&mut self, raised: bool) {
-        self.irq = Some(raised);
+        let normal = self.holly.reg(0x6900) & !(1 << 14);
+        self.holly.set(0x6900, normal | (u32::from(raised) << 14));
     }
 }
 
-crate::snapshot::record!(Firmware {bios} skip {media});
+crate::snapshot::record!(Firmware { bios });
 
 // Availability is determined by the loaded content, never by the state.
 impl crate::snapshot::Field for Option<Firmware> {
@@ -63,10 +54,6 @@ impl Board {
         board.flash.format_retail();
         board.firmware = Some(Firmware {
             bios: Reios::default(),
-            media: Media {
-                reader: drive.clone(),
-                irq: None,
-            },
         });
         board.drive = drive;
         board
@@ -74,24 +61,20 @@ impl Board {
 
     fn with_bios(
         &mut self,
-        call: impl FnOnce(&mut Reios, &mut Board, &mut Media) -> Result<(), Fault>,
+        call: impl FnOnce(&mut Reios, &mut Board) -> Result<(), Fault>,
     ) -> Result<(), Fault> {
         let mut fw = self.firmware.take().ok_or(Fault::Unsupported)?;
-        let result = call(&mut fw.bios, self, &mut fw.media);
-        if let Some(raised) = fw.media.irq.take() {
-            let normal = self.holly.reg(0x6900) & !(1 << 14);
-            self.holly.set(0x6900, normal | (u32::from(raised) << 14));
-        }
+        let result = call(&mut fw.bios, self);
         self.firmware = Some(fw);
         result
     }
     pub(super) fn dispatch_bios(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
-        self.with_bios(|bios, bus, disc| bios.trap(cpu, bus, disc))
+        self.with_bios(|bios, bus| bios.trap(cpu, bus))
     }
     pub(crate) fn clock_bios(&mut self, cycles: u32) -> Result<(), Fault> {
         if self.firmware.is_none() {
             return Ok(());
         }
-        self.with_bios(|bios, bus, disc| bios.advance(cycles, bus, disc))
+        self.with_bios(|bios, bus| bios.advance(cycles, bus))
     }
 }

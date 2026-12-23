@@ -1,6 +1,6 @@
 //! Single-request BIOS GD server. Command completion is consumed by polling,
 //! independent of the drive's packet interface and of DMA transfer callbacks.
-use super::{Bus, Cpu, Disc, ERROR, Fault, audio::Audio, sectors, store};
+use super::{Bus, Cpu, ERROR, Fault, GdBus, sectors, store};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -38,14 +38,13 @@ pub(super) struct Server {
     dma_done: bool,
     deadline: u32,
     mode: [u32; 4],
-    audio: Audio,
 }
 
 retroflux_state::state_tags!(crate::snapshot::Field,retroflux_state::Error,fn size, save,load;
  State {Idle=0,Busy=1,Complete=2,More=3,Failed=255});
 crate::snapshot::record!(Stream {fad,offset,left,total}
  check |s| s.left<=s.total => crate::snapshot::invalid("GD remaining length"));
-crate::snapshot::record!(Server {id,next,state,command,args,result,current,stream,callback,argument,dma_done,deadline,mode,audio}
+crate::snapshot::record!(Server {id,next,state,command,args,result,current,stream,callback,argument,dma_done,deadline,mode}
  check |s| (s.state!=State::More || s.stream.offset<2048) && (s.deadline==0 || s.stream.total<=u32::MAX/2048) => crate::snapshot::invalid("GD transfer offset"));
 
 impl Default for Server {
@@ -64,7 +63,6 @@ impl Default for Server {
             dma_done: false,
             deadline: 0,
             mode: [0, 180, 0x19, 8],
-            audio: Audio::default(),
         }
     }
 }
@@ -77,12 +75,7 @@ fn words(bus: &mut impl Bus, addr: u32, values: &[u32]) -> Result<(), Fault> {
 }
 
 impl Server {
-    pub(super) fn call(
-        &mut self,
-        cpu: &mut Cpu,
-        bus: &mut impl Bus,
-        disc: &mut impl Disc,
-    ) -> Result<(), Fault> {
+    pub(super) fn call(&mut self, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
         let (a, b, op) = (cpu.r[4], cpu.r[5], cpu.r[7]);
         if cpu.r[6] != 0 {
             if op == 0 {
@@ -100,17 +93,16 @@ impl Server {
             2 if self.state == State::Busy
                 || (self.state == State::More && self.command == PIO_CHUNK) =>
             {
-                self.execute(cpu, bus, disc)?
+                self.execute(cpu, bus)?
             }
             3 => {
                 *self = Self {
                     mode: self.mode,
-                    audio: self.audio,
                     ..Self::default()
                 }
             }
             4 => {
-                let playing = self.state == State::More || self.audio.playing();
+                let playing = self.state == State::More || bus.drive().unit_playing();
                 words(bus, a, &[if playing { 3 } else { 1 }, 0x80])?;
                 cpu.r[0] = 0;
             }
@@ -123,7 +115,7 @@ impl Server {
                         self.invoke(cpu);
                         self.dma_done = false;
                     }
-                    disc.dma_irq(false);
+                    bus.dma_irq(false);
                 }
             }
             6 | 12 => {
@@ -134,7 +126,7 @@ impl Server {
                 } else {
                     self.args[..2].copy_from_slice(&[dest, size]);
                     if op == 6 {
-                        self.chunk(true, cpu, bus, disc)?;
+                        self.chunk(true, cpu, bus)?;
                     } else {
                         self.command = PIO_CHUNK;
                     }
@@ -218,21 +210,16 @@ impl Server {
         }
     }
 
-    fn execute(
-        &mut self,
-        cpu: &mut Cpu,
-        bus: &mut impl Bus,
-        disc: &mut impl Disc,
-    ) -> Result<(), Fault> {
+    fn execute(&mut self, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
         let [a, b, c, d] = self.args;
         let fad = a & 0xffffff;
         match self.command {
             0x10 => {
                 let size = b.checked_mul(2048).ok_or(Fault::Read)?;
-                sectors(bus, disc, fad, size, c)?;
+                sectors(bus, fad, size, c)?;
                 self.current = (fad + b).wrapping_sub(1);
                 self.result[2] = size;
-                self.audio.stop();
+                bus.drive().hle_audio(self.command, self.args);
             }
             0x11 => {
                 if self.deadline != 0 {
@@ -240,7 +227,7 @@ impl Server {
                 }
                 b.checked_mul(2048).ok_or(Fault::Read)?;
                 self.current = fad;
-                self.audio.stop();
+                bus.drive().hle_audio(self.command, self.args);
                 if b != 0 {
                     // Regular DMA counts sectors. Split requests below count bytes.
                     self.stream = Stream {
@@ -254,17 +241,17 @@ impl Server {
                 }
             }
             0x13 => {
-                let mut table = disc.toc(a == 1);
+                let mut table = bus.drive().toc(a == 1);
                 for word in table.as_chunks_mut::<4>().0 {
                     word.reverse();
                 }
                 store(bus, b, &table)?;
             }
-            0x14..=0x17 | 0x1b | 0x21 => self.audio.command(self.command, self.args, disc),
+            0x14..=0x17 | 0x1b | 0x21 => bus.drive().hle_audio(self.command, self.args),
             0x18 => {
                 self.callback = 0;
                 self.stream.left = 0;
-                self.audio.stop();
+                bus.drive().hle_audio(self.command, self.args);
             }
             0x1c | 0x26 | 0x27 => {
                 let total = b.checked_mul(2048).ok_or(Fault::Read)?;
@@ -288,10 +275,7 @@ impl Server {
                 self.result[2] = 10;
             }
             0x22 => {
-                if self.audio.playing() {
-                    self.current = self.audio.position(self.current);
-                }
-                let data = self.audio.subcode(disc, self.current, a);
+                let data = bus.drive().hle_subcode(&mut self.current, a);
                 if b == u32::from(data[3]) {
                     store(bus, c, &data[..b as usize])?;
                     self.result[2] = b;
@@ -301,14 +285,14 @@ impl Server {
                 }
             }
             0x24 => {
-                let status = self.audio.status(disc, self.current);
+                let status = bus.drive().hle_status(self.current);
                 for (addr, value) in self.args.into_iter().zip(status) {
                     bus.write32(addr, value)?;
                 }
                 self.result[2] = 10;
             }
             0x28 => store(bus, a, b"GDC Version 1.10 1999-03-31\x02")?,
-            DMA_CHUNK | PIO_CHUNK => self.chunk(self.command == DMA_CHUNK, cpu, bus, disc)?,
+            DMA_CHUNK | PIO_CHUNK => self.chunk(self.command == DMA_CHUNK, cpu, bus)?,
             // GETTOC (old), REQ_SES and unrecognized commands complete without data.
             _ => (),
         }
@@ -326,13 +310,7 @@ impl Server {
         }
     }
 
-    fn chunk(
-        &mut self,
-        dma: bool,
-        cpu: &mut Cpu,
-        bus: &mut impl Bus,
-        disc: &mut impl Disc,
-    ) -> Result<(), Fault> {
+    fn chunk(&mut self, dma: bool, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
         let stream = &mut self.stream;
         let mut dest = if dma {
             physical(self.args[0])
@@ -342,7 +320,7 @@ impl Server {
         let mut left = self.args[1].min(stream.left);
         let mut sector = [0; 2048];
         while left != 0 {
-            disc.read_sector(stream.fad, &mut sector)?;
+            bus.read_sector(stream.fad, &mut sector)?;
             let size = left.min(2048 - stream.offset);
             store(
                 bus,
@@ -365,7 +343,7 @@ impl Server {
             if stream.left == 0 {
                 self.state = State::Complete;
             }
-            disc.dma_irq(true);
+            bus.dma_irq(true);
         } else {
             self.result[2] = stream.total - stream.left;
             self.result[3] = 0;
@@ -374,18 +352,12 @@ impl Server {
         Ok(())
     }
 
-    pub(super) fn advance(
-        &mut self,
-        mut cycles: u32,
-        bus: &mut impl Bus,
-        disc: &mut impl Disc,
-    ) -> Result<(), Fault> {
-        self.audio.advance(cycles);
+    pub(super) fn advance(&mut self, mut cycles: u32, bus: &mut impl GdBus) -> Result<(), Fault> {
         while self.deadline != 0 && cycles >= self.deadline {
             cycles -= self.deadline;
             let stream = &mut self.stream;
             let count = stream.left.min(5);
-            sectors(bus, disc, stream.fad, count * 2048, physical(stream.offset))?;
+            sectors(bus, stream.fad, count * 2048, physical(stream.offset))?;
             stream.fad += count;
             stream.offset = stream.offset.wrapping_add(count * 2048);
             stream.left -= count;
@@ -393,6 +365,7 @@ impl Server {
             self.result[2] = (stream.total - stream.left) * 2048;
             self.deadline = delay(stream.left);
             if stream.left == 0 {
+                bus.drive().hle_dma_complete();
                 self.state = State::Complete;
                 self.command = 0;
             }

@@ -3,14 +3,14 @@ mod state;
 use super::*;
 use std::{fs, path::PathBuf};
 
-struct Image(PathBuf);
+pub(crate) struct Image(PathBuf);
 impl Drop for Image {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 impl Image {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "retroflux-gd-{}-{:?}",
             std::process::id(),
@@ -19,7 +19,7 @@ impl Image {
         fs::create_dir(&path).unwrap();
         Self(path)
     }
-    fn gdi(&self) -> Drive {
+    pub(crate) fn gdi(&self) -> Drive {
         fs::write(self.0.join("disc.gdi"), "3\n1 0 4 2048 low.bin 0\n2 1 0 2352 sound.raw 0\n3 45000 4 2352 \"high density.bin\" 16\n").unwrap();
         fs::write(self.0.join("low.bin"), [1; 2048]).unwrap();
         fs::write(self.0.join("sound.raw"), [2; 2352]).unwrap();
@@ -35,7 +35,7 @@ impl Image {
         Drive::open(self.0.join("disc.gdi")).unwrap()
     }
 }
-fn packet(d: &mut Drive, bytes: &[u8]) {
+pub(crate) fn packet(d: &mut Drive, bytes: &[u8]) {
     d.write(0x709c, 1, 0xa0);
     assert_eq!(d.read(0x7088, 1), 1);
     let mut p = [0; 12];

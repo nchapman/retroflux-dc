@@ -105,6 +105,25 @@ impl Dreamcast {
     /// Reports an unhandled device or blocked CPU exception at its issuing PC,
     /// or an exhausted guest clock.
     pub fn run_cycles(&mut self, cycles: u32) -> Result<(), String> {
+        self.run_budget(cycles, false)
+    }
+
+    /// Run through the first scheduler slice containing SPG line zero.
+    /// Returns whether a display image is available.
+    ///
+    /// # Errors
+    /// Reports CPU faults or a guest repeatedly restarting the video clock
+    /// without completing a field within the audio staging window.
+    pub fn run_field(&mut self) -> Result<bool, String> {
+        self.run_budget(18_000_000, true)?;
+        Ok(self.board.pvr.has_image())
+    }
+
+    pub(crate) fn field_rate(&self) -> f64 {
+        self.board.pvr.field_rate()
+    }
+
+    fn run_budget(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
         self.requested = self
             .requested
             .checked_add(u64::from(cycles))
@@ -124,16 +143,28 @@ impl Dreamcast {
                 .checked_add(elapsed)
                 .ok_or("guest clock exhausted")?;
             if self.ticks >= self.next_slice {
+                // SPG_LOAD, SPG_CONTROL and the pixel divider can restart
+                // the field mid-step. Observe the final mode of each slice.
+                let field_end =
+                    stop_at_field && self.board.pvr.cycles_to_field_end() <= SLICE as u32;
                 self.board.advance(SLICE as u32);
                 self.board
                     .clock_bios(SLICE as u32)
                     .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
                 self.cpu.poll_interrupt(&mut self.board);
+                let deadline = self.next_slice;
                 self.next_slice = self
                     .next_slice
                     .checked_add(SLICE)
                     .ok_or("guest clock exhausted")?;
+                if field_end {
+                    self.requested = deadline;
+                    return Ok(());
+                }
             }
+        }
+        if stop_at_field {
+            return Err("SPG did not complete a field before the audio deadline".into());
         }
         Ok(())
     }

@@ -294,6 +294,16 @@ fn flash_requires_unlock_and_only_programs_zeroes() {
 }
 
 #[test]
+fn composite_cable_pins_are_independent_of_controller_loopback() {
+    let mut b = Board::default();
+    assert_eq!(b.read16(0xff80_0030).unwrap(), 0x300);
+    b.write32(0xff80_002c, 11).unwrap();
+    assert_eq!(b.read16(0xff80_0030).unwrap(), 0x303);
+    b.write16(0xff80_0030, 2).unwrap();
+    assert_eq!(b.read16(0xff80_0030).unwrap(), 0x300);
+}
+
+#[test]
 fn rtc_write_gate_and_rollover() {
     let mut b = Board::default();
     let rtc = 0xa071_0000;
@@ -304,6 +314,47 @@ fn rtc_write_gate_and_rollover() {
     assert_eq!(b.read16(rtc + 4).unwrap(), 65535);
     b.advance(1);
     assert_eq!(b.read16(rtc).unwrap(), 4);
+}
+
+#[test]
+fn instruction_fetch_matches_bus_across_mapping_and_privilege_changes() {
+    let mut fast = Board::default();
+    fast.write32(0xacff_fffc, 0x1234_5678).unwrap();
+    let mut slow = fast.clone();
+    for ccr in [0, 0x100, 0x8100, 0x900, 0] {
+        for at in [0, 1] {
+            for b in [&mut fast, &mut slow] {
+                b.status(1 << 30);
+                b.write32(CCN + 0x1c, ccr).unwrap();
+                b.write32(CCN + 0x10, at).unwrap();
+            }
+            for sr in [1 << 30, 0] {
+                fast.status(sr);
+                slow.status(sr);
+                for segment in 0..8 {
+                    for low in [
+                        0x0bff_fffe,
+                        0x0c00_0000,
+                        0x0cff_fffe,
+                        0x0fff_fffe,
+                        0x0fff_ffff,
+                        0x1000_0000,
+                    ] {
+                        let addr = segment << 29 | low;
+                        let reference = slow.read(addr, 2, Access::Fetch).map(|v| v as u16);
+                        assert_eq!(
+                            fast.fetch(addr),
+                            reference,
+                            "{addr:08x} {ccr:x} {at} {sr:x}"
+                        );
+                        for offset in [0, 12, 16] {
+                            assert_eq!(fast.mmu.read(offset), slow.mmu.read(offset));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

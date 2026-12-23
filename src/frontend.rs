@@ -11,9 +11,8 @@ use retroflux_sdk::{
     FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Pixels, Step, StereoSample,
 };
 
-// 525 lines at 858 dots, rounded down per scanline as in the SPG. An
-// integer frame budget preserves the SH-4 scheduler's overshoot on restore.
-const FRAME_CYCLES: u32 = 525 * (858 * 200 / 27);
+// Flycast reports reset SPG timing at load, before IP reprograms it.
+const RESET_FIELD_CYCLES: u32 = 263 * (858 * 400 / 27);
 const STATE_SIZE: usize = 64 << 20;
 
 /// Joypad B reverses the no-content bar.
@@ -109,7 +108,7 @@ impl Console {
                     height: 480,
                     aspect_ratio: Some(4. / 3.),
                 },
-                frames_per_second: 200_000_000. / f64::from(FRAME_CYCLES),
+                frames_per_second: 200_000_000. / f64::from(RESET_FIELD_CYCLES),
                 sample_rate_hz: 44_100.,
             },
         }
@@ -127,15 +126,26 @@ impl Console {
         let axis = |key: Button| trigger(frame.input(0, analog(2, key as u32)), pad.pressed(key));
         self.dc
             .set_input(buttons(pad), x, y, axis(Button::L2), axis(Button::R2));
-        self.dc.run_cycles(FRAME_CYCLES)?;
+        #[cfg(feature = "profile")]
+        let start = self.dc.ticks();
+        let display = self.dc.run_field()?;
         frame.copy_save_ram_from(self.dc.vmu())?;
         self.audio.clear();
         self.audio.extend(self.dc.drain_audio());
         frame.write_audio_pairs(&self.audio)?;
         #[cfg(feature = "profile")]
-        crate::profile::console_frame(FRAME_CYCLES, self.audio.len());
+        crate::profile::console_frame((self.dc.ticks() - start) as u32, self.audio.len());
+        if !display {
+            return Ok(());
+        }
         let (w, h, pixels) = self.dc.scanout();
         let mut mode = self.av;
+        let rate = self.dc.field_rate();
+        if rate < 100. {
+            mode.frames_per_second = rate;
+        }
+        // Preserve the reference renderer's f32 screen stretch rounding.
+        mode.geometry.aspect_ratio = Some((4.0_f32 / 3.0) * 100.0 / 100.0);
         mode.geometry.width = w as u32;
         mode.geometry.height = h as u32;
         if mode != self.av {

@@ -13,23 +13,29 @@ ISO root, and enters **guest code** at `ac008300`. The game is loaded at
 - On power-on, use a fresh zeroed board with `Reios::boot_rom()` (2 MiB),
   `Cpu::default()` and `Reios::default()`. The ROM contains the reset opcode
   and the three compatibility words, not the upstream font resource.
-- Route `085b` to `Reios::trap(cpu, bus, disc)` **after** advancing PC by two.
+- Route `085b` to `Reios::trap(cpu, bus)` **after** advancing PC by two.
   This includes the first fetch at `a0000000`. Flycast classifies it as a
   100-cycle control instruction. The caller charges it. Trap dispatch aliases
   P0/P1/P2, returns through PR unless redirected, and leaves an unknown trap
   at the following instruction. A BIOS menu reboot changes PC without
   power-cycling the machine.
-- `Disc::read_sector(&mut self, fad: u32, data: &mut [u8; 2048]) -> Result<(), Fault>`
-  reads one absolute **FAD**. `Disc::toc(&self, high_density: bool) -> [u8; 408]`
-  returns packet order, not BIOS word order. Override `Disc::dma_irq(&mut self,
-  raised: bool)` to route multi-DMA completion and acknowledgment to Holly
-  normal bit 14. The default has no interrupt sink.
-- Call `Reios::advance(cycles, bus, disc)` with elapsed SH-4 cycles, including
+- `GdBus` extends the CPU bus with access to the board's packet `Drive`.
+  `read_sector` reads one 2048-byte sector at an absolute **FAD**. TOC data
+  comes from this same drive in packet order, not BIOS word order. `dma_irq`
+  routes multi-DMA completion and acknowledgment to Holly normal bit 14.
+- Call `Reios::advance(cycles, bus)` with elapsed SH-4 cycles, including
   sleep. Ordinary DMA starts on EXEC_SERVER and progresses without polling;
   leaving out this call leaves it busy. The next burst is five sectors after
   1,000,000 cycles when more than five remain; otherwise it is the entire
   tail after 4,096 cycles per sector. Overshoot carries into the next burst.
-  Clone REIOS **along with** CPU, board and drive to preserve partial requests.
+  The board owns both REIOS and the drive; snapshot it with the CPU.
+- BIOS and packet CD-DA commands share the drive's transport and unit status.
+  Only AICA fetching a sector advances playback (588 stereo frames per sector).
+  Pause, stop and seek affect the next fetch, not already buffered samples.
+  BIOS play accepts a 32-bit repeat count; packet play takes four bits. Exactly
+  15 loops indefinitely. The BIOS and packet data cursors remain separate when
+  playback is inactive. State version 2 saves the transport once, along with the
+  board's partial PCM buffer and cursor; version 1 states are incompatible.
 - System, font, flash, both GD vectors and misc use the CPU bus. Flash is the
   board's NOR, not a second backing store. Boot reads factory data and the
   newest allocated, CRC-valid system settings record. SYSINFO_INIT clears the
@@ -45,15 +51,15 @@ complete without output. Reads stay at 2048 bytes. Font address and lock calls
 work but glyph storage is blank; SYSINFO_ICON only reports the reference size.
 
 This is not a BIOS menu, ELF, MIL-CD or arcade loader. It assumes NTSC and a
-mounted GD, not lid changes or packet-drive sense errors. Audio position is
-clocked at 75 frames/second using TOC boundaries; it does not feed PCM to AICA
-or synchronize the packet drive's independent mode and playback state. The
-board's NOR command interface protects the factory sector even from HLE writes,
+mounted GD, not lid changes or packet-drive sense errors. BIOS mode settings
+remain independent of packet mode settings. The board's NOR command interface
+protects the factory sector even from HLE writes,
 unlike Flycast's direct flash array access. Misc init issues a GDSTARD write;
 a board that treats `005f74f4` as read-only needs an internal latch update.
 No external firmware, fonts, game data or host clock are read by REIOS.
 
-Run `cargo test --lib sh4::reios` when declared by the SH-4 module. Tests use
+Run `cargo test --lib sh4::reios`. Tests exercise retail board traps, mixed
+packet/BIOS transport commands, AICA PCM and mid-sector restore. They also use
 an original synthetic image, including an SH-4 bootstrap and a two-sector
 root. A local ROM-free comparison also ran the pinned `gdrom_hle.cpp` twice
 with a memory bus, scheduled callbacks and sectors filled with the low FAD
@@ -87,3 +93,6 @@ Paths below are relative to `core/`:
   `hw/sh4/sh4_opcode_list.cpp`, `hw/sh4/sh4_sched.h`, `hw/gdrom/gdromv3.cpp`,
   `imgread/common.{cpp,h}` and `imgread/ImgReader.cpp` for callers, timing,
   track and subchannel semantics.
+- `hw/aica/sgc_if.cpp` (Reicast, GPL-2.0-or-later) for the CD-DA sector
+  refill cadence. It credits Neill Corlett's Highly_Theoretical library for
+  unrelated PLFO and FEG code.

@@ -43,6 +43,7 @@ retroflux-sdk.workspace = true
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "wgsl"], optional = true }
 
 [dev-dependencies]
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
 retroflux-compare = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
 retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
 tempfile = "3"
