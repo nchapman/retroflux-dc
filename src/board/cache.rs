@@ -89,7 +89,64 @@ fn array_index(addr: u32) -> usize {
     }
 }
 
+// A one-line shortcut for repeated fetches from directly mapped, cached
+// main RAM. No extra bus reads: copy only the line that the emulated
+// I-cache has already filled. Operand writes must NOT refresh this copy.
+pub(super) struct FetchLine {
+    base: u32,
+    bytes: [u8; 32],
+}
+
+impl Default for FetchLine {
+    fn default() -> Self {
+        Self {
+            base: u32::MAX,
+            bytes: [0; 32],
+        }
+    }
+}
+
+// State restore loads into a clone. Never carry this derived view across
+// that boundary; the serialized cache lines are the source of truth.
+impl Clone for FetchLine {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl FetchLine {
+    pub(super) fn invalidate(&mut self) {
+        self.base = u32::MAX;
+    }
+
+    #[inline(always)]
+    pub(super) fn get(&self, addr: u32) -> Option<u16> {
+        // Keep bit zero in the comparison so odd addresses still fault.
+        (addr & !0x1e == self.base).then(|| self.word(addr))
+    }
+
+    fn word(&self, addr: u32) -> u16 {
+        u16::from_le_bytes(self.bytes.as_chunks::<2>().0[(addr as usize >> 1) & 15])
+    }
+}
+
 impl Board {
+    #[inline(never)]
+    pub(super) fn fetch_miss(&mut self, addr: u32) -> Result<u16, Fault> {
+        // Even a translated fetch can evict the line behind the shortcut.
+        self.fetch_line.invalidate();
+        let phys = addr & 0x1fff_ffff;
+        if phys & 0x1c00_0001 == 0x0c00_0000 && self.direct_mapping(addr) {
+            if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch) {
+                self.fetch_line.bytes = *self.fill(index, phys);
+                self.fetch_line.base = addr & !31;
+                return Ok(self.fetch_line.word(addr));
+            }
+            return Ok(self.ram_opcode(phys));
+        }
+        Ok(self.read(addr, 2, Access::Fetch)? as u16)
+    }
+
     fn write_back(&mut self, index: usize) {
         let line = self.caches.0[index];
         if line.address & 3 != 3 || self.mmu.ocr_enabled() && index & 128 != 0 {
@@ -164,6 +221,9 @@ impl Board {
     pub(super) fn write_cache_array(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
         let index = array_index(addr);
         let instruction = index >= INSTRUCTIONS;
+        if instruction {
+            self.fetch_line.invalidate();
+        }
         if addr & 0x0100_0000 != 0 {
             self.caches.write(index, addr & !3, 4, value, false);
             return Ok(());

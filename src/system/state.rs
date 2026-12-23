@@ -4,6 +4,19 @@ use super::{Dreamcast, SLICE};
 use crate::snapshot::{Field, invalid, record};
 use retroflux_state::{Reader, Result, Writer};
 
+#[test]
+fn restore_replaces_the_last_fetched_instruction_line() {
+    use crate::sh4::Bus;
+    let mut dc = Dreamcast::from_program(&[9, 0]).unwrap();
+    dc.board.write32(0xff00_001c, 0x100).unwrap();
+    assert_eq!(dc.board.fetch(super::ENTRY).unwrap(), 9);
+    let state = dc.save_state().unwrap();
+    dc.board.write32(0xf100_0000, 0xe011).unwrap();
+    assert_eq!(dc.board.fetch(super::ENTRY).unwrap(), 0xe011);
+    dc.restore_state(&state).unwrap();
+    assert_eq!(dc.board.fetch(super::ENTRY).unwrap(), 9);
+}
+
 const MAGIC: &[u8; 4] = b"RFDC";
 const VERSION: u16 = 6;
 const HEADER: usize = 4 + 2 + 32;

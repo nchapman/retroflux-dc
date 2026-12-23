@@ -42,6 +42,7 @@ pub(crate) struct Board {
     cdda_pos: usize,
     queues: [u8; 64],
     ocr: Box<[u8]>,
+    fetch_line: cache::FetchLine,
     caches: cache::Caches,
     mmu: Mmu,
     chip: OnChip,
@@ -54,7 +55,7 @@ pub(crate) struct Board {
 }
 
 crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
- skip {boot}
+ skip {boot,fetch_line}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
 
@@ -69,6 +70,7 @@ impl Board {
         assert_eq!(boot.len(), 2 * MIB, "expected 2 MiB boot ROM");
         Self {
             boot,
+            fetch_line: cache::FetchLine::default(),
             firmware: None,
             flash: Flash::default(),
             ram: vec![0; 16 * MIB].into_boxed_slice(),
@@ -249,6 +251,8 @@ impl Board {
                 if addr == 0xff00_001c {
                     self.caches.invalidate(value);
                 }
+                // CCR, MMUCR and aliases can change the next fetch.
+                self.fetch_line.invalidate();
                 self.mmu.write(addr & 0xffff, value);
             }
             0xff if addr >> 16 == 0xffa0 => self.write_dmac(addr & 0xffff, value),
@@ -427,20 +431,15 @@ impl Bus for Board {
     }
     #[inline(always)]
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
-        // Direct RAM needs neither TLB bookkeeping nor device dispatch.
-        // Recheck every fetch: the previous instruction may
-        // have changed CCR, MMUCR or privilege, including in a delay slot.
-        let phys = addr & 0x1fff_ffff;
-        if phys & 0x1c00_0001 == 0x0c00_0000 && self.direct_mapping(addr) {
-            if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch) {
-                let line = self.fill(index, phys);
-                return Ok(u16::from_le_bytes(
-                    line.as_chunks::<2>().0[((addr as usize) >> 1) & 15],
-                ));
-            }
-            return Ok(self.ram_opcode(phys));
+        if let Some(op) = self.fetch_line.get(addr) {
+            return Ok(op);
         }
-        Ok(self.read(addr, 2, Access::Fetch)? as u16)
+        // Before the instruction cache is enabled, privileged P1 RAM
+        // fetches need neither translation nor a line lookup.
+        if addr & 0xfc00_0001 == 0x8c00_0000 && self.mmu.privileged && self.mmu.ccr() & 0x100 == 0 {
+            return Ok(self.ram_opcode(addr));
+        }
+        self.fetch_miss(addr)
     }
     fn bios(&mut self, cpu: &mut crate::sh4::Cpu) -> Result<(), Fault> {
         self.dispatch_bios(cpu)
@@ -450,6 +449,7 @@ impl Bus for Board {
         Ok(())
     }
     fn status(&mut self, sr: u32) {
+        self.fetch_line.invalidate();
         self.mmu.privileged = sr & (1 << 30) != 0;
     }
     fn event(&mut self, offset: u32, value: u32) {

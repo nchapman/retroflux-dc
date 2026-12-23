@@ -397,6 +397,40 @@ fn instruction_fetch_matches_bus_across_mapping_and_privilege_changes() {
 }
 
 #[test]
+fn consecutive_fetches_observe_instruction_array_edits_and_eviction() {
+    let mut b = Board::default();
+    b.write32(CCN + 0x1c, 0x100).unwrap();
+    b.write32(0xac00_0000, 0x1234_0009).unwrap();
+    assert_eq!(b.fetch(RAM).unwrap(), 9);
+    b.write32(0xf100_0000, 0xe011_0009).unwrap();
+    assert_eq!(b.fetch(RAM + 2).unwrap(), 0xe011);
+    b.write32(0xf000_0000, 0).unwrap();
+    assert_eq!(b.fetch(RAM + 2).unwrap(), 0x1234);
+
+    // An uncached RAM write alone does not make the I-cache coherent.
+    b.write16(0xac00_0002, 0xe012).unwrap();
+    assert_eq!(b.fetch(RAM + 2).unwrap(), 0x1234);
+    b.fetch(RAM + 0x2000).unwrap();
+    assert_eq!(b.fetch(RAM + 2).unwrap(), 0xe012);
+}
+
+#[test]
+fn consecutive_fetches_recheck_alignment_privilege_and_translation() {
+    let mut b = Board::default();
+    b.write32(CCN + 0x1c, 0x100).unwrap();
+    b.fetch(RAM).unwrap();
+    assert_eq!(b.fetch(RAM + 1), Err(Fault::Read));
+    b.fetch(RAM).unwrap();
+    b.status(0);
+    assert_eq!(b.fetch(RAM + 2), Err(Fault::Read));
+    b.status(1 << 30);
+    let user = RAM & 0x1fff_ffff;
+    b.fetch(user).unwrap();
+    b.write32(CCN + 0x10, 1).unwrap();
+    assert_eq!(b.fetch(user + 2), Err(Fault::TlbRead));
+}
+
+#[test]
 fn writeback_invalidation_and_split_instruction_cache() {
     let mut b = Board::default();
     let uncached = 0xac00_0000;
@@ -414,6 +448,10 @@ fn writeback_invalidation_and_split_instruction_cache() {
     b.write8(RAM, 77).unwrap();
     b.cache(0x0093, RAM).unwrap();
     assert_eq!(b.read8(RAM).unwrap(), 0x11);
+    // OCBI discards operand data only. Even an uncached RAM change
+    // remains invisible to an already valid instruction line.
+    b.write16(uncached, 0xe022).unwrap();
+    assert_eq!(b.fetch(RAM).unwrap(), 0xe011);
     b.write16(RAM, 0xbeef).unwrap();
     b.cache(0x00a3, RAM).unwrap();
     assert_eq!(b.read16(uncached).unwrap(), 0xbeef);
