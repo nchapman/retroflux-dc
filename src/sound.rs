@@ -24,9 +24,11 @@ pub(crate) struct Sound {
     overshoot: u32,
 }
 
-// The longest ARM step is LDM with all registers including PC (6 + 2 + 32 + 1).
+// One final block can overrun even at zero credit. At most 32 words,
+// each bounded by the 41 clocks of LDM with every register including PC.
+const MAX_DEBT: u32 = 32 * 41;
 record!(Sound { wave, aica, arm, phase, overshoot }
-    check |s| s.phase < SAMPLE_CLOCKS && s.overshoot < 41 => invalid("sound clock phase or ARM overshoot")
+    check |s| s.phase < SAMPLE_CLOCKS && s.overshoot <= MAX_DEBT => invalid("sound clock phase or ARM overshoot")
 );
 
 impl Default for Sound {
@@ -47,10 +49,17 @@ impl Sound {
     }
 
     pub(crate) fn write(&mut self, addr: u32, size: usize, value: u32) {
+        self.write_mode::<true>(addr, size, value);
+    }
+
+    fn write_mode<const BLOCK: bool>(&mut self, addr: u32, size: usize, value: u32) {
         let held = self.aica.arm_reset();
         self.aica.write(addr, size, value, &mut self.wave);
         if held && !self.aica.arm_reset() {
-            // ARMRST resets the core, not Flycast's scheduler debt.
+            // CYCL_CNT is in the register file, unlike arm7ClockTicks.
+            if BLOCK {
+                self.overshoot = 0;
+            }
             self.arm = Arm7::default();
         }
     }
@@ -59,18 +68,26 @@ impl Sound {
         self.aica.irq()
     }
 
-    pub(crate) fn advance(&mut self, cycles: u32, mut external: impl FnMut() -> [i16; 2]) {
+    pub(crate) fn advance(&mut self, cycles: u32, external: impl FnMut() -> [i16; 2]) {
+        self.advance_mode::<true>(cycles, external);
+    }
+
+    fn advance_mode<const BLOCK: bool>(
+        &mut self,
+        cycles: u32,
+        mut external: impl FnMut() -> [i16; 2],
+    ) {
         let total = u64::from(self.phase) + u64::from(cycles);
         self.phase = (total % u64::from(SAMPLE_CLOCKS)) as u32;
         for _ in 0..total / u64::from(SAMPLE_CLOCKS) {
             if !self.aica.arm_reset() {
-                self.run_arm();
+                self.run_arm::<BLOCK>();
             }
             self.aica.sample(external(), &mut self.wave);
         }
     }
 
-    fn run_arm(&mut self) {
+    fn run_arm<const BLOCK: bool>(&mut self) {
         let mut bus = ArmBus {
             wave: &mut self.wave,
             aica: &mut self.aica,
@@ -78,14 +95,19 @@ impl Sound {
         };
         let mut elapsed = self.overshoot;
         let mut budget = ARM_CLOCKS;
-        while elapsed < budget && !bus.aica.arm_reset() {
+        while (elapsed < budget || (BLOCK && elapsed == budget)) && !bus.aica.arm_reset() {
             let fiq = bus.aica.fiq();
-            let cost = self.arm.step(&mut bus, fiq);
+            let cost = if BLOCK {
+                self.arm.run_block(&mut bus, fiq)
+            } else {
+                self.arm.step(&mut bus, fiq)
+            };
             if bus.signalled && elapsed < ARM_CLOCKS {
                 // Flycast's avoidRaceCondition leaves 50 clocks at the IRQ
-                // write, after the six base clocks but before store timing.
+                // write. Compiled code already charged the block on entry;
+                // the interpreter charged only the six base clocks.
                 // Bound the extension so a signalling loop cannot stall audio.
-                budget = budget.max(elapsed + 6 + 50);
+                budget = budget.max(elapsed + if BLOCK { cost } else { 6 } + 50);
                 bus.signalled = false;
             }
             elapsed += cost;

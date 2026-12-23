@@ -22,11 +22,18 @@ latches, reset control and elapsed clocks belong to the board, not the CPU.
   and rotates unaligned loads; do not rotate again. Register words expose
   one 16-bit register. `LDRSH` uses one word transaction there, two bytes in RAM.
 - At 22,579,200 Hz, budget 512 clocks per 44,100 Hz sound sample. Run whole
-  instructions until the budget is met, carry overshoot to the next sample,
-  then advance timers and audio. Flycast's special minimum remaining budget
-  on a sound-to-main interrupt is a scheduler concern, not an opcode cost.
+  blocks until credit is **negative**, carry overshoot to the next sample,
+  then advance timers and audio. Production follows the Mac arm64 dispatcher
+  without generating host code. Sample FIQ at block entry. A possible PC
+  write ends a block even if predicated off; otherwise split at 32 words.
+  The recompiler charges static costs even on failed conditions (including
+  branches); fallback instructions use their actual interpreter cost.
+  A one-register LDM/STM without PSR transfer costs four clocks beyond its
+  equivalent single transfer. ARMRST release clears the block clock debt.
+  Interrupt writes can extend the budget once per tick. See the
+  [live two-mode comparison](sound-probe.md).
 
-Costs follow the **interpreter**, not host-dependent translated blocks or
+The following costs describe **interpreter** steps and fallbacks, not
 nominal ARM bus cycles. Every instruction costs six clocks including a failed
 condition, SWP, PSR transfers and undefined traps. Add:
 

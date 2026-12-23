@@ -5,6 +5,7 @@ use crate::snapshot::{invalid, record};
 mod alu;
 #[cfg(test)]
 mod tests;
+mod timing;
 mod transfer;
 
 pub(crate) trait Bus {
@@ -138,10 +139,28 @@ impl Arm7 {
         positive_case ^ (cond & 1 != 0)
     }
 
+    /// The arm64 dispatcher samples FIQ between blocks, not between words.
+    pub(crate) fn run_block(&mut self, bus: &mut impl Bus, fiq: bool) -> u32 {
+        let mut elapsed = 0;
+        for index in 0..32 {
+            let (op, cost) = self.issue(bus, fiq && index == 0);
+            let (clocks, end) = timing::issue(op, cost);
+            elapsed += clocks;
+            if end || self.halted {
+                break;
+            }
+        }
+        elapsed
+    }
+
     /// Sample the latched FIQ line, then execute one instruction. Return ARM clocks.
     pub(crate) fn step(&mut self, bus: &mut impl Bus, fiq: bool) -> u32 {
+        self.issue(bus, fiq).1
+    }
+
+    fn issue(&mut self, bus: &mut impl Bus, fiq: bool) -> (u32, u32) {
         if self.halted {
-            return 6;
+            return (0, 6);
         }
         if fiq && self.cpsr & F == 0 {
             self.exception(FIQ, 0x1c);
@@ -158,11 +177,12 @@ impl Arm7 {
         };
         self.r[15] = self.pc.wrapping_add(8);
         self.pc = self.pc.wrapping_add(4);
-        if self.condition(op >> 28) {
+        let cost = if self.condition(op >> 28) {
             6 + self.execute(op, bus)
         } else {
             6
-        }
+        };
+        (op, cost)
     }
 
     // Handlers return the surcharge above the six clocks charged even for NV.

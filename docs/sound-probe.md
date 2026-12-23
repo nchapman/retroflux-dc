@@ -21,8 +21,11 @@ at zero in 2 MiB wave RAM. The first token of each line is a hex word; the
 rest is commentary. PCM bytes at `0x800 + i` start at `(73*i + 19) mod 256`
 for `0 <= i < 64`. Production `Sound::advance` receives 4,535 SH-4 clocks per
 tick with silent external input. The reference calls `arm::run(1)` as in
-Flycast's `AicaUpdate`: a 512-clock interpreter budget with instruction debt,
-then timers, sample generation and interrupt updates. Ticks are zero-based.
+Flycast's `AicaUpdate`: a 512-clock budget with carried debt, then timers,
+sample generation and interrupt updates. On Darwin arm64 the script runs
+both the interpreter and the native ARM7 recompiler. Other hosts run the
+interpreter probe. The Rust tests check both digests offline. Ticks are
+zero-based.
 
 - The host releases reset before tick 2. The ARM sets master volume, starts
   a looping PCM16 slot, enables timer A on both CPUs and enables the ARM-to-main
@@ -48,8 +51,8 @@ single spaces and LF, in this order:
 3. Little-endian RAM words: progress, L, service count, pitch echo
    (`0x40c..0x41b`), live sample pair (`0x80c`).
 
-The test forks before draining tick 49, with both interrupts pending and five
-clocks of debt. It advances the fork another 4,534 clocks, serializes `Sound`
+The test forks before draining tick 49, with both interrupts pending and
+five clocks of interpreter debt or 14 clocks of block debt. It advances the fork another 4,534 clocks, serializes `Sound`
 with the production state codec and loads a fresh instance. It checks the
 queued pair and all other observations, then supplies just one clock for tick
 50 and continues at full ticks. All 335 rows including the checkpoint must
@@ -58,9 +61,13 @@ interchange.
 
 ## Result and scope
 
-On Darwin arm64 the two references repeated; 384/384 rows matched, zero
-differing or blocked. BLAKE3 of the reference trace:
-`bbf1862ab461f766e87c2759e80fb03763b68bbc0cfd44e79ff5a47ea3ff54e2`.
+On Darwin arm64 each mode matched 384/384 rows. Reference BLAKE3:
+
+- Interpreter: `bbf1862ab461f766e87c2759e80fb03763b68bbc0cfd44e79ff5a47ea3ff54e2`.
+- ARM64 block dispatch: `c49606571d9b278b63acc1b69ffb25f4b95b1c3833e72299e250ae4e0eda0337`.
+  At tick 2 the interpreter had published 13 increments and owed zero cycles;
+  block dispatch published 14 and owed 24 cycles.
+
 The offline test checks the same digest. Rerun the live command to locate the
 first difference (left row Rust, right row Flycast). No sample alignment,
 masking or tolerance is applied.
@@ -68,10 +75,11 @@ masking or tolerance is applied.
 The [adapter](../tools/sound-probe/probe.cpp) links unmodified Flycast
 `core/hw/arm7/{arm7,arm_mem}.cpp` and
 `core/hw/aica/{aica,aica_if,aica_mem,sgc_if,dsp,dsp_interp}.cpp` with
-`TARGET_NO_REC` and `LIBRETRO`. It initializes RAM, registers, mixer, timers
+`LIBRETRO` and either `TARGET_NO_REC` or the arm64 backend
+(`arm7_rec.cpp`, `arm7_rec_arm64.cpp`, interpreter DSP). It initializes RAM, registers, mixer, timers
 and ARM directly, supplies silent CD-DA, DSP enabled and VMU sound disabled,
 and reflects SPU IRQ callbacks into Holly's external status bit. This is not
-a check of SH-4 execution, G2 DMA, whole-board scheduling, the recompiler,
+a check of SH-4 execution, G2 DMA, whole-board scheduling,
 frontend delivery or gameplay. See [AICA](aica.md) for separate voice tests.
 
 Reference: [Flycast 6c97987589022eb883dcdc02c02ed69f1c44d247](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),

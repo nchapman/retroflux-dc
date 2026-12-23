@@ -17,7 +17,7 @@ fn start() -> Sound {
     sound
 }
 
-fn step(s: &mut Sound, tick: u32) {
+fn step<const BLOCK: bool>(s: &mut Sound, tick: u32) {
     if tick == 2 {
         s.write(0x2c00, 1, 0);
     }
@@ -39,7 +39,7 @@ fn step(s: &mut Sound, tick: u32) {
         5 => s.write(0x28bc, 2, 32), // ARM notification
         _ => {}
     }
-    s.advance(TICK, || [0; 2]);
+    s.advance_mode::<BLOCK>(TICK, || [0; 2]);
 }
 
 fn checkpoint(mut s: Sound) -> Sound {
@@ -84,6 +84,15 @@ fn observe(s: &mut Sound, tick: u32) -> String {
 
 #[test]
 fn timer_driver() {
+    compare::<false>("bbf1862ab461f766e87c2759e80fb03763b68bbc0cfd44e79ff5a47ea3ff54e2");
+}
+
+#[test]
+fn block_driver() {
+    compare::<true>("c49606571d9b278b63acc1b69ffb25f4b95b1c3833e72299e250ae4e0eda0337");
+}
+
+fn compare<const BLOCK: bool>(digest: &str) {
     let reference =
         std::env::var_os("SOUND_REFERENCE").map(|path| std::fs::read_to_string(path).unwrap());
     let mut rows = reference.as_ref().map(|trace| {
@@ -94,14 +103,14 @@ fn timer_driver() {
     let mut resumed: Option<Sound> = None;
     let mut trace = String::new();
     for tick in 0..TICKS {
-        step(&mut sound, tick);
+        step::<BLOCK>(&mut sound, tick);
         if tick == SAVE {
             resumed = Some(checkpoint(sound.clone()));
         } else if let Some(copy) = &mut resumed {
             if tick == SAVE + 1 {
-                copy.advance(1, || [0; 2]);
+                copy.advance_mode::<BLOCK>(1, || [0; 2]);
             } else {
-                step(copy, tick);
+                step::<BLOCK>(copy, tick);
             }
         }
         let row = observe(&mut sound, tick);
@@ -120,8 +129,5 @@ fn timer_driver() {
         trace.push_str(&row);
     }
     assert!(rows.is_none_or(|mut r| r.next().is_none()));
-    assert_eq!(
-        blake3::hash(trace.as_bytes()).to_string(),
-        "bbf1862ab461f766e87c2759e80fb03763b68bbc0cfd44e79ff5a47ea3ff54e2"
-    );
+    assert_eq!(blake3::hash(trace.as_bytes()).to_string(), digest);
 }

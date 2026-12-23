@@ -22,14 +22,30 @@ fn counter() -> Sound {
 }
 
 #[test]
+fn block_dispatch_finishes_branches_and_runs_at_zero_credit() {
+    let mut s = counter();
+    s.write(0x2c00, 1, 0);
+    // 24 clocks per block, including the final branch. Three ticks pay
+    // exactly 64 blocks, so the arm64 dispatcher starts a 65th at zero.
+    for expected in [(22, 16), (43, 8), (65, 24)] {
+        s.advance(TICK, || [0; 2]);
+        assert_eq!((s.wave[0x100], s.overshoot), expected);
+    }
+    s.write(0x2c00, 1, 1);
+    s.write(0x2c00, 1, 0);
+    s.advance(TICK, || [0; 2]);
+    assert_eq!((s.wave[0x100], s.overshoot), (22, 16));
+}
+
+#[test]
 fn reset_gates_only_arm_and_release_restarts_it() {
     let mut s = counter();
-    s.write(0x702c01, 1, 0xab);
-    s.advance(TICK - 1, || panic!("early sample"));
-    s.advance(1, || [0; 2]);
+    s.write_mode::<false>(0x702c01, 1, 0xab);
+    s.advance_mode::<false>(TICK - 1, || panic!("early sample"));
+    s.advance_mode::<false>(1, || [0; 2]);
     assert_eq!(s.read(0x2890, 2), 1);
     assert_eq!(s.wave[0x100], 0);
-    s.write(0x702c00, 1, 0);
+    s.write_mode::<false>(0x702c00, 1, 0);
     assert_eq!(s.read(0x2c00, 4), 0xab00);
     // (RAM counter, ARM clock debt) from pinned Flycast run(1), TARGET_NO_REC.
     for expected in [
@@ -41,15 +57,15 @@ fn reset_gates_only_arm_and_release_restarts_it() {
         (128, 0),
         (150, 7),
     ] {
-        s.write(0x2c00, 1, 0);
-        s.advance(TICK, || [0; 2]);
+        s.write_mode::<false>(0x2c00, 1, 0);
+        s.advance_mode::<false>(TICK, || [0; 2]);
         assert_eq!((s.wave[0x100], s.overshoot), expected);
     }
-    s.write(0x2c00, 2, 1);
-    s.advance(2 * TICK, || [0; 2]);
+    s.write_mode::<false>(0x2c00, 2, 1);
+    s.advance_mode::<false>(2 * TICK, || [0; 2]);
     assert_eq!((s.wave[0x100], s.overshoot), (150, 7));
-    s.write(0x2c00, 2, 0);
-    s.advance(TICK, || [0; 2]);
+    s.write_mode::<false>(0x2c00, 2, 0);
+    s.advance_mode::<false>(TICK, || [0; 2]);
     assert_eq!((s.wave[0x100], s.overshoot), (21, 5));
     assert_eq!(s.drain_audio().count(), 11);
 }
@@ -190,7 +206,7 @@ fn restore_keeps_partial_tick_instruction_debt_voice_and_queued_pcm() {
 fn restore_rejects_impossible_clock_state() {
     let mut s = Sound::default();
     let mut bytes = vec![0; s.size()];
-    for (phase, overshoot) in [(TICK, 0), (0, 41)] {
+    for (phase, overshoot) in [(TICK, 0), (0, super::MAX_DEBT + 1)] {
         s.phase = phase;
         s.overshoot = overshoot;
         s.save(&mut retroflux_state::Writer::new(&mut bytes))

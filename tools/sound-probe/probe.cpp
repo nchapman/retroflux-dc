@@ -76,7 +76,12 @@ int main() {
         pairs = 0;
         arm::run(1);
         if (pairs != 1) return 3;
-        std::printf("%u %d %d %d %d %d", tick, pcm[0], pcm[1], arm::arm7ClockTicks,
+#if FEAT_AREC == DYNAREC_NONE
+        int debt = arm::arm7ClockTicks;
+#else
+        int debt = -int(arm::arm_Reg[arm::CYCL_CNT].I);
+#endif
+        std::printf("%u %d %d %d %d %d", tick, pcm[0], pcm[1], debt,
                     arm::e68k_out, !!(SB_ISTEXT & spu));
         for (unsigned addr : {0x2890, 0x28a0, 0x28b8, 0x18, 0x24, 0x2810, 0x2814})
             std::printf(" %u", unsigned(readAicaReg<u16>(addr)));
