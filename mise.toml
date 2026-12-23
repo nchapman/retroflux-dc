@@ -19,6 +19,11 @@ description = "Build the native core and libretro candidate in target/release"
 depends = ["lock"]
 run = "cargo build --release --locked --workspace"
 
+[tasks."build:pgo"]
+description = "Train an isolated native release: NEW_DIRECTORY CHD WINDOW [CHD WINDOW ...]"
+depends = ["lock"]
+run = "sh tools/build-pgo.sh"
+
 [tasks.profile]
 description = "Capture verified native timings and work counters: CHD RFR NEW_DIRECTORY"
 depends = ["lock"]

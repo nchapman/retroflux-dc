@@ -74,6 +74,42 @@ a machine does not replay the frontend's AV history or earlier disc I/O.
 Never compare these digests with power-on captures. Always recheck the
 complete replay before accepting an optimization.
 
+## Optional static profile-guided build
+
+Use Lab's hotspot reports to select representative training windows. Reserve
+**different** windows for timing. Install `llvm-tools-preview` for the pinned
+Rust toolchain, then train locally with one or more disc/window pairs:
+
+```sh
+mise run build:pgo -- target/trained "$DISC" target/drive.bin "$SECOND_DISC" target/boot.bin
+```
+
+The task requires a new directory. It trains LLVM on native SDK replay, not
+on the bar or a reference core. It discards instrumented times and rebuilds
+the replay example and workspace with `-Cprofile-use`. The final binaries
+have neither LLVM generation nor the `profile` feature enabled. No runtime
+code generation or training files are needed to run them. The final line
+prints the release directory (`BIN` below). Keep this whole tree private.
+The ordinary release and acceptance pins are unchanged.
+
+For an optimized held-out capture, use the ordinary counter build to verify
+the optimized timing pass. Use a fresh output directory for each trial:
+
+```sh
+export DC_TOOLCHAIN="$(rustc --version)" DC_REVISION="$(git rev-parse HEAD)-pgo"
+mkdir target/held-out
+"$BIN/examples/profile_replay" --window "$DISC" "$HELD_OUT" >target/held-out/timing.json
+cargo run --locked --release --example profile_replay --features profile -- \
+    --window "$DISC" "$HELD_OUT" target/held-out/timing.json >target/held-out/capture.json
+mise run lab -- profile report --input target/held-out/capture.json \
+    --output target/held-out/report.json --html target/held-out/index.html
+```
+
+Use a clean checkout, record the training inputs' checksums and hash the
+actual release library. Compare alternating pairs against the ordinary
+release with identical held-out inputs. Recheck the complete recording with
+Lab `diff`, passing the optimized library explicitly as `--candidate`.
+
 ## Capture boundary
 
 On the stepping thread, call `native_retroflux_dc::profile::take()` once to
