@@ -54,6 +54,39 @@ fn program_at(pc: u32, words: &[u16]) -> (Cpu, Board) {
 const CODE: u32 = START + 0x10000;
 
 #[test]
+fn polling_requires_a_fixed_point_and_rechecks_ram_at_every_deadline() {
+    // MOV.L @R1,R0; TST R0,R0; BT -4
+    let (mut cpu, mut bus) = program_at(CODE, &[0x6012, 0x2008, 0x89fc]);
+    cpu.r[1] = CODE + 64;
+    assert_eq!(bus.fold_poll(&cpu, 448), 0); // First turn changes T.
+    let turn = (0..3)
+        .map(|_| cpu.step_decoded(&mut bus).unwrap() as u64)
+        .sum::<u64>();
+    assert_eq!(cpu.pc, CODE);
+    assert_eq!(bus.fold_poll(&cpu, turn * 3), turn * 2);
+    assert_eq!(bus.fold_poll(&cpu, turn * 3 + 1), turn * 3);
+    bus.write32(cpu.r[1], 1).unwrap();
+    assert_eq!(bus.fold_poll(&cpu, 448), 0);
+}
+
+#[test]
+fn polling_must_not_fill_caches_touch_devices_or_skip_stores() {
+    // Each branch and its slot returns to exactly the same PC.
+    let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x6012]);
+    cpu.r[1] = CODE + 64;
+    bus.write32(0xff00_001c, 0x101).unwrap();
+    assert_eq!(bus.fold_poll(&cpu, 448), 0);
+    assert_eq!(bus.fold_poll(&cpu, 448), 0); // Still cold.
+    cpu.step_decoded(&mut bus).unwrap();
+    assert!(bus.fold_poll(&cpu, 448) > 0);
+    cpu.r[1] = 0xa05f_810c;
+    assert_eq!(bus.fold_poll(&cpu, 448), 0);
+    let (mut cpu, bus) = program_at(CODE, &[0xaffe, 0x2102]);
+    cpu.r[1] = CODE + 64;
+    assert_eq!(bus.fold_poll(&cpu, 448), 0);
+}
+
+#[test]
 fn dispatch_and_timing_follow_the_cached_word_until_invalidation() {
     let (mut cpu, mut board) = program_at(CODE, &[0xe201]); // MOV #1,R2
     cpu.r[0] = CODE + 32;

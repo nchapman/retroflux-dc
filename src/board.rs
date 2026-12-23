@@ -17,6 +17,7 @@ mod holly;
 mod maple_bus;
 mod mmu;
 mod onchip;
+mod poll;
 #[cfg(test)]
 mod tests;
 

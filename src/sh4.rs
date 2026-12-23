@@ -47,6 +47,10 @@ impl Fault {
 }
 
 pub(crate) trait Bus {
+    #[cfg(feature = "profile")]
+    fn count_dispatch(&self) {
+        crate::profile::add(crate::profile::Counter::CpuInstructions, 1);
+    }
     fn read8(&mut self, addr: u32) -> Result<u8, Fault>;
     fn read16(&mut self, addr: u32) -> Result<u16, Fault>;
     fn read32(&mut self, addr: u32) -> Result<u32, Fault>;
@@ -191,7 +195,7 @@ impl Cpu {
     #[inline(always)]
     fn execute(&mut self, bus: &mut impl Bus, op: u16) -> Result<Flow, Fault> {
         #[cfg(feature = "profile")]
-        crate::profile::add(crate::profile::Counter::CpuInstructions, 1);
+        bus.count_dispatch();
         match timing::handler(op) {
             Handler::Alu => {
                 self.alu(op);
@@ -261,6 +265,7 @@ impl Cpu {
 
     // Both paths execute the same instructions. The interpreter charges on
     // return from handlers (slot first); the decoder charges in fetch order.
+    #[inline(always)]
     fn issue<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let pc = self.pc;
         let op = self.fetch(bus)?;
@@ -320,12 +325,7 @@ impl Cpu {
             }
         }
         if BLOCK {
-            // Conditional branches, trap, sleep, REIOS and SR/FPSCR loads
-            // terminate a block even when execution continues sequentially.
-            let end = delayed
-                || matches!(op >> 8, 0x89 | 0x8b | 0xc3)
-                || matches!(op, 0x001b | 0x085b)
-                || matches!(op & 0xf0ff, 0x400e | 0x4007 | 0x406a | 0x4066);
+            let end = delayed || timing::ends_block(op);
             if end {
                 cycles += self.fold_exits(bus, pc, op);
             }
@@ -341,10 +341,12 @@ impl Cpu {
         self.retire::<false>(bus)
     }
 
+    #[inline(always)]
     pub(crate) fn step_decoded(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         self.retire::<true>(bus)
     }
 
+    #[inline(always)]
     fn retire<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let pc = self.pc;
         match self.issue::<BLOCK>(bus) {

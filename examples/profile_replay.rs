@@ -1,5 +1,7 @@
 //! Private CHD/RFR capture for Lab. See docs/profiling.md. The SDK's
 //! bench::replay_digest accepts in-memory content, not path-backed discs.
+#[path = "profile_replay/window.rs"]
+mod window;
 use native_retroflux_dc::Core;
 use retroflux_compare::capture::Capture;
 use retroflux_core::Session;
@@ -44,9 +46,8 @@ fn region(hash: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 // Hash normalized Lab observations, including repeat/skip behavior, on a
-// fresh power-on. This is a regression gate, not Flycast acceptance.
-fn verify(disc: &Path, frames: &[Frame], case: &mut Value) -> Result<()> {
-    let mut session = NativeSession::<Core>::load_path(disc, &[], &[])?;
+// fresh session. This is a regression gate, not Flycast acceptance.
+fn verify(mut session: NativeSession<Core>, frames: &[Frame], case: &mut Value) -> Result<()> {
     let mut capture = Capture::default();
     let mut hash = blake3::Hasher::new();
     hash.update(b"retroflux.dc.profile.v1");
@@ -140,7 +141,19 @@ fn merge(mut timing: Value, mut counted: Value, n: usize) -> Result<Value> {
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let disc = fs::canonicalize(args.next().ok_or("expected CHD")?)?;
+    let mode = args.next().ok_or("expected CHD or mode")?;
+    let windowed = mode == "--window";
+    let disc = fs::canonicalize(if windowed || mode == "--prepare" {
+        args.next().ok_or("expected CHD")?
+    } else {
+        mode.clone()
+    })?;
+    if mode == "--prepare" {
+        #[cfg(not(feature = "profile"))]
+        return window::prepare(&disc, args);
+        #[cfg(feature = "profile")]
+        return Err("prepare with an uninstrumented release".into());
+    }
     let recording = args.next().ok_or("expected RFR")?;
     #[cfg(feature = "profile")]
     let timing: Value = {
@@ -154,16 +167,31 @@ fn main() -> Result<()> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    let (frames, case) = inputs(&disc, Path::new(&recording))?;
+    let mut session = NativeSession::load_path(&disc, &[], &[])?;
+    let mut window = None;
+    let (frames, case) = if windowed {
+        let mut loaded = window::Window::load(Path::new(&recording), &session)?;
+        loaded.restore(&mut session)?;
+        let data = (std::mem::take(&mut loaded.frames), loaded.case.take());
+        window = Some(loaded);
+        data
+    } else {
+        inputs(&disc, Path::new(&recording))?
+    };
     let mut capture = json!({"schema":"retroflux.profile.v1", "project":env!("CARGO_PKG_NAME"),
         "revision":env::var("DC_REVISION")?, "toolchain":env::var("DC_TOOLCHAIN")?, "cases":[case]});
     let case = &mut capture["cases"][0];
     #[cfg(not(feature = "profile"))]
     {
-        let mut session = NativeSession::load_path(&disc, &[], &[])?;
         case["trials"] = json!([profile_window(&mut session, &frames)?]);
+        drop(session);
+        session = NativeSession::load_path(&disc, &[], &[])?;
+        if let Some(w) = &window {
+            w.restore(&mut session)?;
+        }
     }
-    verify(&disc, &frames, case)?;
+    drop(window);
+    verify(session, &frames, case)?;
     #[cfg(feature = "profile")]
     let capture = merge(timing, capture, frames.len())?;
     println!("{capture}");

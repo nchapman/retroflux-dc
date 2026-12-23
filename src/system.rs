@@ -167,6 +167,15 @@ impl Dreamcast {
                     self.requested = deadline;
                     return Ok(());
                 }
+                // No proof survives a device update or an interrupt. Recheck
+                // from the new CPU and cache state for this slice alone.
+                let left = self
+                    .requested
+                    .min(self.next_slice)
+                    .saturating_sub(self.ticks);
+                if left >= SLICE / 2 {
+                    self.ticks += self.board.fold_poll(&self.cpu, left);
+                }
             }
         }
         if stop_at_field {

@@ -25,16 +25,20 @@ pub(super) enum Handler {
 
 #[derive(Clone, Copy)]
 struct Decode {
-    timing: u8,
+    issue: u8,
+    unit: u8,
+    flags: u8,
     handler: Handler,
 }
 
 // Like Flycast's OpPtr/OpDesc, key dispatch and timing by the fetched word,
-// not the PC. Use the checked decoders to build both bytes at compile time;
+// not the PC. Use the checked decoders to build these fields at compile time;
 // reserved words still go through the FPU or control illegal-opcode paths.
 static DECODE: [Decode; 65536] = {
     let mut table = [Decode {
-        timing: 0,
+        issue: 0,
+        unit: 0,
+        flags: 0,
         handler: Handler::Control,
     }; 65536];
     let mut i = 0;
@@ -50,11 +54,26 @@ static DECODE: [Decode; 65536] = {
         } else {
             Handler::Control
         };
-        table[i] = Decode { timing, handler };
+        let (issue, unit, memory) = CLASSES[timing as usize];
+        // Non-delayed exits: conditional branch, trap, sleep, REIOS,
+        // SR or FPSCR load. Delayed exits are known from the flow.
+        let end = matches!(op >> 8, 0x89 | 0x8b | 0xc3)
+            || matches!(op, 0x001b | 0x085b)
+            || matches!(op & 0xf0ff, 0x400e | 0x4007 | 0x406a | 0x4066);
+        table[i] = Decode {
+            issue,
+            unit,
+            flags: (memory as u8) | ((end as u8) << 1),
+            handler,
+        };
         i += 1;
     }
     table
 };
+
+pub(super) fn ends_block(op: u16) -> bool {
+    DECODE[usize::from(op)].flags & 2 != 0
+}
 
 pub(super) fn handler(op: u16) -> Handler {
     DECODE[usize::from(op)].handler
@@ -88,8 +107,10 @@ impl Timing {
 
     /// Charge a completed instruction. A paired instruction can cost zero.
     pub(super) fn charge(&mut self, op: u16) -> u32 {
-        let timing = DECODE[usize::from(op)].timing;
-        let (issue, unit, memory) = CLASSES[usize::from(timing)];
+        let Decode {
+            issue, unit, flags, ..
+        } = DECODE[usize::from(op)];
+        let memory = flags & 1 != 0;
         let paired = self.pending_unit != CONTROL
             && unit != CONTROL
             && (unit == MOVE || unit != self.pending_unit);

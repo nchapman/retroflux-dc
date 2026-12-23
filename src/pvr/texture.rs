@@ -37,13 +37,41 @@ fn wrap(x: i32, size: usize, clamp: bool, mirror: bool) -> usize {
 /// Interleave low coordinates (Y first); the longer dimension indexes
 /// consecutive squares rather than leaving holes in a rectangular texture.
 fn morton(x: usize, y: usize, side: usize) -> usize {
-    fn spread(mut v: usize) -> usize {
-        v = (v | v << 8) & 0x00ff00ff;
-        v = (v | v << 4) & 0x0f0f0f0f;
-        v = (v | v << 2) & 0x33333333;
-        (v | v << 1) & 0x55555555
+    // All levels are powers of two, and wrapped coordinates fit ten
+    // bits. Only the longer axis can contribute a whole square.
+    static SPREAD: [u32; 1024] = {
+        let mut table = [0; 1024];
+        let mut i = 0;
+        while i < table.len() {
+            let mut v = i as u32;
+            v = (v | v << 8) & 0x00ff00ff;
+            v = (v | v << 4) & 0x0f0f0f0f;
+            v = (v | v << 2) & 0x33333333;
+            table[i] = (v | v << 1) & 0x55555555;
+            i += 1;
+        }
+        table
+    };
+    let mask = side - 1;
+    let block = ((x | y) & !mask) * side;
+    block | ((SPREAD[x & mask] << 1) | SPREAD[y & mask]) as usize
+}
+
+#[test]
+fn rectangular_levels_match_bit_interleaving() {
+    for level in 0..=10 {
+        let side = 1 << level;
+        for long in 0usize..1024 {
+            let short = long.wrapping_mul(73usize) & (side - 1);
+            for (x, y) in [(long, short), (short, long)] {
+                let mut expected = long / side * side * side;
+                for bit in 0..level {
+                    expected |= ((x >> bit & 1) * 2 + (y >> bit & 1)) << (2 * bit);
+                }
+                assert_eq!(morton(x, y, side), expected);
+            }
+        }
     }
-    ((x / side + y / side) * side * side) | (spread(x % side) << 1) | spread(y % side)
 }
 
 #[test]

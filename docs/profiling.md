@@ -47,6 +47,33 @@ two release libraries, the same `--replay-input`, the complete `--frames`
 count and `--first-per-channel`. Do not use the candidate as the acceptance
 reference.
 
+## Short diagnostic windows
+
+Pay the lead-in once. Scan consecutive windows from a one-based frame,
+then save the state, A1 storage and inputs for the slowest by total time.
+Use one window for a known range. Counts are 1–4096 frames per window,
+ending by frame 100,000 or the end of the recording, whichever comes first.
+
+```sh
+mise run profile -- --prepare "$DISC" "$RFR" 4501 36 11 target/drive.bin
+mise run profile -- --prepare "$SECOND_DISC" --neutral 401 36 40 target/boot.bin
+# Repeat after each change, using the same files but fresh result directories.
+mise run profile -- --window "$DISC" target/drive.bin target/drive-a
+mise run profile -- --window "$SECOND_DISC" target/boot.bin target/boot-a
+```
+
+Treat the binary like a private save plus recording. Use only trusted local
+files. The three passes start from fresh sessions restored at the same
+boundary. The diagnostic route uses the BLAKE3 of the window file for
+`recording_checksum`, not the original RFR checksum. Check this, the frame
+range, content ID and output digest before interpreting any time change.
+Selection can pick host noise; confirm with alternating AB/BA pairs.
+
+Neutral input measures unattended startup, **not** gameplay. Restoring
+a machine does not replay the frontend's AV history or earlier disc I/O.
+Never compare these digests with power-on captures. Always recheck the
+complete replay before accepting an optimization.
+
 ## Capture boundary
 
 On the stepping thread, call `native_retroflux_dc::profile::take()` once to
@@ -84,7 +111,11 @@ no-content step. Console steps don't enter either bucket.
   failed searches and instruction refills; `dc.mmu.itlb_fills` counts successful
   fills only.
 - `dc.sh4.instructions` counts execution dispatches, including delay slots but
-  excluding folded branch trampolines. `dc.bus.{reads,writes}` counts board
+  excluding folded branch trampolines and skipped poll iterations.
+  `dc.sh4.poll_probes` counts read-only loop checks, `probe_instructions`
+  counts speculative dispatches, and `poll_turns` and `poll_cycles` count
+  whole iterations and guest cycles skipped before a device deadline.
+  These cycles remain in `dc.sh4.cycles`. `dc.bus.{reads,writes}` counts board
   data access attempts, including faults and BIOS accesses. A doubleword is
   one access. Instruction fetches and direct DMA copies are excluded.
 - `dc.arm7.blocks` counts sound CPU block dispatches and `dc.arm7.cycles`
