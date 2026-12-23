@@ -161,6 +161,46 @@ fn profile_counts_machine_work_on_the_executing_thread() {
 }
 
 #[cfg(feature = "profile")]
+#[test]
+fn profile_partitions_instruction_dispatches_including_slots_but_not_poll_probes() {
+    use native_retroflux_dc::{Dreamcast, profile};
+
+    // FLDI1; FADD; FIPR; FTRV; MOV.W @(0,PC),R1; BRA; ADD #1,R0 (slot); SLEEP.
+    let words: [u16; 8] = [
+        0xf09d, 0xf000, 0xf0ed, 0xf1fd, 0x9100, 0xa000, 0x7001, 0x001b,
+    ];
+    let mut dc = Dreamcast::from_program(&words.map(u16::to_le_bytes).concat()).unwrap();
+    profile::take();
+    dc.run_cycles(448).unwrap();
+    let counts = std::collections::BTreeMap::from(profile::take());
+    assert_eq!(counts["dc.sh4.instructions"], 8);
+    assert_eq!(counts["dist.sh4.dispatch.alu"], 1);
+    assert_eq!(counts["dist.sh4.dispatch.transfer"], 1);
+    assert_eq!(counts["dist.sh4.dispatch.control"], 2);
+    assert_eq!(counts["dist.sh4.dispatch.fpu"], 4);
+    assert_eq!(counts["dist.sh4.fp_mode.single_chop"], 4);
+    assert_eq!(counts["dist.sh4.fp_op.add_sub"], 1);
+    assert_eq!(counts["dist.sh4.fp_op.inner_product"], 1);
+    assert_eq!(counts["dist.sh4.fp_op.transform"], 1);
+    assert_eq!(counts["dist.sh4.fp_op.other"], 1);
+
+    // BRA to itself with a floating-point delay slot.
+    let mut dc = Dreamcast::from_program(&[0xfe, 0xaf, 0x8d, 0xf0]).unwrap();
+    profile::take();
+    dc.run_cycles(448 * 3).unwrap();
+    let counts = std::collections::BTreeMap::from(profile::take());
+    assert!(counts["dc.sh4.probe_instructions"] > 0);
+    assert_eq!(
+        counts["dc.sh4.instructions"],
+        counts["dist.sh4.dispatch.fpu"] * 2
+    );
+    assert_eq!(
+        counts["dist.sh4.fp_op.other"],
+        counts["dist.sh4.dispatch.fpu"]
+    );
+}
+
+#[cfg(feature = "profile")]
 #[path = "probes/chd.rs"]
 mod chd;
 

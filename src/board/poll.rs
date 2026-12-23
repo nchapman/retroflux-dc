@@ -52,7 +52,7 @@ impl<const FORWARD: bool> Probe<'_, FORWARD> {
 }
 impl<const FORWARD: bool> Bus for Probe<'_, FORWARD> {
     #[cfg(feature = "profile")]
-    fn count_dispatch(&self) {
+    fn count_dispatch(&self, _: u16, _: u32) {
         crate::profile::add(crate::profile::Counter::ProbeInstructions, 1);
     }
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {

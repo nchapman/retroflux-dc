@@ -150,6 +150,11 @@ no-content step. Console steps don't enter either bucket.
   fills only.
 - `dc.sh4.instructions` counts execution dispatches, including delay slots but
   excluding folded branch trampolines and skipped poll iterations.
+  `dist.sh4.dispatch.*` partitions those instructions by decoder. Both
+  `dist.sh4.fp_op.*` and `dist.sh4.fp_mode.*` partition FPU dispatches,
+  not successful retirements. Mode uses FPSCR precision and rounding at
+  dispatch, not FMOV width. Memory includes indexed and updating FMOVs;
+  move means register-to-register FMOV. Probe instructions are excluded.
   `dc.sh4.poll_probes` counts slice-local loop checks, `probe_instructions`
   counts speculative dispatches, and `poll_turns` and `poll_cycles` count
   whole iterations and guest cycles skipped before a device deadline.

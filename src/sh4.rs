@@ -49,8 +49,19 @@ impl Fault {
 
 pub(crate) trait Bus {
     #[cfg(feature = "profile")]
-    fn count_dispatch(&self) {
-        crate::profile::add(crate::profile::Counter::CpuInstructions, 1);
+    fn count_dispatch(&self, op: u16, fpscr: u32) {
+        use crate::profile::{Counter, add};
+        add(Counter::CpuInstructions, 1);
+        let group = match timing::handler(op) {
+            Handler::Alu => Counter::DispatchAlu,
+            Handler::Transfer => Counter::DispatchTransfer,
+            Handler::Control => Counter::DispatchControl,
+            Handler::Fpu => {
+                fpu::count_dispatch(op, fpscr);
+                Counter::DispatchFpu
+            }
+        };
+        add(group, 1);
     }
     fn read8(&mut self, addr: u32) -> Result<u8, Fault>;
     fn read16(&mut self, addr: u32) -> Result<u16, Fault>;
@@ -197,7 +208,7 @@ impl Cpu {
     #[inline(always)]
     fn execute(&mut self, bus: &mut impl Bus, op: u16) -> Result<Flow, Fault> {
         #[cfg(feature = "profile")]
-        bus.count_dispatch();
+        bus.count_dispatch(op, self.fpscr);
         match timing::handler(op) {
             Handler::Alu => {
                 self.alu(op);

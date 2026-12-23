@@ -13,6 +13,33 @@ const PR: u32 = 1 << 19;
 const SZ: u32 = 1 << 20;
 const FR: u32 = 1 << 21;
 
+#[cfg(feature = "profile")]
+pub(super) fn count_dispatch(op: u16, fpscr: u32) {
+    use crate::profile::{Counter, add};
+    let mode = if fpscr & PR != 0 {
+        Counter::FpDouble
+    } else if fpscr & 3 == 1 {
+        Counter::FpSingleChop
+    } else {
+        Counter::FpSingleNearest
+    };
+    let group = match op & 15 {
+        0 | 1 => Counter::FpAddSub,
+        2 => Counter::FpMultiply,
+        3 => Counter::FpDivide,
+        4 | 5 => Counter::FpCompare,
+        6..=11 => Counter::FpMemory,
+        12 => Counter::FpMove,
+        14 => Counter::FpMac,
+        _ if op & 0x3ff == 0x1fd => Counter::FpTransform,
+        _ if op & 255 == 0xed => Counter::FpInnerProduct,
+        _ if op & 255 == 0x3d => Counter::FpTruncate,
+        _ => Counter::FpOther,
+    };
+    add(mode, 1);
+    add(group, 1);
+}
+
 enum Arithmetic {
     Add,
     Sub,
