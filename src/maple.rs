@@ -1,10 +1,11 @@
-//! Port A and its first expansion slot. Source-guided port of Flycast 6c97987
+//! Port A with a VMU and vibration pack. Source-guided port of Flycast 6c97987
 //! by flyinghead and contributors (GPL v2); see docs/maple.md for notices.
 
 mod dma;
 mod state;
 #[cfg(test)]
 mod tests;
+mod vibration;
 mod vmu;
 
 use dma::Pending;
@@ -25,6 +26,7 @@ const RETRY: u8 = 0xfc;
 pub(crate) struct Maple {
     pad: Pad,
     card: Vmu,
+    pack: vibration::Pack,
     pending: Pending,
 }
 
@@ -51,20 +53,20 @@ impl Maple {
         let [cmd, target, sender, _] = frame[..4].try_into().unwrap();
         let slot = (target & 0x3f).trailing_zeros();
         let out = &mut self.pending.bytes;
-        if bus != 0 || (1..5).contains(&slot) {
+        if bus != 0 || (2..5).contains(&slot) {
             out.extend([0xff; 4]);
             return false;
         }
-        let vmu = slot == 0;
-        let source = if target & 32 != 0 { target | 1 } else { target };
+        let source = if target & 32 != 0 { target | 3 } else { target };
         let start = out.len();
         out.extend([0, sender, source, 0]);
         let code = match cmd {
             1 | 2 => {
-                status(out, vmu, cmd == 2);
+                status(out, slot, cmd == 2);
                 cmd + 4
             }
-            _ if vmu => self.card.command(cmd, &frame[4..], out),
+            _ if slot == 1 => self.pack.command(cmd, &frame[4..], out),
+            _ if slot == 0 => self.card.command(cmd, &frame[4..], out),
             3 | 4 => ACK,
             9 => {
                 self.pad.poll(out);
@@ -99,8 +101,15 @@ impl Pad {
     }
 }
 
-fn status(out: &mut Vec<u8>, vmu: bool, extended: bool) {
-    let (functions, model, current, version) = if vmu {
+fn status(out: &mut Vec<u8>, slot: u32, extended: bool) {
+    let (functions, model, current, version) = if slot == 1 {
+        (
+            [vibration::FUNCTION, 0x101, 0, 0],
+            "Puru Puru Pack",
+            [200, 1600],
+            "Version 1.000,1998/11/10,315-6211-AH   ,Vibration Motor:1,Fm:4 - 30Hz,Pow:7     ",
+        )
+    } else if slot == 0 {
         (
             [STORAGE | LCD | CLOCK, 0x403f_7e7e, 0x0010_0500, 0x0041_0f00],
             "Visual Memory",

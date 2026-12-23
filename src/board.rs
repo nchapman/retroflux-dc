@@ -139,6 +139,7 @@ impl Board {
         });
         self.update_sound_irq();
         self.chip.advance(cycles);
+        self.maple.advance_motor(cycles);
         self.advance_maple(cycles);
         self.holly.advance(cycles);
         let edges = self.pvr.advance_scheduled(cycles, dispatch, &mut self.vram);

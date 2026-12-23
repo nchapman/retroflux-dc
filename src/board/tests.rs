@@ -106,7 +106,7 @@ fn maple_reply_and_irq_arrive_together_unless_disabled() {
     assert_eq!(aborted.read32(RAM + 64).unwrap(), 0);
     assert_eq!(aborted.interrupt(), None);
     b.advance(1);
-    assert_eq!(b.read32(RAM + 64).unwrap(), 0x03210008);
+    assert_eq!(b.read32(RAM + 64).unwrap(), 0x03230008);
     assert_eq!(b.read32(SB + 0x6c18).unwrap(), 0);
     assert_eq!(b.interrupt(), Some((6, 0x320)));
 }

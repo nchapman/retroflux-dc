@@ -23,6 +23,68 @@ fn transact(m: &mut Maple, target: u8, cmd: u8, payload: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn vibration_and_pad_share_one_dma_deadline() {
+    let mut m = Maple::default();
+    let mut ram = [0; 128];
+    let table = words(&[
+        2,
+        RAM + 64,
+        0x0200_020e,
+        0x10000,
+        0x0008_0701,
+        0x8000_0001,
+        RAM + 96,
+        0x0100_2009,
+        0x0100_0000,
+    ]);
+    ram[..table.len()].copy_from_slice(&table);
+    assert_eq!(m.start_dma(&ram, RAM, false), Some(77_016));
+    assert!(!m.finish_dma(&mut ram));
+    assert_eq!(ram[64..68], [7, 0, 2, 0]);
+    assert_eq!(ram[96..100], [8, 0, 35, 3]);
+    assert_eq!(
+        transact(&mut m, 2, 9, &[])[4..],
+        words(&[0x10000, 0x0008_0701])
+    );
+}
+
+#[test]
+fn vibration_pulse_fades_and_truncated_commands_preserve_the_timer() {
+    let mut m = Maple::default();
+    transact(&mut m, 2, 14, &[0x10000, 0x0107_0f01]);
+    assert_eq!(m.rumble(), 65535);
+    m.advance_motor(100_000_000);
+    assert_eq!(m.rumble(), 32767);
+    assert_eq!(transact(&mut m, 2, 14, &[0x10000])[0], 0xfc);
+    assert_eq!(transact(&mut m, 2, 12, &[0x10000])[0], 0xfc);
+    assert_eq!(m.rumble(), 32767);
+    m.advance_motor(100_000_000);
+    assert_eq!(m.rumble(), 0);
+}
+
+#[test]
+fn vibration_device_reports_motor_and_retains_auto_stop() {
+    let mut m = Maple::default();
+    let reply = transact(&mut m, 2, 2, &[]);
+    assert_eq!(reply[..12], words(&[0x3002_8006, 0x10000, 0x101]));
+    assert_eq!(&reply[22..36], b"Puru Puru Pack");
+    assert_eq!(&reply[112..116], &0x0640_00c8u32.to_le_bytes());
+    assert_eq!(
+        transact(&mut m, 2, 10, &[])[4..],
+        words(&[0x10000, 0x3b07_e010])
+    );
+    assert_eq!(
+        transact(&mut m, 2, 11, &[])[4..],
+        words(&[0x10000, 0, 0x130002])
+    );
+    assert_eq!(transact(&mut m, 2, 12, &[0x10000, 0, 0x70002])[0], 7);
+    assert_eq!(
+        transact(&mut m, 2, 11, &[])[4..],
+        words(&[0x10000, 0, 0x70002])
+    );
+}
+
+#[test]
 fn flycast_selection_uses_lowest_bit_or_defaults_to_main_device() {
     let mut m = Maple::default();
     for target in 0..=255u8 {
@@ -33,6 +95,11 @@ fn flycast_selection_uses_lowest_bit_or_defaults_to_main_device() {
         // maple_if.cpp getPort falls through to port 5 even for an empty mask.
         match (0..6).find(|bit| target & (1 << bit) != 0).unwrap_or(5) {
             0 => assert_eq!(ram[71], 14, "VMU target {target}"),
+            1 => assert_eq!(
+                &ram[68..72],
+                &0x10000u32.to_le_bytes(),
+                "pack target {target}"
+            ),
             5 => assert_eq!(ram[71], 1, "pad target {target}"),
             _ => assert_eq!(ram[64..68], [0xff; 4], "missing target {target}"),
         }
@@ -43,7 +110,7 @@ fn flycast_selection_uses_lowest_bit_or_defaults_to_main_device() {
 fn discovery_and_command_classes() {
     let mut m = Maple::default();
     for (id, source, functions, name, power) in [
-        (32, 33, 1, "Dreamcast Controller", 0x01f4_01aeu32),
+        (32, 35, 1, "Dreamcast Controller", 0x01f4_01aeu32),
         (1, 1, 14, "Visual Memory", 0x0082_007c),
     ] {
         let reply = transact(&mut m, id, 1, &[]);
@@ -75,7 +142,7 @@ fn polling_samples_at_submission_and_clamps_magnitude() {
     assert!(!m.finish_dma(&mut ram));
     assert_eq!(
         ram[64..80],
-        [8, 0, 33, 3, 0, 0, 0, 1, 255, 255, 0, 0, 128, 128, 128, 128]
+        [8, 0, 35, 3, 0, 0, 0, 1, 255, 255, 0, 0, 128, 128, 128, 128]
     );
     assert_eq!(
         transact(&mut m, 32, 9, &[])[8..],
@@ -105,7 +172,7 @@ fn chain_stages_before_writing_routes_missing_ports_and_swaps_only_frames() {
         0x0120_0000,
         0,
         RAM + 128,
-        0x0102_0000,
+        0x0104_0000,
         0x8000_0000,
         0x0400_0000,
         0x0301_0000,
@@ -120,7 +187,7 @@ fn chain_stages_before_writing_routes_missing_ports_and_swaps_only_frames() {
     assert!(!m.finish_dma(&mut ram));
     assert_eq!(ram[..table.len()], table);
     assert!(checkpoint.finish_dma(&mut ram));
-    assert_eq!(ram[32..36], [3, 33, 64, 8]);
+    assert_eq!(ram[32..36], [3, 35, 64, 8]);
     assert_eq!(ram[96..100], [255; 4]);
     assert_eq!(ram[128..132], [255; 4]);
 }

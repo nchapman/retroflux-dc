@@ -9,6 +9,9 @@ fn restores_staged_replies_separately_from_current_inputs_and_vmu() {
     pixels[..2].copy_from_slice(&[SCREEN, 0]);
     transact(&mut m, 1, 12, &pixels);
     transact(&mut m, 1, 14, &[TIME, 0x2345]);
+    transact(&mut m, 2, 12, &[0x10000, 0, 0]);
+    transact(&mut m, 2, 14, &[0x10000, 0x0701]);
+    m.advance_motor(49_999_999);
     let mut ram = [0; 128];
     let list = [0u32, 0x0c00_0040, 0x2009, 0x8000_0000, 0x0c00_0060, 0x010d];
     for (dst, word) in ram.as_chunks_mut::<4>().0.iter_mut().zip(list) {
@@ -38,6 +41,13 @@ fn restores_staged_replies_separately_from_current_inputs_and_vmu() {
     assert!(!restored.finish_dma(&mut ram));
     assert_eq!(ram[72..74], [255, 255]);
     assert_eq!(ram[96], 7);
+    assert_eq!(restored.rumble(), u16::MAX);
+    restored.advance_motor(1);
+    assert_eq!(restored.rumble(), 0);
+    assert_eq!(
+        &transact(&mut restored, 2, 9, &[])[8..],
+        &0x0701u32.to_le_bytes()
+    );
     assert_eq!(
         &transact(&mut restored, 1, 11, &[TIME, 0])[8..],
         &[1, 2, 3, 4, 5, 6, 7, 0]

@@ -35,6 +35,7 @@ struct Console {
     dc: Dreamcast,
     av: AvInfo,
     card: Vec<u8>,
+    last_rumble: u16,
     audio: Vec<[i16; 2]>,
 }
 
@@ -100,6 +101,7 @@ impl Console {
     fn new(dc: Dreamcast) -> Self {
         Self {
             card: dc.vmu().to_vec(),
+            last_rumble: 0,
             dc,
             audio: Vec::new(),
             av: AvInfo {
@@ -129,6 +131,11 @@ impl Console {
         #[cfg(feature = "profile")]
         let start = self.dc.ticks();
         self.dc.run_field()?;
+        let strength = self.dc.rumble();
+        if strength != self.last_rumble {
+            frame.set_rumble(0, retroflux_sdk::RumbleMotor::Strong, strength);
+            self.last_rumble = strength;
+        }
         frame.copy_save_ram_from(self.dc.vmu())?;
         self.audio.clear();
         self.audio.extend(self.dc.drain_audio());

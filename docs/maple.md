@@ -1,4 +1,4 @@
-# Maple: one Dreamcast controller and A1
+# Maple: one Dreamcast controller, A1 VMU and A2 vibration pack
 
 `src/maple.rs` and `src/maple/` are an original Rust implementation guided by
 [Flycast 6c97987589022eb883dcdc02c02ed69f1c44d247](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),
@@ -15,12 +15,12 @@ initial values, not an embedded copy of Flycast's compressed image.
 
 ## Integration contract
 
-- `Maple::default()` connects A (bit 5) and A1 (bit 0) only. The descriptor
+- `Maple::default()` connects A (bit 5), A1 (bit 0) and A2 (bit 1). The descriptor
   selects the physical bus, not the top bits in the Maple recipient. Main
-  replies advertise A1. `Clone` preserves all device state,
+  replies advertise both slots (source `0x23`). `Clone` preserves all device state,
   including pending replies; checkpoint board RAM and the deadline with it.
 - `retro_set_controller_port_device` selects the standard pad, expansion
-  settings select the VMU, and `UpdateInputState` supplies axis and trigger
+  defaults select the VMU and Puru Puru Pack, and `UpdateInputState` supplies axis and trigger
   values before `MapleConfigMap::GetInput` quantizes them. Supply post-frontend
   values with `set_input(pressed, x, y, left, right)` before submission.
   Pressed bits: B, A, Start, Up, Down, Left, Right at 1–7; Y, X at 9–10.
@@ -28,6 +28,15 @@ initial values, not an embedded copy of Flycast's compressed image.
   from zero to full scale. Deadzones and digital trigger fallback belong to
   the frontend. Quantization, circular limiting and opposing D-pad cancellation
   happen in the device.
+- A2 implements identification, condition and auto-stop readback, motor
+  specifications, reset/kill acknowledgements and vibration commands. Checkpoint
+  v5 includes the remaining motor cycles and rejects older layouts. The SDK
+  sends strong-motor changes at field boundaries. Unlike upstream wall time,
+  guest time drives expiry and decay so pauses and restore are deterministic.
+  A reference trace at field 1,703 showed a 12-byte vibration command followed
+  by an 8-byte pad poll. With framing, 26 bytes each way take 77,016 cycles
+  rather than 49,881 for the pad alone. The earlier interrupt without A2
+  delayed the guest's sound key-off writes by 29 scheduler slices.
 - Holly owns the registers, scheduling and interrupts. With MDEN set, call
   `start_dma(&ram, mdstar, mmsel == 0)` on MDST bit 0 or vblank-out hardware
   trigger (before SCANINT2). For MDTSEL=1 and MSYS bit 12, gate subsequent
@@ -66,7 +75,7 @@ the DMA acknowledgement and battery bytes, and verifies the original read
 on reset and a cold boot with only the host save imported. The same program
 publishes active-low controller replies to guest VRAM.
 
-A temporary ROM-free comparison compiled the pinned controller and VMU
+Before A2 was connected, a temporary ROM-free comparison compiled the pinned controller and VMU
 command handlers, `RawDma`, console input conversion, `maple_DoDma` and
 `maple_schd` with in-memory RAM, captured scheduling requests and stubbed
 host I/O. Two reference runs were identical. Rust matched all 67,589

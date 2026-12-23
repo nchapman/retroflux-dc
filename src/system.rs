@@ -208,6 +208,11 @@ impl Dreamcast {
         self.board.maple.vmu()
     }
 
+    /// Port A strong motor level, with the A2 timer driven by guest cycles.
+    pub fn rumble(&self) -> u16 {
+        self.board.maple.rumble()
+    }
+
     /// Import a full A1 image. Wrong-size input leaves the card unchanged.
     pub fn load_vmu(&mut self, bytes: &[u8]) -> bool {
         self.board.maple.load_vmu(bytes)

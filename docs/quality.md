@@ -25,11 +25,11 @@ still exposes guest memory regardless of presentation.
   adapters with an existing recording. This does **not** compare Flycast.
   To locate the first difference on each channel with the trusted Mac Lab,
   run `mise run build:export` then
-  `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 1800`
-  with the existing Crazy Taxi 2 `drive-05` trial. The v4 build matched video,
+  `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 2440`
+  with the existing Crazy Taxi 2 `drive-05` trial. The v5 build matched video,
   audio and AV through 1,443 from power-on. At 1,444 the first difference was
   video at (590, 351), #d5c8a3 versus #837651. PCM first differed at frame
-  1,703, sample 385 left (4675 versus 4708). AV matched through 1,800.
+  2,038, sample 538 left (-3552 versus -3553). AV matched through 2,440.
   This diagnostic is not frozen acceptance. See [the GL investigation](gl-investigation.md) for the
   independent reference stability problem.
 - `mise run test:hardware` requires a physical adapter. In addition to

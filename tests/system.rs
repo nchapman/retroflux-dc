@@ -66,6 +66,13 @@ fn portable_checkpoint_replays_partial_clock_audio_and_rejects_damage_atomically
     copy.run_cycles(33_333).unwrap();
     assert_eq!(dc.save_state().unwrap(), copy.save_state().unwrap());
     let before = copy.save_state().unwrap();
+    // A v4 image has no A2 state. Reject that version before consuming
+    // its payload, even when the envelope digest is valid.
+    let mut legacy = state.clone();
+    legacy[4..6].copy_from_slice(&4u16.to_le_bytes());
+    let (payload, digest) = legacy.split_at_mut(state.len() - 32);
+    digest.copy_from_slice(blake3::hash(payload).as_bytes());
+    assert!(copy.restore_state(&legacy).is_err());
     state[1024] ^= 1;
     assert!(copy.restore_state(&state).is_err());
     assert!(copy.restore_state(&state[..10]).is_err());

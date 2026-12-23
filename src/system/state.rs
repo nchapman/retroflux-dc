@@ -5,7 +5,7 @@ use crate::snapshot::{Field, invalid, record};
 use retroflux_state::{Reader, Result, Writer};
 
 const MAGIC: &[u8; 4] = b"RFDC";
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 const HEADER: usize = 4 + 2 + 32;
 const DIGEST: usize = 32;
 
