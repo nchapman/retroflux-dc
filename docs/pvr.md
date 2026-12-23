@@ -103,6 +103,18 @@ blend factors and secondary accumulation. `texture.rs` reads the wide bus for
 planar/stride, rectangular Morton and VQ textures including palettes, YUV422,
 mips and wrapping, mirroring, clamping and bilinear filtering.
 
+Two precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
+
+- Evaluate UVs relative to the first vertex. A constant U=1 must stay on
+  column zero under nearest repeat. Summing three rounded barycentric weights
+  instead can yield 0.99999994 and select the opposite edge.
+- The GL3 vertex shader projects Gouraud colors by reciprocal W. The fragment
+  shader divides by that depth and modulates with the texture. Diagnostic
+  shader readback showed the compiled product one float step above the raw
+  sample for white at Z=0.1 and the midpoint between 12/15 and 13/15. Keeping
+  the projected color through multiplication reproduces 213 instead of 212
+  in RGBA8. Flat colors and replacement texels are not projected.
+
 `framebuffer.rs` intersects region bounds with the framebuffer clip, scales
 display writes, packs guest formats and distinguishes the narrow framebuffer
 bus from bit-24 wide render-to-texture (RTT). Rasterization samples memory at

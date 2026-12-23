@@ -110,17 +110,53 @@ impl<'a> Primitive<'a> {
         let [a, b, c] = v.map(|p| p.attr[index]);
         // TA Z already holds reciprocal W. Flat shading uses the last vertex
         // even on reversed strip triangles; UVs always vary across the primitive.
-        let [s, t, u] = std::array::from_fn(|i| weights[i] * v[i].z / z);
-        let vary = |x, y, w| s * x + t * y + u * w;
+        // Evaluate the plane relative to the first vertex, as for depth.
+        // Three rounded weights need not sum to one, which can move even
+        // a constant UV across a nearest-filter repeat boundary.
+        let t = weights[1] * v[1].z / z;
+        let u = weights[2] * v[2].z / z;
+        let vary = |x, y, w| x + t * (y - x) + u * (w - x);
         let mut attr = c;
         attr.uv = std::array::from_fn(|i| vary(a.uv[i], b.uv[i], c.uv[i]));
         if self.t.m.pcw & 2 != 0 {
-            attr.color = std::array::from_fn(|i| vary(a.color[i], b.color[i], c.color[i]));
+            // GL interpolates base color multiplied by reciprocal W.
+            // Leave it projected until the fragment's shading mode is known.
+            attr.color = std::array::from_fn(|i| {
+                let [x, y, w] = v.map(|p| p.attr[index].color[i] * p.z);
+                x + weights[1] * (y - x) + weights[2] * (w - x)
+            });
             attr.offset = std::array::from_fn(|i| vary(a.offset[i], b.offset[i], c.offset[i]));
         }
         attr
     }
 }
+#[test]
+fn constant_varyings_stay_exact_on_a_wrapped_texture_seam() {
+    let mut triangle = Triangle::default();
+    triangle.m.pcw = 2;
+    for (v, (x, y)) in triangle
+        .v
+        .iter_mut()
+        .zip([(0., 0.), (530., 8.), (530., 0.)])
+    {
+        v.x = x;
+        v.y = y;
+        v.z = 0.09980039;
+        v.attr[0].uv = [1., 1. - y / 8.];
+        v.attr[0].color = [1.; 4];
+    }
+    let prim = Primitive::new(&triangle, 0.).unwrap();
+    for x in 0..530 {
+        let Some((weights, z)) = prim.sample(x as f32 + 0.5, 0.5) else {
+            continue;
+        };
+        let attr = prim.interpolate(0, weights, z);
+        // Nearest repeat must read column zero, not the last column.
+        assert_eq!(attr.uv, [1., 0.9375]);
+        assert_eq!(attr.color, [z; 4]);
+    }
+}
+
 fn depth_state(m: Material, autosort: bool) -> (u32, bool) {
     let sorted = m.list == 2 && autosort;
     let mode = if sorted || m.list == 4 {
@@ -340,10 +376,19 @@ impl Render<'_> {
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
         let mut c = attr.color;
         let off = attr.offset;
+        let fog = tsp >> 22 & 3;
+        let projected = m.pcw & 2 != 0 && fog != 3;
+        let shading = tsp >> 6 & 3;
+        // On Mac GL the shader combines the texture product with the
+        // projected varying before applying reciprocal depth. Dividing
+        // first changes RGBA8 rounding at half-byte boundaries.
+        let modulate = projected && m.pcw & 8 != 0 && matches!(shading, 1 | 3);
+        if projected && !modulate {
+            c = c.map(|channel| channel / z);
+        }
         if tsp & 1 << 20 == 0 {
             c[3] = 1.;
         }
-        let fog = tsp >> 22 & 3;
         if fog == 3 {
             c = unpack(self.p.read(0xb0));
             c[3] = self.p.fog(z);
@@ -363,12 +408,22 @@ impl Render<'_> {
             } else if tsp & 1 << 19 != 0 {
                 tex[3] = 1.;
             }
-            c = match tsp >> 6 & 3 {
+            c = match shading {
                 0 => tex,
                 1 => [c[0] * tex[0], c[1] * tex[1], c[2] * tex[2], tex[3]],
                 2 => mix_rgb(c, tex, tex[3]),
                 _ => std::array::from_fn(|i| c[i] * tex[i]),
             };
+            if modulate {
+                let count = if shading == 3 && tsp & 1 << 20 != 0 {
+                    4
+                } else {
+                    3
+                };
+                for channel in &mut c[..count] {
+                    *channel /= z;
+                }
+            }
             if m.pcw & 4 != 0 && !bump {
                 for i in 0..3 {
                     c[i] += off[i];

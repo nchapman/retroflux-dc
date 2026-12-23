@@ -525,6 +525,27 @@ fn packed_rgb565_reaches_blending_before_byte_conversion() {
 }
 
 #[test]
+fn gouraud_modulation_retains_projected_color_until_after_texture_product() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+    // A 128-wide planar texture on a 64-wide strip samples halfway between
+    // adjacent texels. The Mac GL shader modulates before dividing by Z.
+    for pair in v[0x40000..0x40800].as_chunks_mut::<4>().0 {
+        *pair = [0xcc, 0xfc, 0xdd, 0xfd];
+    }
+    strip(
+        &mut p,
+        &mut v,
+        [0x8000000a, 7 << 29, REPLACE | 0x20e0, 0x14008000],
+        0xffffffff,
+        0.1,
+    );
+    render(&mut p, &mut v);
+    assert_eq!(p.image().unwrap().pixels[0], 0xffd5d5d5);
+}
+
+#[test]
 fn packed_565_filter_uses_channel_specific_precision() {
     let (p, mut v) = setup();
     v[..4].copy_from_slice(&[0, 0, 255, 255]);
