@@ -129,12 +129,24 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   back in RGBA32F, gave red 0, 0.0782, 0.1874 and 0.5 as the horizontal
   footprint grew from 1 to 1.25, 1.5 and 2 texels per pixel. With both
   screen derivatives parallel to U and each 1.5 texels long, the implicit
-  sampler reached 0.5 rather than 0.1874. The non-mipmapped linear path
+  sampler reached 0.5 rather than 0.1874. The linear path
   estimates the major axis from the two derivatives and their diagonals,
   then averages two packed bilinear samples. Diagonal scale (11/16),
   length precision (1/64) and offset precision (1/256) are approximations,
-  not a claim of exact GPU behavior. Nearest and mipmapped paths are
-  unchanged by this filter.
+  not a claim of exact GPU behavior. Sweeping the short component of a
+  single (3, y) gradient from 0 through 1.5 to 3 yielded effective major
+  lengths near 3, 3.27 and 4.25. Two linear segments approximate the
+  measured length within each octant.
+- On a 32×32 RGBA4444 chain with red increasing by 3/15 per level, Mac
+  GL implicit texture projection returned effective levels 0.320 for
+  gradients (1.25,0)/(0,1.25) and (2.5,0)/(0,0), and 1.0 for (2,0)/(0,2).
+  The pilot used GL_LINEAR_MIPMAP_LINEAR with 2× anisotropy and zero
+  bias. Use neighboring projected positions in a 2×2 pixel quad; divide
+  the texel area by the major length to estimate the minor extent, then
+  enforce a minimum of half the major length for LOD. Apply the bias from
+  `rend/TexCache.cpp` before interpolating two adjacent levels. As in
+  `rend/gles/gldraw.cpp`, punch-through and nearest filtering do not
+  blend mip levels.
 - The GL3 vertex shader projects Gouraud colors by reciprocal W. The fragment
   shader divides by that depth and modulates with the texture. Diagnostic
   shader readback showed the compiled product one float step above the raw
@@ -177,7 +189,7 @@ scaling, palette/stride/mips and RTT followed by textured draw and scanout.
 ## Remaining limits
 
 - A software coverage and shading model, not bit-exact ISP precision, GPU
-  derivatives, stencil behavior or a pinned hardware renderer. Triangle-area
+  derivatives, stencil behavior or a pinned hardware renderer. Quad-based
   LOD, two-pass filter weighting, ordered dithering and modifier inclusion /
   exclusion are approximations. Complex overlapping or nested volumes and
   per-pixel translucent ordering need image comparisons. The display scaler

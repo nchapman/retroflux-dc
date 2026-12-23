@@ -1,0 +1,115 @@
+//! Implicit texture gradients for the Mac GL sampling path. See docs/pvr.md.
+use super::{Color, Primitive, Vertex};
+
+#[derive(Default)]
+pub(super) struct Filter {
+    offset: [f32; 2],
+    lod: f32,
+}
+
+impl Primitive<'_> {
+    pub(super) fn filter(&self, index: usize, uv: [f32; 2], z: f32, pixel: [usize; 2]) -> Filter {
+        let m = self.t.m;
+        let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
+        if tsp & 0x6000 == 0 {
+            return Filter::default();
+        }
+        let planar = tcw & (1 << 26) != 0 && !matches!(tcw >> 27 & 7, 5 | 6);
+        let mip = tcw >> 31 != 0 && !planar;
+        let width = (8 << (tsp >> 3 & 7)) as f32;
+        let height = if mip { width } else { (8 << (tsp & 7)) as f32 };
+        let size = [width, height];
+        let [a, b, c] = self.points;
+        let [u, v, w] = self.t.v;
+        // Derivatives of projected UV relative to this sample, normalized
+        // by its depth. The last component is the relative change in depth.
+        let [dx, dy] = [[c.y - a.y, a.y - b.y], [a.x - c.x, b.x - a.x]].map(|[s, t]| {
+            let slope = |p, q, r| ((q - p) * s + (r - p) * t) / (self.area * z);
+            let [du, dv] = [0, 1].map(|i| {
+                let relative = |p: Vertex| (p.attr[index].uv[i] - uv[i]) * p.z;
+                size[i] * slope(relative(u), relative(v), relative(w))
+            });
+            [du, dv, slope(u.z, v.z, w.z)]
+        });
+        let [dx, dy] = quad_gradients(dx, dy, pixel);
+        let (axis, major, minor) = footprint(dx, dy);
+        if major <= 1. || !major.is_finite() {
+            return Filter::default();
+        }
+        // Flycast requests trilinear filtering except on punch-through.
+        let level = if mip && m.list != 4 {
+            let bias = match tsp >> 8 & 15 {
+                1 => 1. / 16.,
+                2 => 0.25,
+                3 => 0.5,
+                _ => 1.,
+            };
+            (minor.max(major * 0.5) * bias).clamp(1., width)
+        } else {
+            1.
+        };
+        let ratio = (major / minor.max(1.)).clamp(1., 2.);
+        let radius = 0.25 * ratio * (ratio - 1.);
+        let length = (major * 64.).floor() / 64.;
+        let offset =
+            [0, 1].map(|i| (axis[i] * radius / length * 256.).round() / 256. * level / size[i]);
+        Filter {
+            offset,
+            lod: level.log2(),
+        }
+    }
+}
+
+// Implicit derivatives compare neighboring fragments of the same 2x2
+// quad, including helper positions outside the covered triangle.
+fn quad_gradients(dx: [f32; 3], dy: [f32; 3], pixel: [usize; 2]) -> [[f32; 2]; 2] {
+    if dx[2] == 0. && dy[2] == 0. {
+        return [[dx[0], dx[1]], [dy[0], dy[1]]];
+    }
+    let [x, y] = pixel.map(|n| -((n & 1) as f32));
+    let at = |s, t| [0, 1].map(|i| (dx[i] * s + dy[i] * t) / (1. + dx[2] * s + dy[2] * t));
+    let origin = at(x, y);
+    [at(x + 1., y), at(x, y + 1.)].map(|p| [p[0] - origin[0], p[1] - origin[1]])
+}
+
+// A GL angle sweep gives two nearly linear segments per octant.
+// The perpendicular extent is the texel area divided by the long axis.
+fn footprint(dx: [f32; 2], dy: [f32; 2]) -> ([f32; 2], f32, f32) {
+    let length = |[x, y]: [f32; 2]| {
+        let a = x.abs().max(y.abs());
+        let b = x.abs().min(y.abs());
+        (a + 0.183 * b).max(0.761 * a + 0.659 * b)
+    };
+    let diagonal = |sign: f32| [0, 1].map(|i| (dx[i] + sign * dy[i]) * (11. / 16.));
+    let mut axis = dx;
+    let mut major = length(dx);
+    for direction in [dy, diagonal(1.), diagonal(-1.)] {
+        let len = length(direction);
+        if len > major {
+            axis = direction;
+            major = len;
+        }
+    }
+    let area = (dx[0] * dy[1] - dx[1] * dy[0]).abs();
+    (axis, major, area / major.max(1.))
+}
+
+impl Filter {
+    pub(super) fn sample(&self, uv: [f32; 2], read: impl Fn([f32; 2], f32) -> Color) -> Color {
+        let tap = |uv| {
+            let a = read(uv, self.lod.floor());
+            let mix = self.lod.fract();
+            if mix == 0. {
+                return a;
+            }
+            let b = read(uv, self.lod.ceil());
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * mix)
+        };
+        if self.offset == [0.; 2] {
+            return tap(uv);
+        }
+        let a = tap([0, 1].map(|i| uv[i] + self.offset[i]));
+        let b = tap([0, 1].map(|i| uv[i] - self.offset[i]));
+        std::array::from_fn(|i| (a[i] + b[i]) * 0.5)
+    }
+}

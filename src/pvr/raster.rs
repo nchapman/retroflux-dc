@@ -1,5 +1,6 @@
 //! Tile replay. All render-local storage is disposable; the pending
 //! packed target and guest VRAM are the only images crossing a time boundary.
+mod filter;
 #[cfg(feature = "hardware")]
 mod hardware;
 #[cfg(feature = "hardware")]
@@ -88,7 +89,6 @@ struct Primitive<'a> {
     area: f32,
     coverage: [CoverageEdge; 3],
     bounds: [usize; 4],
-    lod: f32,
 }
 impl<'a> Primitive<'a> {
     fn new(t: &'a Triangle, limit: f32) -> Option<Self> {
@@ -118,27 +118,12 @@ impl<'a> Primitive<'a> {
             a.x.max(b.x).max(c.x).ceil() as usize,
             a.y.max(b.y).max(c.y).ceil() as usize,
         ];
-        let lod = if t.m.tcw[0] >> 31 == 0 || t.m.list == 4 || t.m.tsp[0] & 0x6000 == 0 {
-            0.
-        } else {
-            let [a, b, c] = t.v.map(|v| v.attr[0].uv);
-            let uv_area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            let side = (8 << ((t.m.tsp[0] >> 3) & 7)) as f32;
-            let bias = match t.m.tsp[0] >> 8 & 15 {
-                1 => -4.,
-                2 => -2.,
-                3 => -1.,
-                _ => 0.,
-            };
-            0.5 * (side * side * (uv_area / area).abs()).log2() + bias
-        };
         Some(Self {
             t,
             points,
             area,
             coverage,
             bounds,
-            lod,
         })
     }
     fn nearest_planes(&self, tx: usize, ty: usize) -> Option<[UvPlane; 2]> {
@@ -280,54 +265,6 @@ fn constant_varyings_stay_exact_on_a_wrapped_texture_seam() {
         assert_eq!(attr.uv, [1., 0.9375]);
         assert_eq!(attr.color, [z; 4]);
     }
-}
-
-impl Primitive<'_> {
-    // Differentiate projected UV / reciprocal W, in texels per pixel.
-    fn filter_offset(&self, index: usize, uv: [f32; 2], z: f32) -> [f32; 2] {
-        let tsp = self.t.m.tsp[index];
-        if tsp & 0x6000 == 0 || self.t.m.tcw[index] >> 31 != 0 {
-            return [0.; 2];
-        }
-        let size = [(8 << (tsp >> 3 & 7)) as f32, (8 << (tsp & 7)) as f32];
-        let [a, b, c] = self.points;
-        let [u, v, w] = self.t.v;
-        let [dx, dy] = [[c.y - a.y, a.y - b.y], [a.x - c.x, b.x - a.x]].map(|[s, t]| {
-            [0, 1].map(|i| {
-                let relative = |p: Vertex| (p.attr[index].uv[i] - uv[i]) * p.z;
-                let origin = relative(u);
-                size[i] * ((relative(v) - origin) * s + (relative(w) - origin) * t)
-                    / (self.area * z)
-            })
-        });
-        let offset = footprint(dx, dy);
-        [offset[0] / size[0], offset[1] / size[1]]
-    }
-}
-
-// The Mac sampler also considers diagonal derivatives for implicit LOD.
-// Approximate its diagonal scale and finite precision from GL ramp probes.
-fn footprint(dx: [f32; 2], dy: [f32; 2]) -> [f32; 2] {
-    let ordered = |a: [f32; 2], b: [f32; 2]| {
-        let squared = |[x, y]: [f32; 2]| x * x + y * y;
-        let (aa, bb) = (squared(a), squared(b));
-        if aa >= bb { (a, aa, bb) } else { (b, bb, aa) }
-    };
-    let axes = ordered(dx, dy);
-    let diagonal = |sign: f32| [0, 1].map(|i| (dx[i] + sign * dy[i]) * (11. / 16.));
-    let diagonals = ordered(diagonal(1.), diagonal(-1.));
-    let (axis, major, minor) = if diagonals.1 > axes.1 {
-        diagonals
-    } else {
-        axes
-    };
-    if major <= minor.max(1.) || !major.is_finite() {
-        return [0.; 2];
-    }
-    let ratio = (major / minor.max(1.)).sqrt().min(2.);
-    let radius = 0.25 * ratio * (ratio - 1.);
-    let length = (major.sqrt() * 64.).floor() / 64.;
-    axis.map(|n| (n * radius / length * 256.).round() / 256.)
 }
 
 fn depth_state(m: Material, autosort: bool) -> (u32, bool) {
@@ -528,7 +465,7 @@ impl Render<'_> {
                     }
                 }
                 let tsp = m.tsp[second];
-                let mut src = self.shade(prim, second, attr, z);
+                let mut src = self.shade(prim, second, attr, z, [x, y]);
                 if m.list == 4 {
                     if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
                         continue;
@@ -555,9 +492,15 @@ impl Render<'_> {
             }
         }
     }
-    fn shade(&self, prim: &Primitive, index: usize, attr: Attr, z: f32) -> Color {
+    fn shade(
+        &self,
+        prim: &Primitive,
+        index: usize,
+        attr: Attr,
+        z: f32,
+        pixel: [usize; 2],
+    ) -> Color {
         let m = prim.t.m;
-        let lod = prim.lod;
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
         let mut c = attr.color;
         let off = attr.offset;
@@ -580,16 +523,10 @@ impl Render<'_> {
         }
         let bump = tcw >> 27 & 7 == 4;
         if m.pcw & 8 != 0 {
-            let offset = prim.filter_offset(index, attr.uv, z);
-            let tap = |sign: f32| {
-                let uv = [0, 1].map(|i| attr.uv[i] + sign * offset[i]);
+            let filter = prim.filter(index, attr.uv, z, pixel);
+            let mut tex = filter.sample(attr.uv, |uv, lod| {
                 self.p.sample(self.vram, tsp, tcw, uv, lod)
-            };
-            let mut tex = tap(1.);
-            if offset != [0.; 2] {
-                let other = tap(-1.);
-                tex = std::array::from_fn(|i| (tex[i] + other[i]) * 0.5);
-            }
+            });
             if bump {
                 let s = FRAC_PI_2 * (16. * tex[3] + tex[0]) / 17.;
                 let r = TAU * ((16. * tex[1] + tex[2]) / 17. - off[2]);

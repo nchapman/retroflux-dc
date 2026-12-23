@@ -594,6 +594,68 @@ fn gouraud_modulation_retains_projected_color_until_after_texture_product() {
 }
 
 #[test]
+fn mipmapped_linear_filter_uses_both_levels_and_the_footprint_aspect() {
+    // GL 4.1: a 32x32 RGBA4444 mip chain with red increasing by 3/15
+    // per level. Two taps can cover twice the width at the same LOD.
+    for (du, dv, bias, expected) in [
+        (1.25f32, 1.25f32, 4, 16),
+        (2.5, 0., 4, 16),
+        (2., 2., 4, 51),
+        (2., 2., 3, 0),
+    ] {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+        for level in 0..=5 {
+            let side = 32 >> level;
+            let start = 0x40000 + 2 * (3 + (side * side - 1) / 3);
+            let color = (0xf000u16 | ((3 * level) << 8)).to_le_bytes();
+            v[start..start + 2 * side * side]
+                .as_chunks_mut::<2>()
+                .0
+                .fill(color);
+        }
+        send(
+            &mut p,
+            &mut v,
+            [
+                0x80000008,
+                7 << 29,
+                REPLACE | 0x2012 | bias << 8,
+                0x90008000,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.)] {
+            send(
+                &mut p,
+                &mut v,
+                [
+                    if y == 0. { 0xe0000000 } else { 0xf0000000 },
+                    x.to_bits(),
+                    y.to_bits(),
+                    1f32.to_bits(),
+                    (x * du / 32.).to_bits(),
+                    (y * dv / 32.).to_bits(),
+                    0xffffffff,
+                    0,
+                ],
+            );
+        }
+        send(&mut p, &mut v, [0; 8]);
+        render(&mut p, &mut v);
+        assert_eq!(
+            p.image().unwrap().pixels[0] >> 16 & 255,
+            expected,
+            "du={du}, dv={dv}, bias={bias}"
+        );
+    }
+}
+
+#[test]
 fn linear_minification_spreads_two_samples_along_the_major_axis() {
     // GL 4.1, RGB565 red neighbors around black, 2x anisotropy. Place
     // pixel (0,0) at the center of the black texel for each footprint.
