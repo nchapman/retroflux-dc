@@ -594,6 +594,58 @@ fn gouraud_modulation_retains_projected_color_until_after_texture_product() {
 }
 
 #[test]
+fn linear_minification_spreads_two_samples_along_the_major_axis() {
+    // GL 4.1, RGB565 red neighbors around black, 2x anisotropy. Place
+    // pixel (0,0) at the center of the black texel for each footprint.
+    for (width, red) in [(1., 0), (1.25, 20), (1.5, 48), (2., 128)] {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+        for i in [0, 2] {
+            v[0x40000 + i * 2..0x40002 + i * 2].copy_from_slice(&0xf800u16.to_le_bytes());
+        }
+        send(
+            &mut p,
+            &mut v,
+            [
+                0x80000008,
+                7 << 29,
+                REPLACE | 0x2020,
+                0x0c008000,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.)] {
+            let u = (1.5 + (x - 0.5) * width) / 128.;
+            send(
+                &mut p,
+                &mut v,
+                [
+                    if y == 0. { 0xe0000000 } else { 0xf0000000 },
+                    x.to_bits(),
+                    y.to_bits(),
+                    1f32.to_bits(),
+                    u.to_bits(),
+                    0.0625f32.to_bits(),
+                    0xffffffff,
+                    0,
+                ],
+            );
+        }
+        send(&mut p, &mut v, [0; 8]);
+        render(&mut p, &mut v);
+        assert_eq!(
+            p.image().unwrap().pixels[0] >> 16 & 255,
+            red,
+            "width={width}"
+        );
+    }
+}
+
+#[test]
 fn packed_565_filter_uses_channel_specific_precision() {
     let (p, mut v) = setup();
     v[..4].copy_from_slice(&[0, 0, 255, 255]);

@@ -11,11 +11,28 @@ use super::{
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-fn edge(a: Vertex, b: Vertex, x: f32, y: f32) -> f32 {
+// Mac GL sets up both the edges and varying planes on an eight-bit
+// subpixel grid. Keep guest positions intact for TA and hardware replay.
+#[derive(Clone, Copy)]
+struct Point {
+    x: f32,
+    y: f32,
+}
+
+impl Point {
+    fn snapped(v: Vertex) -> Self {
+        let snap = |n: f32| ((f64::from(n) * 256.).round_ties_even() / 256.) as f32;
+        Self {
+            x: snap(v.x),
+            y: snap(v.y),
+        }
+    }
+}
+
+fn edge(a: Point, b: Point, x: f32, y: f32) -> f32 {
     (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
 }
-// Mac GL coverage uses eight fractional bits, independently of the
-// unsnapped interpolation planes. Keep the edge products exact for normal
+// Keep the edge products exact for normal
 // screen coordinates without overflowing on large offscreen vertices.
 struct CoverageEdge {
     x: f64,
@@ -67,6 +84,7 @@ impl UvPlane {
 
 struct Primitive<'a> {
     t: &'a Triangle,
+    points: [Point; 3],
     area: f32,
     coverage: [CoverageEdge; 3],
     bounds: [usize; 4],
@@ -74,7 +92,8 @@ struct Primitive<'a> {
 }
 impl<'a> Primitive<'a> {
     fn new(t: &'a Triangle, limit: f32) -> Option<Self> {
-        let [a, b, c] = t.v;
+        let points = t.v.map(Point::snapped);
+        let [a, b, c] = points;
         let area = edge(a, b, c.x, c.y);
         let cull = t.m.isp >> 27 & 3;
         if !area.is_finite()
@@ -85,8 +104,7 @@ impl<'a> Primitive<'a> {
         {
             return None;
         }
-        let [p, q, r] =
-            t.v.map(|v| [v.x, v.y].map(|n| (f64::from(n) * 256.).round_ties_even()));
+        let [p, q, r] = points.map(|v| [v.x, v.y].map(|n| f64::from(n) * 256.));
         let coverage = [(p, q), (q, r), (r, p)].map(|(a, b)| {
             if area > 0. {
                 CoverageEdge::new(a, b)
@@ -116,6 +134,7 @@ impl<'a> Primitive<'a> {
         };
         Some(Self {
             t,
+            points,
             area,
             coverage,
             bounds,
@@ -129,6 +148,7 @@ impl<'a> Primitive<'a> {
         {
             return None;
         }
+        let [a, b, c] = self.points;
         Some(std::array::from_fn(|i| {
             let [u, v, w] = self.t.v.map(|p| p.attr[0].uv[i] * p.z);
             let dx = ((v - u) * (c.y - a.y) - (w - u) * (b.y - a.y)) / self.area;
@@ -151,8 +171,9 @@ impl<'a> Primitive<'a> {
         {
             return None;
         }
-        let [a, b, c] = self.t.v;
+        let [a, b, c] = self.points;
         let weights = [edge(c, a, x, y) / self.area, edge(a, b, x, y) / self.area];
+        let [a, b, c] = self.t.v;
         let z = a.z + (b.z - a.z) * weights[0] + (c.z - a.z) * weights[1];
         if !z.is_finite() || z <= 0. {
             return None;
@@ -206,26 +227,29 @@ impl<'a> Primitive<'a> {
     }
 }
 #[test]
-fn subpixel_coverage_rounds_edges_but_not_interpolated_attributes() {
+fn subpixel_coverage_and_varyings_share_the_same_grid() {
     for (left, covered) in [(5.501, true), (5.503, false)] {
         let mut triangle = Triangle::default();
         for (v, (x, y)) in triangle
             .v
             .iter_mut()
-            .zip([(left, 0.), (left, 16.), (32., 8.)])
+            .zip([(left, 0.), (left, 8.), (left + 8., 8.)])
         {
             v.x = x;
             v.y = y;
             v.z = 1.;
-            v.attr[0].uv[0] = x - left;
+            v.attr[0].uv[0] = if x == left { 0. } else { 8. };
         }
         for _ in 0..2 {
             let prim = Primitive::new(&triangle, 0.).unwrap();
             let sample = prim.sample(5.5, 5.5);
             assert_eq!(sample.is_some(), covered, "left={left}");
             if let Some((weights, z)) = sample {
-                assert!(prim.interpolate(0, weights, z).uv[0] < 0.);
+                assert_eq!(prim.interpolate(0, weights, z).uv[0], 0.);
             }
+            let (weights, z) = prim.sample(6.5, 5.5).unwrap();
+            let expected = if covered { 1. } else { 0.99609375 };
+            assert_eq!(prim.interpolate(0, weights, z).uv[0], expected);
             triangle.v.swap(0, 1);
         }
     }
@@ -256,6 +280,54 @@ fn constant_varyings_stay_exact_on_a_wrapped_texture_seam() {
         assert_eq!(attr.uv, [1., 0.9375]);
         assert_eq!(attr.color, [z; 4]);
     }
+}
+
+impl Primitive<'_> {
+    // Differentiate projected UV / reciprocal W, in texels per pixel.
+    fn filter_offset(&self, index: usize, uv: [f32; 2], z: f32) -> [f32; 2] {
+        let tsp = self.t.m.tsp[index];
+        if tsp & 0x6000 == 0 || self.t.m.tcw[index] >> 31 != 0 {
+            return [0.; 2];
+        }
+        let size = [(8 << (tsp >> 3 & 7)) as f32, (8 << (tsp & 7)) as f32];
+        let [a, b, c] = self.points;
+        let [u, v, w] = self.t.v;
+        let [dx, dy] = [[c.y - a.y, a.y - b.y], [a.x - c.x, b.x - a.x]].map(|[s, t]| {
+            [0, 1].map(|i| {
+                let relative = |p: Vertex| (p.attr[index].uv[i] - uv[i]) * p.z;
+                let origin = relative(u);
+                size[i] * ((relative(v) - origin) * s + (relative(w) - origin) * t)
+                    / (self.area * z)
+            })
+        });
+        let offset = footprint(dx, dy);
+        [offset[0] / size[0], offset[1] / size[1]]
+    }
+}
+
+// The Mac sampler also considers diagonal derivatives for implicit LOD.
+// Approximate its diagonal scale and finite precision from GL ramp probes.
+fn footprint(dx: [f32; 2], dy: [f32; 2]) -> [f32; 2] {
+    let ordered = |a: [f32; 2], b: [f32; 2]| {
+        let squared = |[x, y]: [f32; 2]| x * x + y * y;
+        let (aa, bb) = (squared(a), squared(b));
+        if aa >= bb { (a, aa, bb) } else { (b, bb, aa) }
+    };
+    let axes = ordered(dx, dy);
+    let diagonal = |sign: f32| [0, 1].map(|i| (dx[i] + sign * dy[i]) * (11. / 16.));
+    let diagonals = ordered(diagonal(1.), diagonal(-1.));
+    let (axis, major, minor) = if diagonals.1 > axes.1 {
+        diagonals
+    } else {
+        axes
+    };
+    if major <= minor.max(1.) || !major.is_finite() {
+        return [0.; 2];
+    }
+    let ratio = (major / minor.max(1.)).sqrt().min(2.);
+    let radius = 0.25 * ratio * (ratio - 1.);
+    let length = (major.sqrt() * 64.).floor() / 64.;
+    axis.map(|n| (n * radius / length * 256.).round() / 256.)
 }
 
 fn depth_state(m: Material, autosort: bool) -> (u32, bool) {
@@ -456,7 +528,7 @@ impl Render<'_> {
                     }
                 }
                 let tsp = m.tsp[second];
-                let mut src = self.shade(m, second, attr, z, prim.lod);
+                let mut src = self.shade(prim, second, attr, z);
                 if m.list == 4 {
                     if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
                         continue;
@@ -483,7 +555,9 @@ impl Render<'_> {
             }
         }
     }
-    fn shade(&self, m: Material, index: usize, attr: Attr, z: f32, lod: f32) -> Color {
+    fn shade(&self, prim: &Primitive, index: usize, attr: Attr, z: f32) -> Color {
+        let m = prim.t.m;
+        let lod = prim.lod;
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
         let mut c = attr.color;
         let off = attr.offset;
@@ -506,7 +580,16 @@ impl Render<'_> {
         }
         let bump = tcw >> 27 & 7 == 4;
         if m.pcw & 8 != 0 {
-            let mut tex = self.p.sample(self.vram, tsp, tcw, attr.uv, lod);
+            let offset = prim.filter_offset(index, attr.uv, z);
+            let tap = |sign: f32| {
+                let uv = [0, 1].map(|i| attr.uv[i] + sign * offset[i]);
+                self.p.sample(self.vram, tsp, tcw, uv, lod)
+            };
+            let mut tex = tap(1.);
+            if offset != [0.; 2] {
+                let other = tap(-1.);
+                tex = std::array::from_fn(|i| (tex[i] + other[i]) * 0.5);
+            }
             if bump {
                 let s = FRAC_PI_2 * (16. * tex[3] + tex[0]) / 17.;
                 let r = TAU * ((16. * tex[1] + tex[2]) / 17. - off[2]);

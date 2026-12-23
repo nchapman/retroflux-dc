@@ -103,7 +103,7 @@ blend factors and secondary accumulation. `texture.rs` reads the wide bus for
 planar/stride, rectangular Morton and VQ textures including palettes, YUV422,
 mips and wrapping, mirroring, clamping and bilinear filtering.
 
-Four precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
+Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
 
 - Evaluate UVs relative to the first vertex. A constant U=1 must stay on
   column zero under nearest repeat. Summing three rounded barycentric weights
@@ -113,7 +113,10 @@ Four precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
   included pixel (5,5); X=5.503 excluded it. A horizontal edge showed the
   same threshold. The observed edge transition is consistent with rounding
   to 1/256 pixel, despite `GL_SUBPIXEL_BITS` reporting only four bits.
-  Snap coverage edges only; interpolate attributes at the original positions.
+  A separate RGBA32F readback on an eight-pixel strip with U=0..8
+  measured U=1 at X=6.5 for left edges 5.499 through 5.501, then
+  U=0.99609375 for left edges 5.502 through 5.505. Use the same snapped
+  positions for coverage, depth, color and texture interpolation.
 - For a varying nearest coordinate, a Mac GL 4.1 `textureProj` probe used
   eight repeating columns numbered 0–7, Z=1.923077f32, U=0..1 over eight
   pixels and GL_NEAREST. Starting at X=4.5 and 36.5 both returned 7,0..6;
@@ -121,6 +124,17 @@ Four precision checks cover the Mac GL path in `rend/gles/gles.cpp`:
   32-pixel period. The constant-depth model rounds the projected tile origin
   to f32 and truncates the local plane evaluation toward zero. This models
   the measured seam behavior, not a guarantee of all GPU rounding modes.
+- The Mac pilot bound linear RGB565 textures with 2× anisotropy. A
+  32×32 synthetic texture with black center and full red neighbors, read
+  back in RGBA32F, gave red 0, 0.0782, 0.1874 and 0.5 as the horizontal
+  footprint grew from 1 to 1.25, 1.5 and 2 texels per pixel. With both
+  screen derivatives parallel to U and each 1.5 texels long, the implicit
+  sampler reached 0.5 rather than 0.1874. The non-mipmapped linear path
+  estimates the major axis from the two derivatives and their diagonals,
+  then averages two packed bilinear samples. Diagonal scale (11/16),
+  length precision (1/64) and offset precision (1/256) are approximations,
+  not a claim of exact GPU behavior. Nearest and mipmapped paths are
+  unchanged by this filter.
 - The GL3 vertex shader projects Gouraud colors by reciprocal W. The fragment
   shader divides by that depth and modulates with the texture. Diagnostic
   shader readback showed the compiled product one float step above the raw
