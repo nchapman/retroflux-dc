@@ -164,7 +164,11 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   vertical slope fixed at 1.25. Estimate the log of the texel area and
   the log of the major length separately before subtracting to obtain
   the minor extent. Clamp it to at least half the major length and use
-  the unrounded aspect for tap separation. Apply the bias from
+  the unrounded aspect for tap separation. Moving only the fourth quad
+  corner vertically by ±0.125 texel at slopes 1.75 and 1.25 changed the
+  level weight from 80/256 to 98/256 and 62/256 respectively, as for a
+  ±0.0625 change in the vertical slope. Use half the absolute cross product
+  of the diagonals for the area. Apply the bias from
   `rend/TexCache.cpp` before interpolating two adjacent levels. As in
   `rend/gles/gldraw.cpp`, punch-through and nearest filtering do not
   blend mip levels.
