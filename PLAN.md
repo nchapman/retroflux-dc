@@ -2,8 +2,47 @@
 
 Target one US retail Dreamcast, one pad, a fresh A1 VMU and one CHD from
 power-on. No NAOMI, Atomiswave, multiplayer, external BIOS or enhanced
-resolution in the first comparison. [Recording setup](suites/gameplay/README.md)
-runs in parallel with building the first power-on path.
+resolution in the first comparison.
+
+## Port broadly, verify deeply
+
+**The unit of delivery is a working subsystem.** Use the pinned Flycast
+source to define its scope, including behavior that the first game or probe
+never exercises. Follow the [milestones](ROADMAP.md) toward a working
+power-on path. Integrate early: the first SH-4 framebuffer store should
+exercise the real bus, but it doesn't define the processor's instruction set.
+
+Within each milestone:
+
+1. Read the upstream implementation and its callers. Identify state ownership,
+   reset values, timing, side effects and interactions with other devices.
+   Record the revision, attribution, license and file-specific notices.
+2. Write focused, failing Rust tests for families of behavior. Implement the
+   full path, refactor and continue across the subsystem. For DMA, for example,
+   test programming, transfer order, completion and interrupt delivery together
+   rather than stopping when the first destination byte changes.
+3. Run small original programs or timed device workloads against pinned
+   Flycast and the production Rust machine. Check that the reference repeats
+   before using its results as expectations. Compare ordered observations,
+   not just a final hash. Capture the first differing PC, address and tick
+   where applicable. Turn discrepancies into regression tests.
+4. Verify integration, reset and restore. Report what ran, what matched,
+   what differed and what remains untested. Measure representative release
+   workloads using the [quality guide](docs/quality.md). Keep probe tooling
+   proportional to the question; don't wait for an exhaustive harness.
+
+Use one idiomatic Rust machine behind the native SDK and libretro export.
+Use `retroflux-cpu` for checked SH-4 and ARM7 decoding and arithmetic, and
+`retroflux-dsp` for matching fixed-point operations and bounded audio staging.
+Keep instruction effects, device clocks, AICA quantization and state in the
+core. Define event ordering and deadline overshoot in guest time, independent
+of host time and presentation. Reuse hot-path storage and keep diagnostics
+out of normal builds. Test fast paths at the first event that stops them.
+
+[Gameplay replay](suites/gameplay/README.md) is a whole-machine acceptance
+check, not a prerequisite for development. Defer new recordings while the
+Mac pilot is blocked. Continue independent checks without relaxing exact
+comparisons or treating subsystem matches as gameplay parity.
 
 ## Source and behavior
 

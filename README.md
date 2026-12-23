@@ -1,8 +1,9 @@
 # Retroflux DC
 
-A Sega Dreamcast port targeting [Flycast](PLAN.md). Dreamcast leads the
-hardware rendering work, with PSX as the second consumer. Start with the
-[Flycast replay guide](suites/gameplay/README.md) for the Mac pilot and Linux setup.
+A Rust Sega Dreamcast port targeting Flycast. Start with the [port plan](PLAN.md)
+and [roadmap](ROADMAP.md). The first milestone is the SH-4 processor integrated
+with memory and scheduling. Tests and targeted Flycast probes verify each
+subsystem; development doesn't depend on a gameplay recording.
 
 Level 0: a synthetic moving bar and stereo tone, not a system emulator.
 `src/machine.rs` owns deterministic state, `src/lib.rs` adapts it to the
