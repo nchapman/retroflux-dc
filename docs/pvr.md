@@ -159,9 +159,12 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   GL implicit texture projection returned effective levels 0.320 for
   gradients (1.25,0)/(0,1.25) and (2.5,0)/(0,0), and 1.0 for (2,0)/(0,2).
   The pilot used GL_LINEAR_MIPMAP_LINEAR with 2× anisotropy and zero
-  bias. Use neighboring projected positions in a 2×2 pixel quad; divide
-  the texel area by the major length to estimate the minor extent, then
-  enforce a minimum of half the major length for LOD. Apply the bias from
+  bias. Alternating black and white levels revealed blend weights of
+  82/256, 80/256 and 82/256 at horizontal slopes 1.25, 1.75 and 2 with
+  vertical slope fixed at 1.25. Estimate the log of the texel area and
+  the log of the major length separately before subtracting to obtain
+  the minor extent. Clamp it to at least half the major length and use
+  the unrounded aspect for tap separation. Apply the bias from
   `rend/TexCache.cpp` before interpolating two adjacent levels. As in
   `rend/gles/gldraw.cpp`, punch-through and nearest filtering do not
   blend mip levels.

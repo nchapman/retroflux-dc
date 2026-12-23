@@ -44,28 +44,24 @@ impl Primitive<'_> {
             None
         };
         let gradients = shared.unwrap_or_else(|| quad_gradients(dx, dy, pixel));
-        let (axis, major, minor) = footprint(gradients);
+        let (axis, major, area) = footprint(gradients);
         if major <= 1. || !major.is_finite() {
             return Filter::default();
         }
         // Flycast requests trilinear filtering except on punch-through.
-        let level = if mip && m.list != 4 {
-            let bias = match tsp >> 8 & 15 {
-                1 => 1. / 16.,
-                2 => 0.25,
-                3 => 0.5,
-                _ => 1.,
-            };
-            (minor.max(major * 0.5) * bias).clamp(1., width)
+        let bias = if mip && m.list != 4 {
+            match tsp >> 8 & 15 {
+                1 => -4.,
+                2 => -2.,
+                3 => -1.,
+                _ => 0.,
+            }
         } else {
-            1.
+            f32::NEG_INFINITY
         };
-        let scale = tap_scale(major, minor, level);
+        let (scale, lod) = tap_parameters(major, area, bias, width);
         let offset = [0, 1].map(|i| axis[i] * scale / size[i]);
-        Filter {
-            offset,
-            lod: level.log2(),
-        }
+        Filter { offset, lod }
     }
 
     // With fragment depth writes the Mac driver can coalesce blended
@@ -138,7 +134,7 @@ fn footprint([dx, dy, opposite]: [[f32; 2]; 3]) -> ([f32; 2], f32, f32) {
         }
     }
     let area = (dx[0] * dy[1] - dx[1] * dy[0]).abs();
-    (axis, major, area / major.max(1.))
+    (axis, major, area)
 }
 
 // The GL ramp has slope changes at quarter intervals in both length
@@ -150,11 +146,12 @@ fn quarter(table: [f32; 5], x: f32) -> f32 {
     table[i] + (at - i as f32) * (table[i + 1] - table[i])
 }
 
-fn tap_scale(major: f32, minor: f32, level: f32) -> f32 {
-    const LOG: [f32; 5] = [0., 0.321_928_08, 0.584_962_5, 0.807_354_9, 1.];
-    const EXP: [f32; 5] = [1., 1.189_207_1, std::f32::consts::SQRT_2, 1.681_792_9, 2.];
+const LOG: [f32; 5] = [0., 0.321_928_08, 0.584_962_5, 0.807_354_9, 1.];
+const EXP: [f32; 5] = [1., 1.189_207_1, std::f32::consts::SQRT_2, 1.681_792_9, 2.];
+
+fn base_scale(major: f32, minor: f32) -> f32 {
     let ratio = (major / minor.max(1.)).clamp(1., 2.);
-    if level == 1. && ratio == 2. {
+    if ratio == 2. {
         // At the anisotropy cap the offset is a half texel. The
         // reciprocal has 64 log steps per octave, then fixed-point rounding.
         let octave = f32::from_bits(major.to_bits() & 0x7f80_0000);
@@ -163,11 +160,38 @@ fn tap_scale(major: f32, minor: f32, level: f32) -> f32 {
         return (64. * (-bucket).exp2()).round() / (128. * octave);
     }
     if minor <= 1. && major <= 2. {
-        let log = (quarter(LOG, major - 1.) * 4096.).round() / 4096.;
-        let length = ((quarter(EXP, log) - 1.) * 4096.).round();
-        return (length / 16.).round() / 1024.;
+        return aspect_scale(log_extent(major));
     }
-    0.25 * ratio * (ratio - 1.) * level / major
+    0.25 * ratio * (ratio - 1.) / major
+}
+
+fn aspect_scale(ratio: f32) -> f32 {
+    let length = ((quarter(EXP, ratio) - 1.) * 4096.).round();
+    (length / 16.).round() / 1024.
+}
+
+fn log_extent(x: f32) -> f32 {
+    let x = x.max(1.);
+    let octave = f32::from_bits(x.to_bits() & 0x7f80_0000);
+    let fraction = quarter(LOG, x / octave - 1.);
+    ((octave.to_bits() >> 23) - 127) as f32 + (fraction * 4096.).round() / 4096.
+}
+
+fn tap_parameters(major: f32, area: f32, bias: f32, width: f32) -> (f32, f32) {
+    let minor = area / major;
+    if bias == f32::NEG_INFINITY || minor.max(major * 0.5) * bias.exp2() <= 1. {
+        return (base_scale(major, minor), 0.);
+    }
+    let long = log_extent(major);
+    // Estimate area and length separately. Taking log(area / major)
+    // instead would erase the change in weight at fixed minor extent.
+    let short = (log_extent(area) - long).max(long - 1.).max(0.);
+    let lod = (short + bias).clamp(0., width.log2());
+    let ratio = (long - short).clamp(0., 1.);
+    // Tap separation uses the unrounded aspect; only the blend weight
+    // drops to eight bits. A disabled mip chain still limits separation.
+    let scale = aspect_scale(ratio) * (lod - short).min(0.).exp2();
+    (scale, (lod * 256.).round() / 256.)
 }
 
 #[test]
@@ -192,6 +216,34 @@ fn packed_filter_rounds_once_after_combining_taps() {
     // Mac GL RGBA32F capture: individual red taps returned 720 and
     // 621 in 12-bit units, but sampling the pair returned 670, not 670.5.
     assert_eq!(c, [670. / 4092., 2227. / 4095., 514. / 4092., 1.]);
+}
+
+#[test]
+fn mip_ramp_uses_both_projected_area_and_major_axis() {
+    // Alternating black and white mip levels expose the interpolation
+    // weight directly. Equal minor lengths need not give equal weights.
+    for (dx, dy, weight) in [
+        (1.25, 1.25, 82.),
+        (1.5, 1.5, 147.),
+        (1.75, 1.75, 206.),
+        (1.75, 1.25, 80.),
+        (1.75, 1.5, 149.),
+        (2., 1.25, 82.),
+        (2.5, 1.25, 82.),
+    ] {
+        let mut t = super::Triangle::default();
+        t.m.tsp[0] = 0x241b;
+        t.m.tcw[0] = 1 << 31;
+        for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (4., 0.), (0., 4.)]) {
+            v.x = x;
+            v.y = y;
+            v.z = 1.;
+            v.attr[0].uv = [x * dx / 64., y * dy / 64.];
+        }
+        let prim = Primitive::new(&t, 0.).unwrap();
+        let filter = prim.filter(0, [0.; 2], 1., [0, 0], [None; 2]);
+        assert_eq!(filter.lod * 256., weight, "{dx} by {dy}");
+    }
 }
 
 #[test]

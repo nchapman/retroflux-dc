@@ -33,8 +33,10 @@ still exposes guest memory regardless of presentation.
   `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 4920`
   with the existing Crazy Taxi 2 `drive-05` trial. After [viewport and
   sampler rounding](pvr.md), video matched through 1,776 from power-on.
-  At 1,777 the first difference was video at (9, 64), #c8c5c0 versus
-  #c9c5c1. The targeted replay counted 111 differing pixels on that frame.
+  With separate area and length estimates, the first video difference at
+  1,777 was (12, 65), #e9e7dd versus #e9e6dd. The targeted replay counted
+  32 differing pixels on that frame, down from 111 at `03b988d`. The
+  power-on comparison for that change ran through 1,777, not 4,920.
   After [SH-4 branch timing](sh4-timing.md)
   was corrected, PCM and AV matched through 4,920, including the former
   divergence at frame 2,038, sample 538 left.
