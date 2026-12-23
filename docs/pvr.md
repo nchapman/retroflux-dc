@@ -168,7 +168,12 @@ Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
   corner vertically by ±0.125 texel at slopes 1.75 and 1.25 changed the
   level weight from 80/256 to 98/256 and 62/256 respectively, as for a
   ±0.0625 change in the vertical slope. Use half the absolute cross product
-  of the diagonals for the area. Apply the bias from
+  of the diagonals for the area. A capped horizontal sweep from 2 to 4
+  in 1/2048 steps matched all 4,096 weights when truncating the input
+  mantissa to 12 bits and using 13 fractional bits for the log table.
+  A second sweep with both axes varying distinguishes truncation of
+  each diagonal component before multiplication from truncation of
+  only the resulting area. Apply the bias from
   `rend/TexCache.cpp` before interpolating two adjacent levels. As in
   `rend/gles/gldraw.cpp`, punch-through and nearest filtering do not
   blend mip levels.

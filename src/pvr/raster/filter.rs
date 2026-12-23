@@ -135,6 +135,8 @@ fn footprint([dx, dy, opposite]: [[f32; 2]; 3]) -> ([f32; 2], f32, f32) {
     }
     // Half the cross product of the two diagonals accounts for all
     // four projected corners, even across a shared strip edge.
+    let cross = cross.map(sampler_precision);
+    let opposite = opposite.map(sampler_precision);
     let area = 0.5 * (cross[0] * opposite[1] - cross[1] * opposite[0]).abs();
     (axis, major, area)
 }
@@ -148,7 +150,13 @@ fn quarter(table: [f32; 5], x: f32) -> f32 {
     table[i] + (at - i as f32) * (table[i + 1] - table[i])
 }
 
-const LOG: [f32; 5] = [0., 0.321_928_08, 0.584_962_5, 0.807_354_9, 1.];
+// The GL slope sweep resolves 12 mantissa bits at each input to the
+// area and log stages, and 13 fractional bits in the log table itself.
+fn sampler_precision(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() & !0x7ff)
+}
+
+const LOG: [f32; 5] = [0., 2637. / 8192., 4792. / 8192., 6614. / 8192., 1.];
 const EXP: [f32; 5] = [1., 1.189_207_1, std::f32::consts::SQRT_2, 1.681_792_9, 2.];
 
 // Clamping the mip level shrinks the sample separation by the
@@ -167,7 +175,7 @@ fn aspect_scale(ratio: f32) -> f32 {
 fn log_extent(x: f32) -> f32 {
     let x = x.max(1.);
     let octave = f32::from_bits(x.to_bits() & 0x7f80_0000);
-    let fraction = quarter(LOG, x / octave - 1.);
+    let fraction = quarter(LOG, sampler_precision(x) / octave - 1.);
     ((octave.to_bits() >> 23) - 127) as f32 + (fraction * 4096.).round() / 4096.
 }
 
@@ -241,6 +249,25 @@ fn fourth_corner_changes_the_quad_area_without_rotating_the_major_axis() {
             "delta {delta}: {}",
             major * scale * 256.
         );
+    }
+}
+
+#[test]
+fn mip_weight_thresholds_include_sampler_input_precision() {
+    // Alternate solid black and white mip levels, using slopes that
+    // straddle weight transitions rather than exact powers of two.
+    for (dx, dy, expected) in [
+        (1.4, 1.35, 111.),
+        (1.6, 1.25, 83.),
+        (1.75, 1.1, 34.),
+        (1.75, 1.4, 123.),
+        (1.8, 1.1, 35.),
+        (1.8, 1.3, 95.),
+        (1.85, 1.35, 111.),
+    ] {
+        let (_, major, area) = footprint([[dx, 0.], [0., dy], [dx, dy]]);
+        let (_, lod) = tap_parameters(major, area, 0., 64.);
+        assert_eq!(lod * 256., expected, "{dx} x {dy}");
     }
 }
 
