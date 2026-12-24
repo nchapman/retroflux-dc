@@ -25,7 +25,8 @@ mod tests;
 use crate::sh4::{Bus, Fault};
 use flash::Flash;
 use holly::Holly;
-use mmu::{Access, Mmu};
+pub(crate) use mmu::Access;
+use mmu::Mmu;
 use onchip::OnChip;
 
 const CLOCK: u32 = 200_000_000;
@@ -56,10 +57,11 @@ pub(crate) struct Board {
     maple_wait: bool,
     // The CPU has passed deadlines that the devices have not.
     ahead: bool,
+    timer: ahead::Timer,
 }
 
 crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
- skip {boot,code,ahead}
+ skip {boot,code,ahead,timer}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
 
@@ -94,6 +96,7 @@ impl Board {
             maple_delay: 0,
             maple_wait: false,
             ahead: false,
+            timer: ahead::Timer::default(),
         }
     }
 
@@ -343,6 +346,9 @@ impl Board {
         } else {
             self.mmu.translate(addr, size, access)?
         };
+        if self.ahead && onchip::is_count(phys) {
+            return self.count_ahead(phys);
+        }
         self.sync(phys, None)?;
         Ok(self.load(phys, size))
     }

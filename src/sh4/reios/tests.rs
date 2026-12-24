@@ -2,6 +2,7 @@ use super::*;
 use crate::board::Board;
 
 mod cdda;
+mod polling;
 
 #[derive(Default, Clone)]
 struct Image {

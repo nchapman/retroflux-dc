@@ -274,13 +274,24 @@ impl BlockCache {
         let most = if cfg!(debug_assertions) { 448 } else { budget };
         let ahead = board.is_ahead();
         let mut elapsed = 0;
+        let mut until = budget;
         loop {
-            let part = most.min(budget - elapsed);
+            let part = most.min(until - elapsed);
             let cost = self
                 .run_part(cpu, board, part)
                 .map_err(|(fault, consumed)| (fault, elapsed + consumed))?;
             elapsed += cost;
-            if cost < part || elapsed >= budget || cpu.sleeping || board.is_ahead() != ahead {
+            if let Some(next) = board.asks_time(elapsed) {
+                until = next.min(budget);
+                continue;
+            }
+            if elapsed >= budget || cpu.sleeping || board.is_ahead() != ahead {
+                return Ok(elapsed);
+            }
+            if elapsed >= until {
+                board.forget_time();
+                until = budget;
+            } else if cost < part {
                 return Ok(elapsed);
             }
         }
@@ -300,7 +311,7 @@ impl BlockCache {
         let mut prev_chain: usize = 0;
         // Ahead of the devices, stop as soon as something needs their clock.
         let ahead = board.is_ahead();
-        while left > 0 && !cpu.sleeping && board.is_ahead() == ahead {
+        while left > 0 && !cpu.sleeping && board.is_ahead() == ahead && !board.asked_time() {
             if cpu.sr & 0x8000 != 0 {
                 if ahead {
                     break;
@@ -620,7 +631,15 @@ impl BlockCache {
         let mut at = start;
         while at < end {
             let ops = &self.arena[at..end];
-            let Some((len, handler)) = self.sequences.find(ops) else {
+            let steps = division_steps(ops);
+            let found = if steps > 1 {
+                // Alone, ROTCL has no use for an immediate.
+                self.arena[at].data |= pack(0, 0, 0, steps as u32);
+                Some((2 * steps, op_divide as Handler))
+            } else {
+                self.sequences.find(ops)
+            };
+            let Some((len, handler)) = found else {
                 at += 1;
                 continue;
             };
@@ -1247,17 +1266,17 @@ fn decode(board: &mut Board, op: u16, pc: u32, idx: u16, mode: &mut Mode) -> Opt
                     0x3d => by_mode!(any, op_ftrc, op_ftrc),
                     0x4d => at!(op_fneg, nm),
                     0x5d => by_mode!(any, op_fabs, op_fabs),
-                    0x6d => by_mode!(any, op_fsqrt, op_slow_fpu),
-                    0x7d => by_mode!(any, op_fsrra, op_slow_fpu),
+                    0x6d => by_mode!(any, op_fsqrt, op_fsqrt_chop),
+                    0x7d => by_mode!(any, op_fsrra, op_fsrra_chop),
                     0x8d if !mode.double => at!(op_fldi0, nm),
                     0x9d if !mode.double => at!(op_fldi1, nm),
-                    0xed => by_mode!(any, op_fipr, op_slow_fpu),
+                    0xed => by_mode!(any, op_fipr, op_fipr_chop),
                     0xfd if rn == 11 => at!(op_frchg, 0),
                     0xfd if rn == 3 => {
                         mode.pairs = !mode.pairs;
                         at!(op_fschg, 0)
                     }
-                    0xfd if rn & 3 == 1 => by_mode!(any, op_ftrv, op_slow_fpu),
+                    0xfd if rn & 3 == 1 => by_mode!(any, op_ftrv, op_ftrv_chop),
                     0xfd if rn & 1 == 0 && !mode.double => at!(op_fsca, nm),
                     _ => any,
                 },
@@ -1843,6 +1862,131 @@ fn op_rotcl<N: Follow>(
     cpu.sr = (cpu.sr & !1) | (x >> 31);
     N::go(cpu, board, arena, ip, cycles)
 }
+
+/// How often ROTCL and DIV1 follow each other here with the same three
+/// registers. The SH-4 divides like that, one bit at a time.
+fn division_steps(ops: &[Op]) -> usize {
+    let is = |op: &Op, handler: Handler| std::ptr::fn_addr_eq(op.handler, handler);
+    let (pairs, _) = ops.as_chunks::<2>();
+    let Some([shift, step]) = pairs.first() else {
+        return 0;
+    };
+    let registers = |op: &Op| (unpack_rn(op.data), unpack_rm(op.data));
+    let (low, (high, divisor)) = (unpack_rn(shift.data), registers(step));
+    if low == high || low == divisor || high == divisor {
+        return 0;
+    }
+    let same = |[shift, step]: &&[Op; 2]| {
+        is(shift, op_rotcl::<Dispatch>)
+            && is(step, op_div1::<Dispatch>)
+            && unpack_rn(shift.data) == low
+            && registers(step) == (high, divisor)
+    };
+    pairs.iter().take(32).take_while(same).count()
+}
+
+/// The registers and flags that a division works on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Division {
+    /// Dividend bits still to come, above the quotient bits so far.
+    low: u32,
+    /// The partial remainder, whose sign is Q.
+    high: u32,
+    q: bool,
+    t: bool,
+}
+
+impl Division {
+    /// ROTCL, then DIV1.
+    #[inline(always)]
+    fn step(&mut self, divisor: u32, m: bool) {
+        let shifted = self.high << 1 | self.low >> 31;
+        self.low = self.low << 1 | u32::from(self.t);
+        let (result, crossed) = if self.q == m {
+            shifted.overflowing_sub(divisor)
+        } else {
+            shifted.overflowing_add(divisor)
+        };
+        self.q = (self.high >> 31 != 0) ^ crossed ^ m;
+        self.high = result;
+        self.t = self.q == m;
+    }
+
+    /// 2 to 32 steps at once, unless the remainder is out of the range that
+    /// a division keeps it in. `m` is the divisor's sign.
+    ///
+    /// Each step doubles the remainder, brings in a bit, and subtracts the
+    /// divisor if the signs agree or else adds it. So it takes the divisor
+    /// away an odd number of times in all, and leaves the one remainder in
+    /// range for which that is so.
+    #[inline(always)]
+    fn steps(self, divisor: u32, m: bool, count: u32) -> Option<Self> {
+        let size = if m {
+            (1 << 32) - i64::from(divisor)
+        } else {
+            i64::from(divisor)
+        };
+        let remainder = i64::from(self.high) - (i64::from(self.q) << 32);
+        // The dividend has to fit 64 bits too.
+        if size == 0
+            || !(-size..size).contains(&remainder)
+            || i64::from(remainder as i32) != remainder
+        {
+            return None;
+        }
+        let dividend = remainder << count | i64::from(self.low) >> (32 - count);
+        let floor = dividend.div_euclid(size);
+        let odd = floor & 1 != 0;
+        let remainder = dividend.rem_euclid(size) - if odd { 0 } else { size };
+        let q = remainder < 0;
+        let t = q == m;
+        // How often the divisor was subtracted, less how often it was added.
+        let net = if m { -(floor | 1) } else { floor | 1 };
+        // Each step's choice is the quotient bit of the one before.
+        let choices = (net + (1 << count) - 1) >> 1;
+        let bits = (choices as u64 & ((1 << (count - 1)) - 1)) | u64::from(self.t) << (count - 1);
+        Some(Self {
+            low: ((u64::from(self.low) << count) | bits) as u32,
+            high: remainder as u32,
+            q,
+            t,
+        })
+    }
+}
+
+/// A run of `division_steps`, with their number in the immediate.
+fn op_divide(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
+    let step = arena[ip & ARENA_MASK].data;
+    let (low, high) = (unpack_rn(d), unpack_rn(step));
+    let divisor = cpu.r[unpack_rm(step)];
+    let count = unpack_imm(d);
+    let m = cpu.sr & 0x200 != 0;
+    let mut state = Division {
+        low: cpu.r[low],
+        high: cpu.r[high],
+        q: cpu.sr & 0x100 != 0,
+        t: cpu.sr & 1 != 0,
+    };
+    if let Some(end) = state.steps(divisor, m, count) {
+        state = end;
+    } else {
+        for _ in 0..count {
+            state.step(divisor, m);
+        }
+    }
+    cpu.r[low] = state.low;
+    cpu.r[high] = state.high;
+    cpu.sr = (cpu.sr & !0x101) | u32::from(state.q) << 8 | u32::from(state.t);
+    next(cpu, board, arena, ip + 2 * count as usize - 1, cycles)
+}
+
 fn op_rotcr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3570,6 +3714,14 @@ fn chopped_sum(a: f64, b: f64) -> f32 {
     chop(sum, || sum - a == b && sum - b == a)
 }
 
+#[inline(always)]
+fn root_chopped(a: f32) -> f32 {
+    let a = f64::from(a);
+    let root = a.sqrt();
+    // One as short as a single squares exactly, if it is the root.
+    chop(root, || root * root == a)
+}
+
 macro_rules! arithmetic {
     ($($op:ident |$a:ident, $b:ident| $result:expr, if $plain:expr;)*) => {$(
         fn $op<N: Follow>(
@@ -3693,6 +3845,8 @@ macro_rules! roots {
 roots! {
     op_fsqrt |a| a.sqrt();
     op_fsrra |a| 1. / a.sqrt();
+    op_fsqrt_chop |a| root_chopped(a);
+    op_fsrra_chop |a| chop(1. / f64::from(root_chopped(a)), || true);
 }
 
 fn op_float<N: Follow>(
@@ -3827,6 +3981,82 @@ fn op_ftrv<N: Follow>(
     }
     let result = sums.map(|sum| sum as f32);
     let ordinary = result.map(|v| u32::from(v.abs() >= PLAIN) | u32::from(v == 0.));
+    let ordinary = ordinary[0] & ordinary[1] & ordinary[2] & ordinary[3];
+    if lowest_key([x, y, z, w, by]) < ABOVE_DENORMAL || ordinary == 0 {
+        return slow_fpu(cpu, board, arena, ip, cycles, d);
+    }
+    cpu.fr.as_chunks_mut().0[n & 3] = result.map(f32::to_bits);
+    N::go(cpu, board, arena, ip, cycles)
+}
+
+/// `a + b` rounded toward zero, for finite sums of products of singles,
+/// which are far from the limits of double precision.
+#[inline(always)]
+fn add_chopped(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    // What rounding to nearest left out, exactly.
+    let part = sum - a;
+    let error = (a - (sum - part)) + (b - part);
+    // It was rounded away from zero if the rest has the other sign.
+    f64::from_bits(sum.to_bits() - u64::from(error * sum < 0.))
+}
+
+/// A finite double rounded toward zero. Others stay infinite or NaN.
+#[inline(always)]
+fn narrow_chopped(v: f64) -> f32 {
+    let r = v as f32;
+    f32::from_bits(r.to_bits() - u32::from(f64::from(r).abs() > v.abs()))
+}
+
+/// Whether a chopped result needs nothing more.
+#[inline(always)]
+fn ordinary_chopped(v: f32) -> bool {
+    v.is_finite() & ((v.abs() >= f32::MIN_POSITIVE) | (v == 0.))
+}
+
+fn op_fipr_chop<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
+    let n = unpack_rn(d) >> 2;
+    let a = vector(&cpu.fr, n);
+    let b = vector(&cpu.fr, unpack_rn(d));
+    let mut sum = product(a[0], b[0]);
+    for i in 1..4 {
+        sum = add_chopped(sum, product(a[i], b[i]));
+    }
+    let sum = narrow_chopped(sum);
+    if lowest_key([a, b]) < ABOVE_DENORMAL || !ordinary_chopped(sum) {
+        return slow_fpu(cpu, board, arena, ip, cycles, d);
+    }
+    cpu.fr[4 * n + 3] = sum.to_bits();
+    N::go(cpu, board, arena, ip, cycles)
+}
+
+fn op_ftrv_chop<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
+    let n = unpack_rn(d) >> 2;
+    let [x, y, z, w] = *cpu.xf.as_chunks::<4>().0 else {
+        unreachable!("sixteen registers make four vectors")
+    };
+    let by = vector(&cpu.fr, n);
+    let mut sums: [f64; 4] = std::array::from_fn(|lane| product(x[lane], by[0]));
+    for (column, by) in [(y, by[1]), (z, by[2]), (w, by[3])] {
+        let terms: [f64; 4] = std::array::from_fn(|lane| product(column[lane], by));
+        sums = std::array::from_fn(|lane| add_chopped(sums[lane], terms[lane]));
+    }
+    let result = sums.map(narrow_chopped);
+    let ordinary = result.map(|v| u32::from(ordinary_chopped(v)));
     let ordinary = ordinary[0] & ordinary[1] & ordinary[2] & ordinary[3];
     if lowest_key([x, y, z, w, by]) < ABOVE_DENORMAL || ordinary == 0 {
         return slow_fpu(cpu, board, arena, ip, cycles, d);

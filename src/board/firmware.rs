@@ -4,7 +4,7 @@ use super::Board;
 use crate::gdrom::Drive;
 use crate::sh4::{
     Cpu, Fault,
-    reios::{GdBus, Reios},
+    reios::{Answer, GdBus, Reios},
 };
 
 #[derive(Clone)]
@@ -72,6 +72,9 @@ impl Board {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::BiosTraps, 1);
         self.with_bios(|bios, bus| bios.trap(cpu, bus))
+    }
+    pub(super) fn bios_answer(&self, cpu: &Cpu) -> Option<Answer> {
+        self.firmware.as_ref()?.bios.answer(cpu)
     }
     pub(super) fn cycles_to_bios(&self) -> u32 {
         self.firmware

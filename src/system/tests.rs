@@ -17,6 +17,8 @@ enum Loop {
     Critical,
     /// Log only when the polled value changes, with the time from TCNT0.
     Wait,
+    /// Wait until the polled timer has counted for a while, then log it.
+    Timeout,
 }
 
 /// Store the setup values, then log `polled` between short delay loops. The
@@ -73,6 +75,15 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
             code.extend([0x6cd3, 0x2ad2, 0x7a04, 0x61e3, 0x71fc]);
             code.extend([0x6112, 0x2a12, 0xaff4, 0x7a04]);
         }
+        // MOV.L @R9,R1; wait: MOV.L @R9,R2; MOV R1,R3; SUB R2,R3; MOV #100,R4;
+        // SHLL2 R4; CMP/HI R4,R3; BF wait; MOV.L R3,@R10; ADD #4,R10; ADD R3,R12;
+        // MOV.L R12,@R10; BRA loop; ADD #4,R10
+        Loop::Timeout => {
+            code.extend([
+                0x6192, 0x6292, 0x6313, 0x3328, 0xe464, 0x4408, 0x3346, 0x8bf8,
+            ]);
+            code.extend([0x2a32, 0x7a04, 0x3c3c, 0x2ac2, 0xaff2, 0x7a04]);
+        }
     }
     // ADD #1,R11; MOV.L R10,@R10; ADD #4,R10; MOV #-1,R15; MOV.L R15,@R8;
     // MOV #32,R15; MOV.W R15,@R14; MOV.L @(1,PC),R1; MOV.L R11,@R1; RTE; NOP
@@ -114,7 +125,23 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
 fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) {
     PASSED.set(0);
     HELD.set(0);
-    for shape in [Loop::Short, Loop::ReadInSlot, Loop::Critical, Loop::Wait] {
+    let shapes = [Loop::Short, Loop::ReadInSlot, Loop::Critical, Loop::Wait];
+    compare_shapes(name, setup, polled, handles, &shapes);
+    let waits_on_ram = polled >> 24 == 0x8c;
+    assert!(
+        cfg!(feature = "profile") || !waits_on_ram || HELD.get() > 100,
+        "{name}: never held"
+    );
+}
+
+fn compare_shapes(
+    name: &str,
+    setup: &[(u32, u32, usize)],
+    polled: u32,
+    handles: bool,
+    shapes: &[Loop],
+) {
+    for &shape in shapes {
         let bytes = program(setup, polled, shape);
         let mut ahead = Dreamcast::from_program(&bytes).unwrap();
         let mut lockstep = ahead.clone();
@@ -145,11 +172,6 @@ fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) 
     assert!(
         cfg!(feature = "profile") || PASSED.get() > 100,
         "{name}: never ahead"
-    );
-    let waits_on_ram = polled >> 24 == 0x8c;
-    assert!(
-        cfg!(feature = "profile") || !waits_on_ram || HELD.get() > 100,
-        "{name}: never held"
     );
 }
 
@@ -190,8 +212,39 @@ fn waiting_for_ram_ends_when_an_interrupt_handler_or_a_device_writes_it() {
 #[test]
 fn running_ahead_stops_for_every_read_of_a_running_clock() {
     compare("timer count", &TIMER, 0xffd8_000c, true);
+    // The other two, at the fastest and the slowest rate, and one at rest.
+    for (i, mode) in [(1, 0), (2, 4), (2, 0), (1, 4)] {
+        let at = 0xffd8_0008 + 12 * i;
+        let setup = [
+            (at, u32::MAX, 4),
+            (at + 4, 0x7654_3210, 4),
+            (at + 8, mode, 2),
+            (0xffd8_0004, 1 << i, 1),
+        ];
+        compare("timer count", &setup, at + 4, false);
+        compare("stopped timer", &setup[..3], at + 4, false);
+    }
     compare("scanline", &[], 0xa05f_810c, false);
     compare("AICA interrupts", &[], 0xa070_28b8, false);
+}
+
+#[test]
+fn waiting_for_a_timer_ends_on_the_same_instruction() {
+    // While the first one interrupts, and starts again every 1,777 counts.
+    for (i, mode) in [(0, 0), (1, 0), (1, 2), (2, 1)] {
+        let at = 0xffd8_0008 + 12 * i;
+        let count = [
+            (0xffd8_0004, 0, 1),
+            (at, u32::MAX, 4),
+            (at + 4, 0x7654_3210, 4),
+            (at + 8, mode, 2),
+            (0xffd8_0004, 1 | 1 << i, 1),
+        ];
+        let setup = [&TIMER[..], if i == 0 { &[] } else { &count }].concat();
+        compare_shapes("timeout", &setup, at + 4, true, &[Loop::Timeout]);
+    }
+    let held = HELD.get();
+    assert!(cfg!(feature = "profile") || held > 100, "{held}");
 }
 
 #[test]
@@ -255,4 +308,34 @@ fn a_machine_whose_execution_panicked_is_unusable_until_reset() {
     dc.run_field().unwrap();
     dc.restore_state(&state).unwrap();
     assert_eq!(dc.save_state().unwrap(), state);
+}
+
+#[test]
+fn waiting_for_a_timer_read_as_a_float_ends() {
+    // TCNT0 = 100.0f, stops counting down the loop 20 counts later.
+    let code: [u16; 16] = [
+        0xd108, 0xd209, 0x2122, // MOV.L lit,R1; MOV.L lit,R2; MOV.L R2,@R1
+        0xd309, 0x435a, 0xf10d, // MOV.L lit,R3; LDS R3,FPUL; FSTS FPUL,FR1
+        0xd409, 0xe501, 0x2450, // MOV.L lit,R4; MOV #1,R5; MOV.B R5,@R4
+        0xf018, 0xf015, 0xf08d, 0x89fb, // wait: FMOV.S @R1,FR0; FCMP/GT; FLDI0; BT
+        0xaffe, 0x0009, 0x0009, // done: BRA done
+    ];
+    let start = 100f32.to_bits();
+    let mut bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    // MOV.L @(d,PC) at offset 0 reads (0+4 & !3) + 4d, and so on.
+    bytes.resize(48, 0);
+    let mut put = |at: usize, v: u32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(36, 0xffd8_000c);
+    put(40, start);
+    put(44, start - 200);
+    bytes.extend(0xffd8_0004u32.to_le_bytes());
+    let word = |at: usize, reg: u16, target: usize| {
+        0xd000 | reg << 8 | ((target - ((at + 4) & !3)) / 4) as u16
+    };
+    for (at, reg, target) in [(0, 1, 36), (2, 2, 40), (6, 3, 44), (12, 4, 48)] {
+        bytes[at..at + 2].copy_from_slice(&word(at, reg, target).to_le_bytes());
+    }
+    let mut dc = Dreamcast::from_program(&bytes).unwrap();
+    dc.run_cycles(3_800).unwrap();
+    assert!(dc.pc() >= ENTRY + 26, "still waiting at {:x}", dc.pc());
 }

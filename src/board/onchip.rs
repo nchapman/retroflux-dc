@@ -1,4 +1,6 @@
 //! SH-4 memory-mapped peripherals outside the cache controller.
+use crate::sh4::Counter;
+
 #[derive(Clone)]
 pub(super) struct OnChip {
     pub(super) dma: [u32; 17],
@@ -44,6 +46,11 @@ impl Default for OnChip {
 
 // Flycast's RTC, INTC and TMU RegisterBank decoders use the low byte
 // within the selected module and reject even byte accesses between slots.
+/// Whether this is TCNT0, TCNT1 or TCNT2.
+pub(super) fn is_count(addr: u32) -> bool {
+    matches!(addr, 0xffd8_000c | 0xffd8_0018 | 0xffd8_0024)
+}
+
 fn register_index(addr: u32) -> Option<usize> {
     let offset = match addr >> 16 {
         0xffc8 | 0xffd0 | 0xffd8 => {
@@ -138,6 +145,33 @@ impl OnChip {
             }
             _ => (),
         }
+    }
+    /// What a timer counter reads after some more cycles, too few for it to
+    /// underflow.
+    pub(super) fn count_after(&self, addr: u32, cycles: u32) -> u32 {
+        let i = ((addr as usize & 0xff) - 8) / 12;
+        let [_, count, control] = self.tmu.as_slice()[2 + 3 * i..][..3] else {
+            unreachable!("three registers for each of three timers")
+        };
+        let mode = control & 7;
+        if self.tmu[1] & (1 << i) == 0 || mode > 4 {
+            return count;
+        }
+        let shift = 4 + 2 * mode;
+        count - (((self.phase + cycles) >> shift) - (self.phase >> shift))
+    }
+    /// How a counter counts, if it is running off the divider.
+    pub(super) fn counter(&self, addr: u32) -> Option<Counter> {
+        let i = ((addr as usize & 0xff) - 8) / 12;
+        let [_, count, control] = self.tmu.as_slice()[2 + 3 * i..][..3] else {
+            unreachable!("three registers for each of three timers")
+        };
+        let mode = control & 7;
+        (self.tmu[1] & (1 << i) != 0 && mode <= 4).then_some(Counter {
+            count,
+            phase: self.phase,
+            shift: 4 + 2 * mode,
+        })
     }
     /// SH-4 cycles before a running timer can underflow.
     pub(super) fn cycles_to_underflow(&self) -> u32 {

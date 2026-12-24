@@ -3,10 +3,10 @@
 
 mod alu;
 mod control;
-mod counted;
 #[cfg(test)]
 mod differential;
 mod fpu;
+mod lap;
 pub(crate) mod reios;
 #[cfg(test)]
 mod tests;
@@ -14,6 +14,7 @@ mod threaded;
 mod timing;
 mod transfer;
 
+pub(crate) use lap::{Counter, Deadlines, Lap, Still};
 pub(crate) use threaded::BlockCache;
 
 use control::Flow;

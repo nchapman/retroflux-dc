@@ -6,6 +6,7 @@ mod gd;
 mod tests;
 
 use super::{Bus, Cpu, Fault};
+pub(crate) use gd::Answer;
 
 /// Mounted retail GD. Addresses are absolute frame addresses, not LBAs.
 pub(crate) trait GdBus: Bus {
@@ -31,6 +32,14 @@ crate::snapshot::record!(Reios {boot_sectors,gd}
  check |b| b.boot_sectors<=0xff0000/2048 => crate::snapshot::invalid("boot sector count"));
 
 impl Reios {
+    /// The answer to a call that changes nothing here, if this is one.
+    pub(crate) fn answer(&self, cpu: &Cpu) -> Option<Answer> {
+        match cpu.pc.wrapping_sub(2) & 0x1fff_ffff {
+            0x0c00_1006 | 0x0c00_10f0 => self.gd.answer(cpu),
+            _ => None,
+        }
+    }
+
     /// Call with PC pointing just past the HLE opcode, including on reset.
     pub(crate) fn trap(&mut self, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
         let next = cpu.pc;

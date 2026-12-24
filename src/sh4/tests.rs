@@ -2,6 +2,7 @@ use super::*;
 use crate::board::Board;
 
 const START: u32 = 0x8c00_0000;
+const TMU: u32 = 0xffd8_0000;
 
 #[test]
 fn every_word_has_exactly_the_expected_dispatch() {
@@ -316,81 +317,346 @@ fn code_changed_within_a_slice_runs_the_new_instructions() {
     }
 }
 
+/// Fold the loop the CPU is in and check that stepping gets to the same
+/// place. Returns the cycles passed over.
+fn fold(cpu: &mut Cpu, board: &mut Board, budget: u64) -> u64 {
+    let mut stepped = cpu.clone();
+    let mut reference = board.clone();
+    let folded = board.fold_poll(cpu, budget);
+    let mut elapsed = 0;
+    while elapsed < folded || stepped.pc != cpu.pc {
+        elapsed += u64::from(stepped.step_decoded(&mut reference).unwrap());
+        assert!(elapsed <= folded);
+    }
+    assert_eq!(*cpu, stepped);
+    assert!(board.memory() == reference.memory());
+    folded
+}
+
 #[test]
 fn counted_loop_matches_ordinary_issue_at_each_slice_phase() {
     // MOV.L @R4,R0; ADD #-3,R0; MOV.L R0,@R4; CMP/GT R2,R0; BT
-    for phase in 0..5 {
+    for (phase, slot) in (0..5).flat_map(|phase| [(phase, SCRATCH), (phase, CODE + 64)]) {
         let (mut cpu, mut board) = program_at(CODE, &[0x6042, 0x70fd, 0x2402, 0x3027, 0x89fa]);
         board.write32(0xff00_001c, 0x123).unwrap();
-        cpu.r[4] = 0x7c00_0020;
+        cpu.r[4] = slot;
         board.write32(cpu.r[4], 1024).unwrap();
         for _ in 0..5 + phase {
             cpu.step_decoded(&mut board).unwrap();
         }
-        let mut expected = cpu.clone();
-        let mut reference = board.clone();
-        let folded = board.fold_poll(&mut cpu, 448);
-        assert!((1..448).contains(&folded));
-        let mut elapsed = 0;
-        while elapsed < folded || expected.pc != cpu.pc {
-            elapsed += u64::from(expected.step_decoded(&mut reference).unwrap());
-            assert!(elapsed <= folded);
-        }
-        assert_eq!(cpu, expected);
-        assert_eq!(board.read32(cpu.r[4]), reference.read32(cpu.r[4]));
+        assert!((1..448).contains(&fold(&mut cpu, &mut board, 448)));
     }
 }
 
 #[test]
-fn counted_loop_rejects_early_exits_signed_wrap_and_aliases_without_committing() {
-    for (start, limit) in [(0, 5), (i32::MAX as u32 - 4, i32::MAX as u32)] {
+fn counted_loop_stops_before_its_exit_and_signed_wrap() {
+    for (start, limit) in [(0, 9), (i32::MAX as u32 - 8, i32::MAX as u32)] {
+        // MOV.L @R4,R0; ADD #1,R0; MOV.L R0,@R4; CMP/GE R2,R0; BF
         let (mut cpu, mut board) = program_at(CODE, &[0x6042, 0x7001, 0x2402, 0x3023, 0x8bfa]);
         board.write32(0xff00_001c, 0x20).unwrap();
-        cpu.r[4] = 0x7c00_0020;
+        cpu.r[4] = SCRATCH;
         cpu.r[2] = limit;
         board.write32(cpu.r[4], start).unwrap();
         for _ in 0..5 {
             cpu.step_decoded(&mut board).unwrap();
         }
-        let before = cpu.clone();
-        assert_eq!(board.fold_poll(&mut cpu, 448), 0);
-        assert_eq!(cpu, before);
-        assert_eq!(board.read32(cpu.r[4]), Ok(start + 1));
+        assert!(fold(&mut cpu, &mut board, 448) > 0);
+        assert_eq!(cpu.pc, CODE);
+        assert_eq!(
+            cpu.r[0],
+            limit - 1,
+            "the lap that leaves is not passed over"
+        );
+        assert_eq!(fold(&mut cpu, &mut board, 448), 0);
     }
-    let (mut cpu, mut board) = program_at(CODE, &[0x6042, 0x7001, 0x2502, 0x3023, 0x8bfa]);
-    board.write32(0xff00_001c, 0x20).unwrap();
-    cpu.r[4] = 0x7c00_0020;
-    cpu.r[5] = cpu.r[4] + 0x1000;
-    cpu.r[2] = 1000;
-    for _ in 0..5 {
-        cpu.step_decoded(&mut board).unwrap();
-    }
-    assert_eq!(board.fold_poll(&mut cpu, 448), 0);
-    assert_eq!(board.read32(cpu.r[4]), Ok(1));
 }
 
 #[test]
-fn counted_loop_rejects_delayed_branches_and_advancing_loads() {
-    // BT/S with a NOP slot; ordinary BT with a changing load address.
-    // Even if the first two loads happen to agree, later ones need not.
-    for words in [
-        &[0x6042, 0x7001, 0x2402, 0x3207, 0x8dfa, 0x0009][..],
-        &[0x6042, 0x7001, 0x2402, 0x6652, 0x7504, 0x3207, 0x89f8],
-    ] {
-        let (mut cpu, mut board) = program_at(CODE, words);
-        board.write32(0xff00_001c, 0x20).unwrap();
-        cpu.r[2] = 1000;
-        cpu.r[4] = 0x7c00_0020;
-        cpu.r[5] = CODE + 64;
-        for _ in 0..words.len() - usize::from(words.ends_with(&[9])) {
+fn counted_loop_sees_through_mirrors_of_its_counter() {
+    let (mut cpu, mut board) = program_at(CODE, &[0x6042, 0x7001, 0x2502, 0x3023, 0x8bfa]);
+    board.write32(0xff00_001c, 0x20).unwrap();
+    cpu.r[2] = 1000;
+    for (load, store) in [(SCRATCH, SCRATCH + 0x1000), (CODE + 64, CODE + 0x2000_0040)] {
+        cpu.r[4] = load;
+        cpu.r[5] = store;
+        for _ in 0..5 {
             cpu.step_decoded(&mut board).unwrap();
         }
-        assert_eq!(cpu.pc, CODE);
-        let before = cpu.clone();
-        assert_eq!(board.fold_poll(&mut cpu, 448), 0);
-        assert_eq!(cpu, before);
-        assert_eq!(board.read32(cpu.r[4]), Ok(1));
+        let before = cpu.r[0];
+        assert!(fold(&mut cpu, &mut board, 448) > 0);
+        assert!(cpu.r[0] > before + 10);
     }
+}
+
+#[test]
+fn counted_loop_rejects_advancing_loads() {
+    // Even if the first two loads happen to agree, later ones need not.
+    let words = [0x6042, 0x7001, 0x2402, 0x6652, 0x7504, 0x3207, 0x89f8];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    board.write32(0xff00_001c, 0x20).unwrap();
+    cpu.r[2] = 1000;
+    cpu.r[4] = SCRATCH;
+    cpu.r[5] = CODE + 64;
+    for _ in 0..words.len() {
+        cpu.step_decoded(&mut board).unwrap();
+    }
+    assert_eq!(cpu.pc, CODE);
+    assert_eq!(fold(&mut cpu, &mut board, 448), 0);
+}
+
+/// Compare a lap from here with stepping, at every boundary for a while and
+/// as far as it says that it goes. Returns how many whole laps it vouched for.
+/// The devices of the reference catch up at the deadlines.
+pub(super) fn check_lap(cpu: &Cpu, board: &Board, mut deadlines: Deadlines) -> Option<u64> {
+    let lap = board.lap(cpu, deadlines)?;
+    let mut stepped = cpu.clone();
+    let mut reference = board.clone();
+    let mut catch_up = |board: &mut Board, elapsed| {
+        while deadlines.next <= elapsed as i64 {
+            board.advance_quiet(deadlines.every).unwrap();
+            deadlines.next += i64::from(deadlines.every);
+        }
+    };
+    catch_up(&mut reference, 0);
+    let mut elapsed = 0;
+    let mut reached = false;
+    for cycles in 1..1_500 {
+        while elapsed < cycles {
+            elapsed += u64::from(stepped.step_decoded(&mut reference).unwrap());
+            catch_up(&mut reference, elapsed);
+        }
+        let Some((end, after, place)) = lap.after(cycles) else {
+            // A loop that waits for a timer is only sure of its second lap.
+            if reached {
+                break;
+            }
+            continue;
+        };
+        reached = true;
+        assert_eq!((end, &after), (elapsed, &stepped), "{cycles}");
+        // Unless the timer has started again since the loop read it.
+        let counts = lap.count(place).is_none_or(|(_, count)| count != u32::MAX);
+        assert_eq!(reference.undisturbed(&lap, place), counts, "{cycles}");
+    }
+    Some(lap.whole(1 << 40))
+}
+
+/// Have a device write to memory some cycles into a lap. Unless that is
+/// noticed, the loop has to go on as if nothing had happened.
+fn check_write(cpu: &Cpu, board: &Board, cycles: u64, addr: u32) {
+    let lap = board.lap(cpu, Deadlines::NEVER).unwrap();
+    let Some((mut elapsed, _, place)) = lap.after(cycles) else {
+        return;
+    };
+    let (mut stepped, mut board) = (cpu.clone(), board.clone());
+    let mut passed = 0;
+    while passed < elapsed {
+        passed += u64::from(stepped.step_decoded(&mut board).unwrap());
+    }
+    let now = board.read32(addr).unwrap();
+    board.write32(addr, now ^ 0x0101_0101).unwrap();
+    if !board.undisturbed(&lap, place) {
+        return;
+    }
+    for _ in 0..40 {
+        let cycles = u64::from(stepped.step_decoded(&mut board).unwrap());
+        elapsed += cycles;
+        if cycles > 0
+            && let Some((end, after, _)) = lap.after(elapsed)
+        {
+            assert_eq!((end, &after), (elapsed, &stepped));
+        }
+    }
+}
+
+#[test]
+fn a_loop_that_calls_out_while_it_counts_down_is_passed_over() {
+    // MOV R15,R3; ADD #8,R3; MOV.L @R3,R2; ADD #-1,R2; MOV.L R2,@R3;
+    // JSR @R13; MOV #7,R4; MOV.L @(8,R15),R2; TST R2,R2; BF
+    let words = [
+        0x63f3, 0x7308, 0x6232, 0x72ff, 0x2322, 0x4d0b, 0xe407, 0x52f2, 0x2228, 0x8bf5,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    // STS.L PR,@-R15; ADD #-8,R15; MOV.L R4,@R15; SHLL2 R4; ADD #8,R15;
+    // LDS.L @R15+,PR; RTS; NOP
+    let callee = [
+        0x4f22u16, 0x7ff8, 0x2f42, 0x4408, 0x7f08, 0x4f26, 0x000b, 0x0009,
+    ];
+    for (i, word) in callee.into_iter().enumerate() {
+        board.write16(CODE + 0x100 + 2 * i as u32, word).unwrap();
+    }
+    cpu.r[13] = CODE + 0x100;
+    cpu.r[15] = CODE + 0x1000;
+    board.write32(cpu.r[15] + 8, 500).unwrap();
+    for _ in 0..80 {
+        cpu.step_decoded(&mut board).unwrap();
+        if let Some(laps) = check_lap(&cpu, &board, Deadlines::NEVER) {
+            assert!((485..500).contains(&laps), "{laps}");
+        }
+    }
+    assert!(check_lap(&cpu, &board, Deadlines::NEVER).is_some());
+}
+
+#[test]
+fn random_loops_get_to_where_stepping_does() {
+    let [found, counted, limited, _] = random_loops(None);
+    assert!(
+        found > 1_000 && counted > 300 && limited > 200,
+        "{found} {counted} {limited}"
+    );
+}
+
+#[test]
+fn random_loops_that_read_a_timer_get_to_where_stepping_does() {
+    for timer in 0..3 {
+        let [found, _, limited, varied] = random_loops(Some(timer));
+        assert!(
+            found > 1_000 && limited > 100 && varied > 300,
+            "{found} {limited} {varied}"
+        );
+    }
+}
+
+/// A machine with a scratchpad, and perhaps one of its timers running.
+fn board_with_timer(timer: Option<u32>) -> Board {
+    let (_, mut board) = program_at(CODE, &[]);
+    board.write32(0xff00_001c, 0x20).unwrap();
+    let Some(i) = timer else {
+        return board;
+    };
+    // Running off different bits of the divider, the last one soonest to
+    // start again.
+    board.write16(TMU + 16 + 12 * i, i as u16).unwrap();
+    board.write8(TMU + 4, 1 << i).unwrap();
+    board
+}
+
+/// Compare random loops with stepping. Returns how many were sure to go on,
+/// changed registers from lap to lap, were sure for some laps only, and had
+/// registers that depend on the timer that they read, if they do.
+fn random_loops(timer: Option<u32>) -> [u32; 4] {
+    let mut seed = 7u64;
+    let mut random = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as usize % n
+    };
+    // Registers 0 to 3 count, 4 to 6 point to memory.
+    const COUNT: [u16; 17] = [
+        0x7001, 0x70ff, 0x7003, 0xe005, 0x6003, 0x300c, 0x3008, 0x600b, 0x4008, 0x4018, 0x600c,
+        0x600f, 0x4001, 0x2009, 0x200b, 0x0029, 0x4000,
+    ];
+    const TEST: [u16; 9] = [
+        0x3000, 0x3002, 0x3003, 0x3006, 0x3007, 0x2008, 0x4010, 0x4011, 0x4015,
+    ];
+    const LOAD: [u16; 6] = [0x6002, 0x6001, 0x6000, 0x5001, 0x5002, 0x000e];
+    const STORE: [u16; 6] = [0x2002, 0x2001, 0x2000, 0x1001, 0x1002, 0x0006];
+    // LDS and STS by FPUL; FSTS, FLDS, FLOAT and FTRC; FMOV, FCMP/GT, FADD
+    const FLOAT: [u16; 6] = [0x405a, 0x005a, 0xf00d, 0xf00c, 0xf005, 0xf000];
+    let (mut found, mut counted, mut limited, mut varied) = (0, 0, 0, 0);
+    let mut board = board_with_timer(timer);
+    for _ in 0..30_000 {
+        let mut words = Vec::new();
+        for _ in 0..1 + random(7) {
+            let (n, m) = (random(4) as u16, random(4) as u16);
+            let at = 4 + random(3) as u16;
+            words.push(match random(9) {
+                0..4 => {
+                    COUNT[random(COUNT.len())] | n << 8 | if random(2) == 0 { m << 4 } else { 0 }
+                }
+                4 => TEST[random(TEST.len())] | n << 8,
+                5 => LOAD[random(LOAD.len())] | n << 8 | at << 4,
+                6 => match random(8) {
+                    // Point elsewhere from the next lap on.
+                    0 => 0x6003 | at << 8 | (4 + random(3) as u16) << 4,
+                    1 => 0xf008 | n << 8 | at << 4,
+                    i => FLOAT[i - 2] | n << 8 | if i < 4 { 0 } else { m << 4 },
+                },
+                _ => STORE[random(STORE.len())] | at << 8 | m << 4,
+            });
+        }
+        if timer.is_some() {
+            // MOV.L @R7,Rn, often to see how long ago something was.
+            let n = random(4) as u16;
+            let at = random(words.len());
+            let float = random(8) == 0;
+            words.insert(at, if float { 0xf078 } else { 0x6072 } | n << 8);
+            if random(8) == 0 {
+                // Read another timer from the next lap on.
+                words.push(0x6783);
+            }
+            if random(2) == 0 {
+                words.insert(at + 1, 0x3008 | n << 8 | (random(4) as u16) << 4);
+            }
+        }
+        let test = TEST[random(TEST.len())] | (random(4) as u16) << 8;
+        let binary = test >> 12 != 4;
+        words.push(test | if binary { (random(4) as u16) << 4 } else { 0 });
+        let back = -(words.len() as i16) - 2;
+        let delayed = random(2) == 0;
+        let branch = [0x8900, 0x8b00, 0x8d00, 0x8f00][random(2) + 2 * usize::from(delayed)];
+        words.push(branch | back as u16 & 255);
+        words.push(if random(2) == 0 { 0x7101 } else { 9 });
+        words.extend([0xaffe, 9]);
+        let mut cpu = Cpu {
+            pc: CODE,
+            ..Cpu::default()
+        };
+        cpu.set_sr(0x4000_0000);
+        // A stray store may have turned address translation on.
+        if board.write32(CODE, 0).is_err() {
+            board = board_with_timer(timer);
+        }
+        for (i, word) in words.iter().enumerate() {
+            board.write16(CODE + 2 * i as u32, *word).unwrap();
+        }
+        for r in &mut cpu.r[..4] {
+            *r = [0, 1, 40, 0x7fff_fff0, 0x8000_0010, 0xffff_ffe0][random(6)] + random(16) as u32;
+        }
+        for r in 4..7 {
+            cpu.r[r] = [SCRATCH, SCRATCH + 4, CODE + 128, CODE + 0x2000_0080][random(4)];
+        }
+        cpu.r[0] &= if random(2) == 0 { 4 } else { u32::MAX };
+        if let Some(i) = timer {
+            let count = TMU + 12 + 12 * i;
+            let left = [20, 300, 0x7000_0000, 0x8000_0010][random(4)] + random(16) as u32;
+            board.write32(count, left).unwrap();
+            cpu.r[7] = count;
+            cpu.r[8] = TMU + 12 + 12 * ((i + 1) % 3);
+        }
+        let mut faults = false;
+        for _ in 0..words.len() * 2 + random(6) {
+            faults |= cpu.step_decoded(&mut board).is_err();
+        }
+        // The endless loop after it is the same every time.
+        if faults || cpu.pc >= CODE + 2 * words.len() as u32 - 4 {
+            continue;
+        }
+        let deadlines = Deadlines {
+            next: random(500) as i64 - 20,
+            every: 448,
+        };
+        let deadlines = timer.map_or(Deadlines::NEVER, |_| deadlines);
+        if let Some(laps) = check_lap(&cpu, &board, deadlines) {
+            found += 1;
+            if timer.is_none() {
+                let at = cpu.r[4 + random(3)];
+                check_write(&cpu, &board, 1 + random(20) as u64, at);
+            }
+            let ends = |laps| board.lap(&cpu, deadlines).unwrap().turns(laps).1;
+            varied += u32::from(laps > 100 && ends(1) != ends(100));
+            if found % 64 == 0 {
+                fold(&mut cpu.clone(), &mut board.clone(), 448);
+            }
+            limited += u32::from((1..1 << 32).contains(&laps));
+            let mut later = cpu.clone();
+            let mut board = board.clone();
+            while later.step_decoded(&mut board).is_ok() && later.pc != cpu.pc {}
+            counted += u32::from(later != cpu);
+        }
+    }
+    [found, counted, limited, varied]
 }
 
 #[test]
@@ -431,35 +697,27 @@ fn waiting() -> (Cpu, Board) {
 #[test]
 fn a_lap_repeats_until_its_data_or_its_code_changes() {
     let (cpu, mut board) = waiting();
-    let lap = board.trace_lap(&cpu).unwrap();
-    assert!(board.repeats(&lap));
+    let lap = board.lap(&cpu, Deadlines::NEVER).unwrap();
+    assert!(board.undisturbed(&lap, (0, 0)));
     for at in [0, 2, 4, 8, 10].map(|offset| CODE + offset) {
         let old = board.read16(at).unwrap();
         board.write16(at, old ^ 1).unwrap();
-        assert!(!board.repeats(&lap), "{at:x}");
+        assert!(!board.undisturbed(&lap, (0, 0)), "{at:x}");
         board.write16(at, old).unwrap();
-        assert!(board.repeats(&lap));
+        assert!(board.undisturbed(&lap, (0, 0)));
     }
     board.write32(SCRATCH, 1).unwrap();
-    assert!(!board.repeats(&lap));
+    assert!(!board.undisturbed(&lap, (0, 0)));
 }
 
 #[test]
 fn a_lap_ends_on_the_boundary_that_stepping_reaches() {
-    let (cpu, mut board) = waiting();
-    let lap = board.trace_lap(&cpu).unwrap();
-    for cycles in 1..100 {
-        let mut stepped = cpu.clone();
-        let mut elapsed = 0;
-        while elapsed < cycles {
-            elapsed += u64::from(stepped.step_decoded(&mut board).unwrap());
-        }
-        assert_eq!(lap.after(cycles), (elapsed, &stepped), "{cycles}");
-    }
+    let (cpu, board) = waiting();
+    assert!(check_lap(&cpu, &board, Deadlines::NEVER).unwrap() > 1 << 30);
 }
 
 #[test]
-fn polling_must_not_touch_devices_or_skip_stores() {
+fn polling_must_not_touch_devices() {
     // Each branch and its slot returns to exactly the same PC.
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x6012]);
     cpu.r[1] = CODE + 64;
@@ -467,9 +725,14 @@ fn polling_must_not_touch_devices_or_skip_stores() {
     assert!(bus.fold_poll(&mut cpu, 448) > 0);
     cpu.r[1] = 0xa05f_810c;
     assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
+    // MOV.L R0,@R1 stores the same each time, but that can matter to a device.
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x2102]);
     cpu.r[1] = CODE + 64;
-    assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
+    assert!(fold(&mut cpu, &mut bus, 448) > 0);
+    for device in [0xa05f_810c, 0xa500_0000, 0xe000_0000] {
+        cpu.r[1] = device;
+        assert_eq!(bus.fold_poll(&mut cpu, 448), 0, "{device:x}");
+    }
 }
 
 #[test]
@@ -869,4 +1132,70 @@ fn a_slot_that_replaces_the_branch_its_own_branch_leads_to_is_seen() {
             }
         }
     }
+}
+
+/// Run a loop at `CODE` for a few laps, and look for it where it starts.
+fn lap_of(cpu: &mut Cpu, board: &mut Board, steps: u32) -> Option<crate::sh4::Lap> {
+    for _ in 0..steps {
+        cpu.step_decoded(board).unwrap();
+    }
+    while cpu.pc != CODE {
+        cpu.step_decoded(board).unwrap();
+    }
+    let deadlines = Deadlines {
+        next: 100,
+        every: 448,
+    };
+    board.lap(cpu, deadlines)
+}
+
+#[test]
+fn a_timer_compared_as_a_float_is_left_to_stepping() {
+    // FMOV.S @R1,FR0; FCMP/GT FR1,FR0; FLDI0 FR0; BT 0
+    let (mut cpu, mut board) = program_at(CODE, &[0xf018, 0xf015, 0xf08d, 0x89fb]);
+    let count = 100f32.to_bits();
+    board.write32(TMU + 12, count).unwrap();
+    board.write8(TMU + 4, 1).unwrap();
+    cpu.r[1] = TMU + 12;
+    cpu.fr[1] = count - 20;
+    assert!(lap_of(&mut cpu, &mut board, 8).is_none());
+}
+
+#[test]
+fn a_loop_that_turns_to_another_timer_is_left_to_stepping() {
+    // MOV.L @R1,R3; MOV R2,R1; CMP/HI R4,R3; MOV #0,R3; BT 0
+    let (mut cpu, mut board) = program_at(CODE, &[0x6312, 0x6123, 0x3346, 0xe300, 0x89fa]);
+    board.write32(TMU + 12, 1_000_000).unwrap();
+    board.write16(TMU + 16, 4).unwrap();
+    board.write32(TMU + 24, 1_000_000).unwrap();
+    board.write8(TMU + 4, 3).unwrap();
+    (cpu.r[1], cpu.r[2], cpu.r[4]) = (TMU + 12, TMU + 24, 999_980);
+    cpu.set_sr(0x4000_0001);
+    // The first lap reads the slow timer, and all others the fast one.
+    assert!(lap_of(&mut cpu, &mut board, 0).is_none());
+    assert!(lap_of(&mut cpu, &mut board, 5).is_some());
+}
+
+#[test]
+fn a_loop_that_rewrites_a_word_it_looks_ahead_at_is_left_to_stepping() {
+    // CLRT; MOV.W R3,@R1; BT 12; MOV.W R4,@R1; BRA 0; NOP; 12: BRA 0; NOP
+    let words = [8, 0x2131, 0x8902, 0x2141, 0xaffa, 9, 0xaff8, 9];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    // The branch is never taken, but what it leads to decides its cost.
+    (cpu.r[1], cpu.r[3], cpu.r[4]) = (CODE + 12, 9, 0xaff8);
+    assert!(lap_of(&mut cpu, &mut board, 10).is_none());
+}
+
+#[test]
+fn a_write_before_the_first_lap_loads_is_noticed() {
+    // NOP; MOV.L @R1,R2; ADD #1,R2; MOV.L R2,@R1; BRA 0; NOP
+    let (mut cpu, mut board) = program_at(CODE, &[9, 0x6212, 0x7201, 0x2122, 0xaffa, 9]);
+    cpu.r[1] = CODE + 64;
+    let lap = lap_of(&mut cpu, &mut board, 10).unwrap();
+    let (_, _, place) = lap.after(1).unwrap();
+    assert_eq!(place, (0, 1));
+    board.leave(&lap, place);
+    assert!(board.undisturbed(&lap, place));
+    board.write32(CODE + 64, 1000).unwrap();
+    assert!(!board.undisturbed(&lap, place));
 }
