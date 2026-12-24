@@ -23,7 +23,13 @@ const SLOTS: usize = 65536;
 const SLOT_MASK: usize = SLOTS - 1;
 const ARENA_CAP: usize = 524_288;
 const ARENA_MASK: usize = ARENA_CAP - 1;
-const MAX_BLOCK_OPS: usize = 64;
+// Issue timing restarts after 224 cycles, which ends any block well before
+// this. It only bounds the arena space one block can need.
+const MAX_BLOCK_OPS: usize = 512;
+// The arena starts with a table of indirect branch targets: pairs of a key
+// and a chain word in the data of otherwise unused ops.
+const TARGETS: usize = 1024;
+const ARENA_START: usize = 2 * TARGETS;
 const FAULT_SENTINEL: i32 = i32::MIN;
 
 const DN: u32 = 1 << 18;
@@ -102,6 +108,9 @@ struct Suspended {
 struct BlockEntry {
     pc: u32,
     fpscr_key: u32,
+    // Issue state on entry. A block that stops mid-group, at an instruction
+    // left to single steps, is continued by one that starts mid-group.
+    timing: Timing,
     generation: u32,
     op_start: u32,
     op_end: u32,
@@ -118,6 +127,7 @@ impl Default for BlockEntry {
         Self {
             pc: u32::MAX,
             fpscr_key: 0,
+            timing: Timing::default(),
             generation: 0,
             op_start: 0,
             op_end: 0,
@@ -145,7 +155,7 @@ impl Default for BlockCache {
         let v: Vec<Op> = vec![
             Op {
                 handler: op_nop_end,
-                data: 0
+                data: u64::MAX
             };
             ARENA_CAP
         ];
@@ -154,7 +164,8 @@ impl Default for BlockCache {
             arena: v.into_boxed_slice().try_into().ok().unwrap(),
             boundaries: Vec::new(),
             suspended: None,
-            arena_len: 1, // reserve index 0 as "unchained" sentinel
+            // Chain word zero means unlinked, so no block may start there.
+            arena_len: ARENA_START,
             cached_epoch: 0,
             generation: 1,
         }
@@ -168,6 +179,11 @@ impl Clone for BlockCache {
 }
 
 impl BlockCache {
+    #[cfg(test)]
+    pub(super) fn boundary_rows(&self) -> usize {
+        self.boundaries.len()
+    }
+
     pub(super) fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
@@ -176,7 +192,10 @@ impl BlockCache {
             }
             self.generation = 1;
         }
-        self.arena_len = 1;
+        self.arena_len = ARENA_START;
+        for op in &mut self.arena[..ARENA_START] {
+            op.data = u64::MAX;
+        }
         self.boundaries.clear();
         self.suspended = None;
     }
@@ -195,40 +214,57 @@ impl BlockCache {
         let mut prev_chain: usize = 0;
         let mut prev_fkey: u32 = 0;
         while left > 0 && !cpu.sleeping {
-            if cpu.timing != Timing::default() || (cpu.sr & 0x8000) != 0 {
+            if cpu.sr & 0x8000 != 0 {
                 prev_chain = 0;
-                if let Some((slot, index)) = self.resume_point(cpu) {
-                    // Credit the cycles already issued: the block's end, and
-                    // any fault, charge from its first instruction.
-                    let credit = left + cpu.timing.elapsed() as i32;
-                    cpu.timing = Timing::default();
-                    (left, prev_chain) =
-                        self.enter(cpu, board, slot, index, credit, budget as i32)?;
-                    prev_fkey = cpu.fpscr & FPSCR_KEY_MASK;
-                    continue;
-                }
-                let cost = cpu
-                    .step_decoded(board)
-                    .map_err(|f| (f, (budget as i32 - left) as u32))?;
-                left -= cost as i32;
+                left -= self.step(cpu, board, budget as i32 - left)?;
+                continue;
+            }
+            let timing = std::mem::take(&mut cpu.timing);
+            // Credit the cycles already issued: the block's end, and any
+            // fault, charge from the start of the issue group.
+            let credit = left + timing.elapsed() as i32;
+            if timing != Timing::default()
+                && let Some((slot, index)) = self.resume_point(cpu, &timing)
+            {
+                (left, prev_chain) = self.enter(cpu, board, slot, index, credit, budget as i32)?;
+                prev_fkey = cpu.fpscr & FPSCR_KEY_MASK;
                 continue;
             }
             let pc = cpu.pc;
             let fkey = cpu.fpscr & FPSCR_KEY_MASK;
-            let slot_idx =
-                ((pc as usize >> 1) ^ (pc as usize >> 16) ^ (fkey as usize >> 15)) & SLOT_MASK;
+            let slot_idx = ((pc as usize >> 1)
+                ^ (pc as usize >> 16)
+                ^ (fkey as usize >> 15)
+                ^ (timing.elapsed() as usize) << 8)
+                & SLOT_MASK;
             let hit = {
                 let s = &self.slots[slot_idx];
-                s.generation == self.generation && s.pc == pc && s.fpscr_key == fkey
+                s.generation == self.generation
+                    && s.pc == pc
+                    && s.fpscr_key == fkey
+                    && s.timing == timing
             };
             if !hit {
                 let len_before = self.arena_len;
-                if !self.compile(slot_idx, pc, fkey, board) {
+                let rows = self.boundaries.len();
+                if !self.compile(slot_idx, pc, fkey, &timing, board) {
+                    self.boundaries.truncate(rows.min(self.boundaries.len()));
+                    // Remember code that must be stepped. Both words count as
+                    // decoded, so replacing either one drops this entry.
+                    if board.fetch_ram_word(pc).is_some()
+                        && board.fetch_ram_word(pc.wrapping_add(2)).is_some()
+                    {
+                        self.slots[slot_idx] = BlockEntry {
+                            pc,
+                            fpscr_key: fkey,
+                            timing: timing.clone(),
+                            generation: self.generation,
+                            ..BlockEntry::default()
+                        };
+                    }
+                    cpu.timing = timing;
                     prev_chain = 0;
-                    let cost = cpu
-                        .step_decoded(board)
-                        .map_err(|f| (f, (budget as i32 - left) as u32))?;
-                    left -= cost as i32;
+                    left -= self.step(cpu, board, budget as i32 - left)?;
                     continue;
                 }
                 if self.arena_len < len_before {
@@ -239,29 +275,49 @@ impl BlockCache {
                 let s = &self.slots[slot_idx];
                 (s.cycles as i32, s.op_start as usize, s.can_chain_in)
             };
+            if op_start == 0 {
+                cpu.timing = timing;
+                prev_chain = 0;
+                left -= self.step(cpu, board, budget as i32 - left)?;
+                continue;
+            }
             // Patch previous block's exit chain slot directly to this block!
             if prev_chain != 0 && prev_fkey == fkey && can_chain_in {
                 let is_ind = (prev_chain & 0x8000_0000) != 0;
                 let idx = prev_chain & ARENA_MASK;
-                self.arena[idx].data = (op_start as u64) | ((cycles as u64) << 32);
+                let chain = (op_start as u64) | ((cycles as u64) << 32);
+                self.arena[idx].data = chain;
                 if is_ind {
                     self.arena[(idx + 1) & ARENA_MASK].data = u64::from(pc);
+                    let row = target_row(pc);
+                    self.arena[row].data = target_key(pc, fkey, self.cached_epoch);
+                    self.arena[row + 1].data = chain;
                 }
             }
-            (left, prev_chain) = self.enter(cpu, board, slot_idx, 0, left, budget as i32)?;
+            (left, prev_chain) = self.enter(cpu, board, slot_idx, 0, credit, budget as i32)?;
             prev_fkey = cpu.fpscr & FPSCR_KEY_MASK;
         }
         Ok((budget as i32 - left) as u32)
     }
 
+    /// Interpret one instruction that has no decoded block. `spent` is what
+    /// the slice had already consumed, reported along with a fatal fault.
+    #[inline(always)]
+    fn step(&self, cpu: &mut Cpu, board: &mut Board, spent: i32) -> Result<i32, (Fault, u32)> {
+        match cpu.step_decoded(board) {
+            Ok(cost) => Ok(cost as i32),
+            Err(fault) => Err((fault, spent as u32)),
+        }
+    }
+
     /// Match the CPU against the boundary where the last deadline stopped.
     #[inline(always)]
-    fn resume_point(&self, cpu: &Cpu) -> Option<(usize, usize)> {
+    fn resume_point(&self, cpu: &Cpu, timing: &Timing) -> Option<(usize, usize)> {
         let s = self.suspended.as_ref()?;
         // Another block may have taken the slot since, but not the ops.
         (s.op_start == self.slots[s.slot].op_start
             && s.pc == cpu.pc
-            && s.timing == cpu.timing
+            && s.timing == *timing
             && s.fpscr_key == cpu.fpscr & FPSCR_KEY_MASK
             && cpu.sr & 0x8000 == 0)
             .then_some((s.slot, s.index))
@@ -416,6 +472,7 @@ impl BlockCache {
         slot_idx: usize,
         start_pc: u32,
         fpscr_key: u32,
+        entry_timing: &Timing,
         board: &mut Board,
     ) -> bool {
         if board.code_ram_phys(start_pc).is_none() {
@@ -423,6 +480,7 @@ impl BlockCache {
         }
         let icache_on = board.icache_enabled() && (start_pc >> 29) != 5;
         let mut last_ic_base: u32 = u32::MAX;
+        let mut touches: Vec<usize> = Vec::new();
 
         if self.arena_len + MAX_BLOCK_OPS + 24 > ARENA_CAP {
             self.clear();
@@ -436,14 +494,49 @@ impl BlockCache {
             }};
         }
 
-        let mut timing = Timing::default();
-        let mut total_cycles = 0u32;
+        let mut timing = entry_timing.clone();
+        let mut total_cycles = timing.elapsed();
         let mut pc = start_pc;
         let mut raw_len = 0usize;
         let boundary_start = self.boundaries.len() as u32;
         let single_nearest = (fpscr_key & (PR | 3)) == 0;
         let dn = (fpscr_key & DN) != 0;
         let mut sz8 = (fpscr_key & SZ) != 0;
+
+        // Leave the current instruction to whatever runs next, including the
+        // fetch of its line: a deadline may come first.
+        macro_rules! stop_before {
+            () => {{
+                let ip = self.boundaries.last().map_or(0, |row| row.ip as usize);
+                if touches.last() == Some(&ip) {
+                    touches.pop();
+                    out_len = ip - op_start;
+                }
+                emit!(
+                    &mut self.arena,
+                    Op {
+                        handler: op_end_plain,
+                        data: pack(0, 0, total_cycles as u16, pc),
+                    },
+                );
+            }};
+        }
+        // Bring in the line holding `pc` as execution reaches it.
+        macro_rules! touch {
+            ($pc:expr) => {{
+                let pc: u32 = $pc;
+                if icache_on && pc & !31 != last_ic_base {
+                    touches.push(op_start + out_len);
+                    emit!(
+                        &mut self.arena,
+                        Op {
+                            handler: op_icache_touch,
+                            data: pack(0, 0, (pc >> 5 & 0xff) as u16, pc & 0x1fff_ffe0),
+                        },
+                    );
+                }
+            }};
+        }
 
         loop {
             self.boundaries.push(Boundary {
@@ -452,13 +545,7 @@ impl BlockCache {
             });
             if raw_len >= MAX_BLOCK_OPS - 2 {
                 // Reached max block length without branch; end cleanly.
-                emit!(
-                    &mut self.arena,
-                    Op {
-                        handler: op_end_plain,
-                        data: pack(0, 0, total_cycles as u16, pc),
-                    },
-                );
+                stop_before!();
                 break;
             }
             let Some(op) = board.fetch_ram_word(pc) else {
@@ -466,31 +553,12 @@ impl BlockCache {
                 if raw_len == 0 {
                     return false;
                 }
-                emit!(
-                    &mut self.arena,
-                    Op {
-                        handler: op_end_plain,
-                        data: pack(0, 0, total_cycles as u16, pc),
-                    },
-                );
+                stop_before!();
                 break;
             };
 
-            if icache_on {
-                let b = pc & !31;
-                if b != last_ic_base {
-                    last_ic_base = b;
-                    let phys = pc & 0x1fff_ffe0;
-                    let line = ((pc >> 5) & 0xff) as u16;
-                    emit!(
-                        &mut self.arena,
-                        Op {
-                            handler: op_icache_touch,
-                            data: pack(0, 0, line, phys),
-                        },
-                    );
-                }
-            }
+            touch!(pc);
+            last_ic_base = pc & !31;
             // Check if this instruction is a branch or block-ender.
             let cls = timing::handler(op);
             let is_end = timing::ends_block(op);
@@ -503,37 +571,21 @@ impl BlockCache {
                         if raw_len == 0 {
                             return false;
                         }
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: op_end_plain,
-                                data: pack(0, 0, total_cycles as u16, pc),
-                            },
-                        );
+                        stop_before!();
                         break;
                     };
                     if is_illegal_slot(slot_op) {
-                        return false;
+                        if raw_len == 0 {
+                            return false;
+                        }
+                        stop_before!();
+                        break;
                     }
                     let call = (op & 0x1000) != 0;
                     let disp = (i32::from((op << 4) as i16) >> 3) as u32;
                     let base = pc.wrapping_add(4);
                     let target = base.wrapping_add(disp);
-                    if icache_on {
-                        let spc = pc.wrapping_add(2);
-                        let b = spc & !31;
-                        if b != last_ic_base {
-                            let phys = spc & 0x1fff_ffe0;
-                            let line = ((spc >> 5) & 0xff) as u16;
-                            emit!(
-                                &mut self.arena,
-                                Op {
-                                    handler: op_icache_touch,
-                                    data: pack(0, 0, line, phys),
-                                },
-                            );
-                        }
-                    }
+                    touch!(pc.wrapping_add(2));
                     let slot_idx_flag = (raw_len + 1) as u16 | 0x8000;
                     raw_len += 2;
                     let c1 = timing.charge(op);
@@ -541,7 +593,17 @@ impl BlockCache {
                     let (target, extra, _) = fold_trampoline(board, &mut timing, pc, target, true);
                     total_cycles += c1 + c2 + extra;
                     timing = Timing::default();
-                    if let Some(decoded_slot) = decode_non_branch(
+                    let mode_change = match slot_op {
+                        0xfbfd => Some(op_frchg as Handler),
+                        0xf3fd => {
+                            sz8 = !sz8;
+                            Some(op_fschg as Handler)
+                        }
+                        _ => None,
+                    };
+                    if let Some(handler) = mode_change {
+                        emit!(&mut self.arena, Op { handler, data: 0 });
+                    } else if let Some(decoded_slot) = decode_non_branch(
                         slot_op,
                         pc.wrapping_add(2),
                         slot_idx_flag,
@@ -594,56 +656,34 @@ impl BlockCache {
                     let (fall, extra2, _) = fold_trampoline(board, &mut timing, pc, fall, !folded);
                     total_cycles += c + extra1 + extra2;
                     timing = Timing::default();
-                    if false && target == start_pc && sz8 == ((fpscr_key & SZ) != 0) {
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: if clear {
-                                    op_end_self_bf
-                                } else {
-                                    op_end_self_bt
-                                },
-                                data: pack(0, 0, total_cycles as u16, fall),
-                            },
-                        );
-                        let back = out_len as u64;
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: op_nop_end,
-                                data: back | ((total_cycles as u64) << 32),
-                            },
-                        );
-                    } else {
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: if clear { op_end_bf } else { op_end_bt },
-                                data: pack(0, 0, total_cycles as u16, target),
-                            },
-                        );
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: op_nop_end,
-                                data: 0
-                            }
-                        );
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: op_nop_end,
-                                data: 0
-                            }
-                        );
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: op_nop_end,
-                                data: fall as u64
-                            }
-                        );
-                    }
+                    emit!(
+                        &mut self.arena,
+                        Op {
+                            handler: if clear { op_end_bf } else { op_end_bt },
+                            data: pack(0, 0, total_cycles as u16, target),
+                        },
+                    );
+                    emit!(
+                        &mut self.arena,
+                        Op {
+                            handler: op_nop_end,
+                            data: 0
+                        }
+                    );
+                    emit!(
+                        &mut self.arena,
+                        Op {
+                            handler: op_nop_end,
+                            data: 0
+                        }
+                    );
+                    emit!(
+                        &mut self.arena,
+                        Op {
+                            handler: op_nop_end,
+                            data: fall as u64
+                        }
+                    );
                     break;
                 }
 
@@ -653,37 +693,21 @@ impl BlockCache {
                         if raw_len == 0 {
                             return false;
                         }
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: op_end_plain,
-                                data: pack(0, 0, total_cycles as u16, pc),
-                            },
-                        );
+                        stop_before!();
                         break;
                     };
                     if is_illegal_slot(slot_op) {
-                        return false;
+                        if raw_len == 0 {
+                            return false;
+                        }
+                        stop_before!();
+                        break;
                     }
                     let clear = (op & 0x0200) != 0;
                     let disp = (i32::from(op as i8) * 2) as u32;
                     let fall = pc.wrapping_add(4);
                     let target = fall.wrapping_add(disp);
-                    if icache_on {
-                        let spc = pc.wrapping_add(2);
-                        let b = spc & !31;
-                        if b != last_ic_base {
-                            let phys = spc & 0x1fff_ffe0;
-                            let line = ((spc >> 5) & 0xff) as u16;
-                            emit!(
-                                &mut self.arena,
-                                Op {
-                                    handler: op_icache_touch,
-                                    data: pack(0, 0, line, phys),
-                                },
-                            );
-                        }
-                    }
+                    touch!(pc.wrapping_add(2));
                     let slot_idx_flag = (raw_len + 1) as u16 | 0x8000;
                     raw_len += 2;
                     let c1 = timing.charge(op);
@@ -700,7 +724,17 @@ impl BlockCache {
                             data: 0,
                         },
                     );
-                    if let Some(decoded_slot) = decode_non_branch(
+                    let mode_change = match slot_op {
+                        0xfbfd => Some(op_frchg as Handler),
+                        0xf3fd => {
+                            sz8 = !sz8;
+                            Some(op_fschg as Handler)
+                        }
+                        _ => None,
+                    };
+                    if let Some(handler) = mode_change {
+                        emit!(&mut self.arena, Op { handler, data: 0 });
+                    } else if let Some(decoded_slot) = decode_non_branch(
                         slot_op,
                         pc.wrapping_add(2),
                         slot_idx_flag,
@@ -755,35 +789,19 @@ impl BlockCache {
                         if raw_len == 0 {
                             return false;
                         }
-                        emit!(
-                            &mut self.arena,
-                            Op {
-                                handler: op_end_plain,
-                                data: pack(0, 0, total_cycles as u16, pc),
-                            },
-                        );
+                        stop_before!();
                         break;
                     };
                     if is_illegal_slot(slot_op) {
-                        return false;
+                        if raw_len == 0 {
+                            return false;
+                        }
+                        stop_before!();
+                        break;
                     }
                     let rn = ((op >> 8) & 15) as u8;
                     let base = pc.wrapping_add(4);
-                    if icache_on {
-                        let spc = pc.wrapping_add(2);
-                        let b = spc & !31;
-                        if b != last_ic_base {
-                            let phys = spc & 0x1fff_ffe0;
-                            let line = ((spc >> 5) & 0xff) as u16;
-                            emit!(
-                                &mut self.arena,
-                                Op {
-                                    handler: op_icache_touch,
-                                    data: pack(0, 0, line, phys),
-                                },
-                            );
-                        }
-                    }
+                    touch!(pc.wrapping_add(2));
                     let slot_idx_flag = (raw_len + 1) as u16 | 0x8000;
                     raw_len += 2;
                     let c1 = timing.charge(op);
@@ -817,7 +835,17 @@ impl BlockCache {
                             },
                         );
                     }
-                    if let Some(decoded_slot) = decode_non_branch(
+                    let mode_change = match slot_op {
+                        0xfbfd => Some(op_frchg as Handler),
+                        0xf3fd => {
+                            sz8 = !sz8;
+                            Some(op_fschg as Handler)
+                        }
+                        _ => None,
+                    };
+                    if let Some(handler) = mode_change {
+                        emit!(&mut self.arena, Op { handler, data: 0 });
+                    } else if let Some(decoded_slot) = decode_non_branch(
                         slot_op,
                         pc.wrapping_add(2),
                         slot_idx_flag,
@@ -862,13 +890,7 @@ impl BlockCache {
                     if raw_len == 0 {
                         return false;
                     }
-                    emit!(
-                        &mut self.arena,
-                        Op {
-                            handler: op_end_plain,
-                            data: pack(0, 0, total_cycles as u16, pc),
-                        },
-                    );
+                    stop_before!();
                     break;
                 }
             }
@@ -902,8 +924,15 @@ impl BlockCache {
                     emit!(
                         &mut self.arena,
                         Op {
-                            handler: op_end_plain,
+                            handler: op_end_chain,
                             data: pack(0, 0, total_cycles as u16, pc),
+                        },
+                    );
+                    emit!(
+                        &mut self.arena,
+                        Op {
+                            handler: op_nop_end,
+                            data: 0,
                         },
                     );
                     break;
@@ -914,13 +943,7 @@ impl BlockCache {
                 if raw_len == 0 {
                     return false;
                 }
-                emit!(
-                    &mut self.arena,
-                    Op {
-                        handler: op_end_plain,
-                        data: pack(0, 0, total_cycles as u16, pc),
-                    },
-                );
+                stop_before!();
                 break;
             }
 
@@ -930,13 +953,7 @@ impl BlockCache {
                 if raw_len == 0 {
                     return false;
                 }
-                emit!(
-                    &mut self.arena,
-                    Op {
-                        handler: op_end_plain,
-                        data: pack(0, 0, total_cycles as u16, pc),
-                    },
-                );
+                stop_before!();
                 break;
             };
             raw_len += 1;
@@ -952,8 +969,15 @@ impl BlockCache {
                 emit!(
                     &mut self.arena,
                     Op {
-                        handler: op_end_plain,
+                        handler: op_end_chain,
                         data: pack(0, 0, total_cycles as u16, pc),
+                    },
+                );
+                emit!(
+                    &mut self.arena,
+                    Op {
+                        handler: op_nop_end,
+                        data: 0,
                     },
                 );
                 break;
@@ -967,11 +991,23 @@ impl BlockCache {
         // Without a branch, the last boundary is the end of the block. It has
         // nothing left to execute, so it must not be a place to resume.
         self.boundaries.truncate(boundary_start as usize + raw_len);
+        for touch in touches {
+            // A stop can be planted at any boundary, so only absorb an op of
+            // the instruction whose own fetch this is.
+            let rows = &self.boundaries[boundary_start as usize..];
+            let following = touch as u32 + 1;
+            if rows.binary_search_by_key(&following, |row| row.ip).is_err()
+                && let Some(handler) = fetch_with(self.arena[touch + 1].handler)
+            {
+                self.arena[touch].handler = handler;
+            }
+        }
         let s = &mut self.slots[slot_idx];
         let end_is_clean = timing == Timing::default();
         let sz_unchanged = sz8 == ((fpscr_key & SZ) != 0);
         s.pc = start_pc;
         s.fpscr_key = fpscr_key;
+        s.timing = entry_timing.clone();
         s.generation = self.generation;
         s.cycles = total_cycles as u16;
         s.op_start = op_start as u32;
@@ -979,7 +1015,8 @@ impl BlockCache {
         s.boundary_start = boundary_start;
         s.boundary_end = self.boundaries.len() as u32;
         s.end_timing = timing;
-        s.can_chain_in = end_is_clean && sz_unchanged;
+        // Chains carry no issue state between blocks.
+        s.can_chain_in = end_is_clean && sz_unchanged && *entry_timing == Timing::default();
         true
     }
 }
@@ -1048,8 +1085,6 @@ fn is_illegal_slot(op: u16) -> bool {
         || (op & 0xf0df) == 0x400b
         || (op & 0xf0df) == 0x0003
         || (op & 0xfd00) == 0x8d00
-        || op == 0xf3fd
-        || op == 0xfbfd
 }
 
 /// Decode a non-branch instruction.
@@ -1755,6 +1790,50 @@ fn op_icache_touch(
     next(cpu, board, arena, ip, cycles)
 }
 
+/// Combine an I-cache touch with the op after it, which most touches lead
+/// to directly: a block entry is a touch followed by the first instruction.
+fn fetch_with(handler: Handler) -> Option<Handler> {
+    macro_rules! fused {
+        ($($op:ident)*) => {
+            [$({
+                fn touched(
+                    cpu: &mut Cpu,
+                    board: &mut Board,
+                    arena: &Arena,
+                    ip: usize,
+                    cycles: i32,
+                    d: u64,
+                ) -> i32 {
+                    if !board.icache_tag_matches(unpack_aux(d) as u8, unpack_imm(d)) {
+                        return slow_icache_touch(cpu, board, arena, ip, cycles, d);
+                    }
+                    $op(cpu, board, arena, ip + 1, cycles, arena[ip & ARENA_MASK].data)
+                }
+                ($op as Handler, touched as Handler)
+            }),*]
+        };
+    }
+    let pairs = fused!(
+        op_mov op_mov_imm op_add op_add_imm op_sub op_dt op_and op_and_imm op_or op_tst op_tst_imm
+        op_cmp_eq op_cmp_eq_imm op_cmp_ge op_cmp_gt op_cmp_hs op_cmp_hi op_cmp_pl op_cmp_pz
+        op_extu_b op_extu_w op_exts_b op_exts_w op_shll op_shll2 op_shll8 op_shll16 op_shlr
+        op_shlr2 op_shlr8 op_shlr16 op_shar op_shad op_shld op_sett op_addc op_sts_macl
+        op_load_l op_load_w op_load_b op_load_post_l op_load_post_w op_load_post_b
+        op_load_disp_l op_load_disp_w op_load_disp_b op_load_idx_l op_load_idx_w op_load_idx_b
+        op_load_pc_l op_load_pc_w op_store_l op_store_w op_store_b op_store_pre_l
+        op_store_disp_l op_store_disp_w op_store_disp_b op_store_idx_l op_store_idx_w
+        op_sts_l_pr op_lds_l_pr op_pref op_fldi0 op_fldi1 op_fmov32 op_fmov64
+        op_fload32 op_fload64 op_fload_post32 op_fload_post64 op_fload_idx32
+        op_fstore32 op_fstore64 op_fstore_pre32 op_fstore_pre64 op_fstore_idx32
+        op_fadd op_fadd_dn op_fsub op_fsub_dn op_fmul op_fmul_dn op_fmac op_fmac_dn
+        op_fcmp_gt op_fcmp_gt_dn op_fipr_dn op_ftrv_dn op_ftrc op_sts_fpul op_lds_fpul
+        op_save_t op_save_pr op_save_reg op_save_rel op_set_pr op_end_bt op_end_bf op_end_chain
+    );
+    pairs
+        .into_iter()
+        .find_map(|(op, touched)| std::ptr::fn_addr_eq(op, handler).then_some(touched))
+}
+
 fn op_end_plain(
     cpu: &mut Cpu,
     _board: &mut Board,
@@ -1861,50 +1940,6 @@ fn op_end_bf(
         }
         left
     }
-}
-
-fn op_end_self_bt(
-    cpu: &mut Cpu,
-    board: &mut Board,
-    arena: &Arena,
-    ip: usize,
-    cycles: i32,
-    d: u64,
-) -> i32 {
-    let cost = unpack_aux(d) as i32;
-    let left = cycles - cost;
-    if cpu.sr & 1 != 0 {
-        if left > cost {
-            let meta = arena[ip & ARENA_MASK].data;
-            let back = (meta & 0xffff_ffff) as usize;
-            return next(cpu, board, arena, ip - back, left);
-        }
-        return left;
-    }
-    cpu.pc = unpack_imm(d);
-    left
-}
-
-fn op_end_self_bf(
-    cpu: &mut Cpu,
-    board: &mut Board,
-    arena: &Arena,
-    ip: usize,
-    cycles: i32,
-    d: u64,
-) -> i32 {
-    let cost = unpack_aux(d) as i32;
-    let left = cycles - cost;
-    if cpu.sr & 1 == 0 {
-        if left > cost {
-            let meta = arena[ip & ARENA_MASK].data;
-            let back = (meta & 0xffff_ffff) as usize;
-            return next(cpu, board, arena, ip - back, left);
-        }
-        return left;
-    }
-    cpu.pc = unpack_imm(d);
-    left
 }
 
 fn op_save_t(
@@ -2043,9 +2078,35 @@ fn op_end_indirect(
             return next(cpu, board, arena, (chain as usize) & ARENA_MASK, left);
         }
     }
+    // Returns and dispatch tables change target too often for one entry.
+    let row = target_row(target);
+    if arena[row].data
+        == target_key(
+            target,
+            cpu.fpscr & FPSCR_KEY_MASK,
+            board.global_code_epoch(),
+        )
+    {
+        let chain = arena[row + 1].data;
+        if left > (chain >> 32) as i32 {
+            return next(cpu, board, arena, (chain as usize) & ARENA_MASK, left);
+        }
+    }
     cpu.pc = target;
     cpu.scratch_chain = ((ip & ARENA_MASK) as u32) | 0x8000_0000;
     left
+}
+
+#[inline(always)]
+const fn target_row(pc: u32) -> usize {
+    ((pc >> 1 ^ pc >> 11) as usize & (TARGETS - 1)) * 2
+}
+
+/// Identify a block the way a slot does. The epoch's low bits keep a chain
+/// from reaching code that was overwritten since it was entered.
+#[inline(always)]
+const fn target_key(pc: u32, fpscr_key: u32, epoch: u32) -> u64 {
+    pc as u64 | ((fpscr_key | epoch << 21) as u64) << 32
 }
 
 fn op_clrt(

@@ -168,6 +168,62 @@ fn threaded_blocks_stop_and_resume_on_the_same_instruction_as_single_steps() {
 }
 
 #[test]
+fn blocks_continue_from_the_middle_of_an_issue_group() {
+    // A run of 150 instructions with no branch, LDS FPSCR, which always
+    // steps alone, further straight code, then calls through two registers.
+    let mut words: Vec<u16> = (0..150)
+        .map(|i| [0x7101, 0x6213, 0x332c, 0x6442, 0x2832][i % 5])
+        .collect();
+    words.extend([0x4f6a, 0x7501, 0x6453, 0x4000, 0x7401, 0x6893]);
+    // MOV R10,R0; MOV R11,R10; MOV R0,R11; JSR @R10; ADD #1,R6; BRA start; NOP
+    words.extend([0x60a3, 0x6ab3, 0x6b03, 0x4a0b, 0x7601]);
+    let back = -((words.len() as i32) + 2);
+    words.extend([0xa000 | (back as u16 & 0xfff), 0x0009]);
+    let first = words.len() as u32;
+    // ADD #1,R7; RTS; ADD #1,R7 and FSCHG; ADD #1,R7; RTS; FSCHG
+    words.extend([0x7701, 0x000b, 0x7701, 0xf3fd, 0x7701, 0x000b, 0xf3fd]);
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.r[4] = START + 0x2_0000;
+    cpu.r[8] = START + 0x2_0040;
+    cpu.r[9] = START + 0x2_0080;
+    cpu.r[10] = CODE + 2 * first;
+    cpu.r[11] = CODE + 2 * (first + 3);
+    cpu.r[15] = cpu.fpscr;
+    for ccr in [5, 0x105] {
+        board.write32(0xff00_001c, ccr).unwrap();
+        let mut blocks = BlockCache::default();
+        for budget in [1, 3, 7, 50, 223, 224, 225, 448] {
+            assert_lockstep(&mut blocks, &cpu, &board, &[budget], 0);
+        }
+    }
+}
+
+#[test]
+fn overwritten_code_that_only_steps_is_decoded_again() {
+    // SLEEP cannot start a block. Replace it with ADD #1,R1; BRA -2; NOP.
+    let (mut cpu, mut board) = program_at(CODE, &[0x001b, 0x0009, 0x0009]);
+    let mut blocks = BlockCache::default();
+    blocks.run(&mut cpu.clone(), &mut board, 1).unwrap();
+    for (i, word) in [0x7101, 0xaffd, 0x0009].into_iter().enumerate() {
+        board.write16(CODE + 2 * i as u32, word).unwrap();
+    }
+    blocks.run(&mut cpu, &mut board, 60).unwrap();
+    assert!(!cpu.sleeping);
+    assert!(cpu.r[1] > 5 && blocks.boundary_rows() > 0);
+}
+
+#[test]
+fn failed_decodes_leave_no_boundaries_behind() {
+    // SLEEP cannot start a block, so every visit tries to decode it again.
+    let (cpu, board) = program_at(CODE, &[0x001b]);
+    let mut blocks = BlockCache::default();
+    for _ in 0..100 {
+        blocks.run(&mut cpu.clone(), &mut board.clone(), 1).unwrap();
+    }
+    assert_eq!(blocks.boundary_rows(), 0);
+}
+
+#[test]
 fn fault_in_a_chained_block_charges_the_blocks_before_it() {
     // MOV #0,R1; loop: ADD #1,R1; MOV R1,R0; TST #7,R0; BF loop;
     // MOV.L @R1,R2 (R1 = 8); ADD #1,R1; MOV.L @R1,R2 (misaligned)
