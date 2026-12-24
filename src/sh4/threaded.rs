@@ -74,9 +74,28 @@ fn next(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32)
 
 #[cold]
 #[inline(never)]
-fn raise_fault(cpu: &mut Cpu, fault: Fault, aux: u16, ip: usize) -> i32 {
-    cpu.fault = Some((fault, aux, ip));
+fn raise_fault(cpu: &mut Cpu, fault: Fault, aux: u16, ip: usize, cycles: i32) -> i32 {
+    cpu.fault = Some((fault, aux, ip, cycles));
     FAULT_SENTINEL
+}
+
+/// State before one instruction of a decoded block: the place to stop at a
+/// deadline and to continue from in the next slice.
+#[derive(Clone, Default)]
+struct Boundary {
+    timing: Timing,
+    ip: u32,
+}
+
+/// The boundary a deadline interrupted. Any mismatch with the live CPU falls
+/// back to single steps, so this needs no invalidation of its own.
+struct Suspended {
+    timing: Timing,
+    pc: u32,
+    fpscr_key: u32,
+    slot: usize,
+    op_start: u32,
+    index: usize,
 }
 
 #[derive(Clone)]
@@ -87,6 +106,9 @@ struct BlockEntry {
     op_start: u32,
     op_end: u32,
     cycles: u16,
+    // Range in `BlockCache::boundaries`, indexed by instruction.
+    boundary_start: u32,
+    boundary_end: u32,
     can_chain_in: bool,
     end_timing: Timing,
 }
@@ -100,6 +122,8 @@ impl Default for BlockEntry {
             op_start: 0,
             op_end: 0,
             cycles: 0,
+            boundary_start: 0,
+            boundary_end: 0,
             can_chain_in: false,
             end_timing: Timing::default(),
         }
@@ -109,6 +133,8 @@ impl Default for BlockEntry {
 pub(crate) struct BlockCache {
     slots: Box<[BlockEntry]>,
     arena: Box<Arena>,
+    boundaries: Vec<Boundary>,
+    suspended: Option<Suspended>,
     arena_len: usize,
     cached_epoch: u32,
     generation: u32,
@@ -126,6 +152,8 @@ impl Default for BlockCache {
         Self {
             slots: vec![BlockEntry::default(); SLOTS].into_boxed_slice(),
             arena: v.into_boxed_slice().try_into().ok().unwrap(),
+            boundaries: Vec::new(),
+            suspended: None,
             arena_len: 1, // reserve index 0 as "unchained" sentinel
             cached_epoch: 0,
             generation: 1,
@@ -140,7 +168,7 @@ impl Clone for BlockCache {
 }
 
 impl BlockCache {
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             for s in self.slots.iter_mut() {
@@ -149,6 +177,8 @@ impl BlockCache {
             self.generation = 1;
         }
         self.arena_len = 1;
+        self.boundaries.clear();
+        self.suspended = None;
     }
 
     /// Run threaded basic blocks until `budget` cycles are exhausted or a slow-path
@@ -160,17 +190,23 @@ impl BlockCache {
         board: &mut Board,
         budget: u32,
     ) -> Result<u32, (Fault, u32)> {
-        let g_epoch = board.global_code_epoch();
-        if self.cached_epoch != g_epoch {
-            self.clear();
-            self.cached_epoch = g_epoch;
-        }
+        self.refresh(board);
         let mut left = budget as i32;
         let mut prev_chain: usize = 0;
         let mut prev_fkey: u32 = 0;
         while left > 0 && !cpu.sleeping {
             if cpu.timing != Timing::default() || (cpu.sr & 0x8000) != 0 {
                 prev_chain = 0;
+                if let Some((slot, index)) = self.resume_point(cpu) {
+                    // Credit the cycles already issued: the block's end, and
+                    // any fault, charge from its first instruction.
+                    let credit = left + cpu.timing.elapsed() as i32;
+                    cpu.timing = Timing::default();
+                    (left, prev_chain) =
+                        self.enter(cpu, board, slot, index, credit, budget as i32)?;
+                    prev_fkey = cpu.fpscr & FPSCR_KEY_MASK;
+                    continue;
+                }
                 let cost = cpu
                     .step_decoded(board)
                     .map_err(|f| (f, (budget as i32 - left) as u32))?;
@@ -212,85 +248,167 @@ impl BlockCache {
                     self.arena[(idx + 1) & ARENA_MASK].data = u64::from(pc);
                 }
             }
-            if left <= cycles {
-                prev_chain = 0;
-                let cost = cpu
-                    .step_decoded(board)
-                    .map_err(|f| (f, (budget as i32 - left) as u32))?;
-                left -= cost as i32;
-                continue;
-            }
-            cpu.scratch_chain = 0;
-            let res = next(cpu, board, &self.arena, op_start, left);
-            if res == FAULT_SENTINEL {
-                prev_chain = 0;
-                let (fault, aux, fault_ip) = cpu.fault.take().unwrap();
-                let in_slot = (aux & 0x8000) != 0;
-                let idx = (aux & 0x7fff) as usize;
-                // Find the slot that owns fault_ip (either slot_idx or a chained block).
-                let gen_now = self.generation;
-                let owner_idx = if (self.slots[slot_idx].op_start as usize
-                    ..=self.slots[slot_idx].op_end as usize)
-                    .contains(&fault_ip)
-                {
-                    slot_idx
-                } else {
-                    self.slots
-                        .iter()
-                        .position(|s| {
-                            s.generation == gen_now
-                                && (s.op_start as usize..=s.op_end as usize).contains(&fault_ip)
-                        })
-                        .unwrap_or(slot_idx)
-                };
-                let block_pc = self.slots[owner_idx].pc;
-                let mut t = Timing::default();
-                let mut partial = 0u32;
-                let limit = if in_slot { idx - 1 } else { idx };
-                for k in 0..limit {
-                    let raw = board
-                        .fetch_ram_word(block_pc.wrapping_add((k as u32) * 2))
-                        .unwrap_or(0x0009);
-                    let c = t.charge(raw);
-                    t.retire(c, false);
-                    partial += c;
-                }
-                let fault = if in_slot { fault.in_slot() } else { fault };
-                let fault_pc = block_pc.wrapping_add((limit as u32) * 2);
-                cpu.pc = fault_pc;
-                if cpu.sr & BLOCKED != 0
-                    || matches!(fault, Fault::Unsupported | Fault::FatalReturnSlot)
-                {
-                    return Err((fault, (budget as i32 - left) as u32 + partial));
-                }
-                cpu.timing = Timing::default();
-                board.event(0x24, fault as u32);
-                let miss = matches!(fault, Fault::TlbRead | Fault::TlbWrite);
-                cpu.enter(board, fault_pc, if miss { 0x400 } else { 0x100 });
-                left -= (partial + 5) as i32;
-                continue;
-            }
-            left = res;
-            // If we exited via an unchained block (not a chain), check end_timing.
-            let chain_slot = cpu.scratch_chain as usize;
-            if chain_slot != 0 {
-                prev_chain = chain_slot;
-                prev_fkey = cpu.fpscr & FPSCR_KEY_MASK;
-            } else {
-                prev_chain = 0;
-                if self.slots[slot_idx].end_timing != Timing::default() {
-                    cpu.timing = self.slots[slot_idx].end_timing.clone();
-                }
-            }
-            // Check if a store inside the block invalidated code pages.
-            let now_epoch = board.global_code_epoch();
-            if now_epoch != self.cached_epoch {
-                self.clear();
-                self.cached_epoch = now_epoch;
-                prev_chain = 0;
-            }
+            (left, prev_chain) = self.enter(cpu, board, slot_idx, 0, left, budget as i32)?;
+            prev_fkey = cpu.fpscr & FPSCR_KEY_MASK;
         }
         Ok((budget as i32 - left) as u32)
+    }
+
+    /// Match the CPU against the boundary where the last deadline stopped.
+    #[inline(always)]
+    fn resume_point(&self, cpu: &Cpu) -> Option<(usize, usize)> {
+        let s = self.suspended.as_ref()?;
+        // Another block may have taken the slot since, but not the ops.
+        (s.op_start == self.slots[s.slot].op_start
+            && s.pc == cpu.pc
+            && s.timing == cpu.timing
+            && s.fpscr_key == cpu.fpscr & FPSCR_KEY_MASK
+            && cpu.sr & 0x8000 == 0)
+            .then_some((s.slot, s.index))
+    }
+
+    /// Execute from boundary `index` until a chain ends, `left` runs out or a
+    /// fault is taken. Returns the remaining cycles and any open chain slot.
+    #[inline(always)]
+    fn enter(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        slot: usize,
+        index: usize,
+        left: i32,
+        budget: i32,
+    ) -> Result<(i32, usize), (Fault, u32)> {
+        let entry = &self.slots[slot];
+        let cycles = i32::from(entry.cycles);
+        let ip = if index == 0 {
+            entry.op_start as usize
+        } else {
+            self.boundaries[entry.boundary_start as usize + index].ip as usize
+        };
+        cpu.scratch_chain = 0;
+        let res = if left <= cycles {
+            self.enter_until(cpu, board, slot, index, ip, left)
+        } else {
+            next(cpu, board, &self.arena, ip, left)
+        };
+        if res == FAULT_SENTINEL {
+            let left = self.take_fault(cpu, board, slot, budget)?;
+            self.refresh(board);
+            return Ok((left, 0));
+        }
+        let end = &self.slots[slot].end_timing;
+        let chain = cpu.scratch_chain as usize;
+        // Suspension already published its own issue state.
+        if chain == 0 && cpu.timing == Timing::default() && *end != Timing::default() {
+            cpu.timing = end.clone();
+        }
+        // Check if a store inside the block changed decoded code.
+        Ok((res, if self.refresh(board) { 0 } else { chain }))
+    }
+
+    /// The deadline falls inside this block. Everything before its final
+    /// issue is straight-line code, so plant a stop after the instruction
+    /// that reaches the deadline, run, and put the original handler back.
+    #[inline(never)]
+    fn enter_until(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        slot: usize,
+        index: usize,
+        ip: usize,
+        left: i32,
+    ) -> i32 {
+        let entry = &self.slots[slot];
+        let op_start = entry.op_start;
+        let rows = &self.boundaries[entry.boundary_start as usize..entry.boundary_end as usize];
+        let Some(stop) = (index + 1..rows.len()).find(|&i| rows[i].timing.elapsed() as i32 >= left)
+        else {
+            // Only the last issue reaches the deadline.
+            return next(cpu, board, &self.arena, ip, left);
+        };
+        let Boundary { timing, ip: at } = rows[stop].clone();
+        let pc = entry.pc.wrapping_add(2 * stop as u32);
+        let at = at as usize & ARENA_MASK;
+        let saved = self.arena[at];
+        self.arena[at] = Op {
+            handler: op_end_plain,
+            data: pack(0, 0, timing.elapsed() as u16, pc),
+        };
+        let res = next(cpu, board, &self.arena, ip, left);
+        self.arena[at] = saved;
+        if res != FAULT_SENTINEL {
+            cpu.timing = timing.clone();
+            self.suspended = Some(Suspended {
+                timing,
+                pc,
+                fpscr_key: cpu.fpscr & FPSCR_KEY_MASK,
+                slot,
+                op_start,
+                index: stop,
+            });
+        }
+        res
+    }
+
+    /// Drop decoded code if a store inside the block changed it.
+    #[inline(always)]
+    fn refresh(&mut self, board: &Board) -> bool {
+        let epoch = board.global_code_epoch();
+        if epoch == self.cached_epoch {
+            return false;
+        }
+        self.clear();
+        self.cached_epoch = epoch;
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_fault(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        slot: usize,
+        budget: i32,
+    ) -> Result<i32, (Fault, u32)> {
+        // `left` is the budget at the start of the faulting block, which may
+        // have been reached through a chain.
+        let (fault, aux, fault_ip, left) = cpu.fault.take().unwrap();
+        let in_slot = (aux & 0x8000) != 0;
+        let idx = (aux & 0x7fff) as usize;
+        // Find the slot that owns fault_ip (either slot or a chained block).
+        let gen_now = self.generation;
+        let owner_idx = if (self.slots[slot].op_start as usize..=self.slots[slot].op_end as usize)
+            .contains(&fault_ip)
+        {
+            slot
+        } else {
+            self.slots
+                .iter()
+                .position(|s| {
+                    s.generation == gen_now
+                        && (s.op_start as usize..=s.op_end as usize).contains(&fault_ip)
+                })
+                .unwrap_or(slot)
+        };
+        let block_pc = self.slots[owner_idx].pc;
+        // A slot fault restarts at its branch.
+        let limit = if in_slot { idx - 1 } else { idx };
+        let first = self.slots[owner_idx].boundary_start as usize;
+        let partial = self.boundaries[first + limit].timing.elapsed();
+        let fault = if in_slot { fault.in_slot() } else { fault };
+        let fault_pc = block_pc.wrapping_add((limit as u32) * 2);
+        cpu.pc = fault_pc;
+        if cpu.sr & BLOCKED != 0 || matches!(fault, Fault::Unsupported | Fault::FatalReturnSlot) {
+            return Err((fault, (budget - left) as u32 + partial));
+        }
+        cpu.timing = Timing::default();
+        board.event(0x24, fault as u32);
+        let miss = matches!(fault, Fault::TlbRead | Fault::TlbWrite);
+        cpu.enter(board, fault_pc, if miss { 0x400 } else { 0x100 });
+        Ok(left - (partial + 5) as i32)
     }
 
     fn compile(
@@ -322,11 +440,16 @@ impl BlockCache {
         let mut total_cycles = 0u32;
         let mut pc = start_pc;
         let mut raw_len = 0usize;
+        let boundary_start = self.boundaries.len() as u32;
         let single_nearest = (fpscr_key & (PR | 3)) == 0;
         let dn = (fpscr_key & DN) != 0;
         let mut sz8 = (fpscr_key & SZ) != 0;
 
         loop {
+            self.boundaries.push(Boundary {
+                timing: timing.clone(),
+                ip: (op_start + out_len) as u32,
+            });
             if raw_len >= MAX_BLOCK_OPS - 2 {
                 // Reached max block length without branch; end cleanly.
                 emit!(
@@ -841,6 +964,9 @@ impl BlockCache {
             return false;
         }
         self.arena_len = op_start + out_len;
+        // Without a branch, the last boundary is the end of the block. It has
+        // nothing left to execute, so it must not be a place to resume.
+        self.boundaries.truncate(boundary_start as usize + raw_len);
         let s = &mut self.slots[slot_idx];
         let end_is_clean = timing == Timing::default();
         let sz_unchanged = sz8 == ((fpscr_key & SZ) != 0);
@@ -850,6 +976,8 @@ impl BlockCache {
         s.cycles = total_cycles as u16;
         s.op_start = op_start as u32;
         s.op_end = (op_start + out_len) as u32;
+        s.boundary_start = boundary_start;
+        s.boundary_end = self.boundaries.len() as u32;
         s.end_timing = timing;
         s.can_chain_in = end_is_clean && sz_unchanged;
         true
@@ -2126,7 +2254,7 @@ fn op_fallback_fpu(
     d: u64,
 ) -> i32 {
     if let Err(f) = cpu.fpu(unpack_imm(d) as u16, board) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next(cpu, board, arena, ip, cycles)
 }
@@ -2134,7 +2262,7 @@ fn op_fallback_fpu(
 fn op_pref(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
     let addr = cpu.r[unpack_rn(d)];
     if let Err(f) = board.pref_fast(addr) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next(cpu, board, arena, ip, cycles)
 }
@@ -2150,8 +2278,8 @@ fn op_fallback_any(
     let op = unpack_imm(d) as u16;
     match cpu.execute(board, op) {
         Ok(Flow::Next) => next(cpu, board, arena, ip, cycles),
-        Ok(_) => raise_fault(cpu, Fault::SlotIllegal, unpack_aux(d), ip),
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Ok(_) => raise_fault(cpu, Fault::SlotIllegal, unpack_aux(d), ip, cycles),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -2712,7 +2840,7 @@ fn slow_read32_r(
             cpu.r[unpack_rn(d)] = v;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -2732,7 +2860,7 @@ fn slow_read16_r(
             cpu.r[unpack_rn(d)] = v as i16 as u32;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -2752,7 +2880,7 @@ fn slow_read8_r(
             cpu.r[unpack_rn(d)] = v as i8 as u32;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -2769,7 +2897,7 @@ fn slow_write32(
     val: u32,
 ) -> i32 {
     if let Err(f) = board.write32(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next(cpu, board, arena, ip, cycles)
 }
@@ -2787,7 +2915,7 @@ fn slow_write16(
     val: u16,
 ) -> i32 {
     if let Err(f) = board.write16(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next(cpu, board, arena, ip, cycles)
 }
@@ -2805,7 +2933,7 @@ fn slow_write8(
     val: u8,
 ) -> i32 {
     if let Err(f) = board.write8(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next(cpu, board, arena, ip, cycles)
 }
@@ -2827,7 +2955,7 @@ fn slow_read_post32(
             cpu.r[unpack_rn(d)] = v;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -2848,7 +2976,7 @@ fn slow_read_post16(
             cpu.r[unpack_rn(d)] = v as i16 as u32;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -2869,7 +2997,7 @@ fn slow_read_post8(
             cpu.r[unpack_rn(d)] = v as i8 as u32;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -2886,7 +3014,7 @@ fn slow_write_pre32(
     val: u32,
 ) -> i32 {
     if let Err(f) = board.write32(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
     next(cpu, board, arena, ip, cycles)
@@ -2905,7 +3033,7 @@ fn slow_write_pre16(
     val: u16,
 ) -> i32 {
     if let Err(f) = board.write16(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
     next(cpu, board, arena, ip, cycles)
@@ -2924,7 +3052,7 @@ fn slow_write_pre8(
     val: u8,
 ) -> i32 {
     if let Err(f) = board.write8(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
     next(cpu, board, arena, ip, cycles)
@@ -2947,7 +3075,7 @@ fn slow_lds_l_pr(
             cpu.pr = v;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -3661,7 +3789,7 @@ fn slow_fload32(
             cpu.fr[unpack_rn(d)] = v;
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -3681,7 +3809,7 @@ fn slow_fload64(
             set_pair(cpu, unpack_rn(d), v);
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -3702,7 +3830,7 @@ fn slow_fload_post32(
             cpu.r[unpack_rm(d)] = addr.wrapping_add(4);
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -3723,7 +3851,7 @@ fn slow_fload_post64(
             cpu.r[unpack_rm(d)] = addr.wrapping_add(8);
             next(cpu, board, arena, ip, cycles)
         }
-        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip),
+        Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
 }
 
@@ -3740,7 +3868,7 @@ fn slow_fstore64(
     val: u64,
 ) -> i32 {
     if let Err(f) = board.write64(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next(cpu, board, arena, ip, cycles)
 }
@@ -3758,7 +3886,7 @@ fn slow_fstore_pre64(
     val: u64,
 ) -> i32 {
     if let Err(f) = board.write64(addr, val) {
-        return raise_fault(cpu, f, unpack_aux(d), ip);
+        return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
     next(cpu, board, arena, ip, cycles)

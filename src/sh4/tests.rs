@@ -54,6 +54,121 @@ fn program_at(pc: u32, words: &[u16]) -> (Cpu, Board) {
 const CODE: u32 = START + 0x10000;
 
 #[test]
+fn decoding_past_a_slice_deadline_does_not_fetch_future_instruction_lines() {
+    let (mut cpu, mut board) = program_at(CODE, &[0x7001; 192]);
+    board.write32(0xff00_001c, 0x105).unwrap();
+    let mut blocks = BlockCache::default();
+    assert_eq!(blocks.run(&mut cpu, &mut board, 1), Ok(1));
+    assert_eq!(cpu.pc, CODE + 2);
+    let future = CODE + 32;
+    board.write16(future | 0x2000_0000, 0xe022).unwrap();
+    assert_eq!(board.fetch(future).unwrap(), 0xe022);
+}
+
+// Run both engines to the same sequence of deadlines, carrying overshoot as
+// the scheduler does. Interrupt entry can land on any of these boundaries.
+fn assert_lockstep(
+    blocks: &mut BlockCache,
+    cpu: &Cpu,
+    board: &Board,
+    budgets: &[u32],
+    interrupt_every: usize,
+) {
+    let (mut fast, mut fast_board) = (cpu.clone(), board.clone());
+    let (mut slow, mut slow_board) = (cpu.clone(), board.clone());
+    fast_board.refresh_fast_ocache();
+    // Board clones restart their code epochs, so drop earlier blocks.
+    blocks.clear();
+    let mut debt = 0;
+    for (turn, &budget) in budgets.iter().cycle().take(150).enumerate() {
+        let budget = budget.saturating_sub(debt);
+        if budget == 0 {
+            debt = 0;
+            continue;
+        }
+        let mut expected = 0;
+        while expected < budget {
+            expected += slow.step_decoded(&mut slow_board).unwrap();
+        }
+        let actual = blocks.run(&mut fast, &mut fast_board, budget).unwrap();
+        (fast.scratch_t, fast.scratch_target) = (slow.scratch_t, slow.scratch_target);
+        (fast.scratch_link, fast.scratch_chain) = (slow.scratch_link, slow.scratch_chain);
+        assert_eq!(
+            (actual, &fast),
+            (expected, &slow),
+            "turn {turn} of {budgets:?}"
+        );
+        debt = actual - budget;
+        if interrupt_every != 0 && turn % interrupt_every == interrupt_every - 1 {
+            fast.enter(&mut fast_board, fast.pc, 0x600);
+            slow.enter(&mut slow_board, slow.pc, 0x600);
+        }
+    }
+    for addr in (0..256).step_by(4) {
+        let addr = START + 0x2_0000 + addr;
+        assert_eq!(fast_board.read32(addr), slow_board.read32(addr));
+    }
+}
+
+#[test]
+fn threaded_blocks_stop_and_resume_on_the_same_instruction_as_single_steps() {
+    // Zero-cost pairs, NOPs without a handler, three charged loads, FSCHG,
+    // a doubleword, a delayed call and a conditional delayed loop.
+    let words = [
+        0x6123, 0x312c, 0x0009, 0x6843, 0x6982, 0x7101, 0x5a81, 0x0009, 0x0009, 0x5b82, 0x2812,
+        0x3a1c, 0xf3fd, 0xf088, 0xf3fd, 0x4c10, 0x6d13, 0x7d02, 0x18d3, 0x5e83, 0x3ec8, 0xb007,
+        0x7601, 0x4710, 0x8fe6, 0x7501, 0xe710, 0xafe3, 0x0009, 0x0009, 0x000b, 0x6563,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.r[4] = START + 0x2_0000;
+    cpu.r[7] = 5;
+    cpu.vbr = CODE + 0x1000;
+    // Interrupt handler: ADD #1,R9; MOV.L R9,@(0,R8); RTE; NOP
+    for (i, word) in [0x7901, 0x6843, 0x1894, 0x002b, 0x0009]
+        .into_iter()
+        .enumerate()
+    {
+        board.write16(cpu.vbr + 0x600 + 2 * i as u32, word).unwrap();
+    }
+    let mut blocks = BlockCache::default();
+    for ccr in [0, 5, 0x105] {
+        board.write32(0xff00_001c, ccr).unwrap();
+        for interrupt_every in [0, 1, 3, 7] {
+            for budget in 1..70 {
+                assert_lockstep(&mut blocks, &cpu, &board, &[budget], interrupt_every);
+            }
+            assert_lockstep(
+                &mut blocks,
+                &cpu,
+                &board,
+                &[1, 2, 3, 5, 8, 13, 21, 34, 55, 448],
+                interrupt_every,
+            );
+        }
+    }
+}
+
+#[test]
+fn fault_in_a_chained_block_charges_the_blocks_before_it() {
+    // MOV #0,R1; loop: ADD #1,R1; MOV R1,R0; TST #7,R0; BF loop;
+    // MOV.L @R1,R2 (R1 = 8); ADD #1,R1; MOV.L @R1,R2 (misaligned)
+    let words = [
+        0xe100, 0x7101, 0x6013, 0xc807, 0x8bfb, 0x6212, 0x7101, 0x6212,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.vbr = CODE + 0x1000;
+    // Handler: LDC R5,SPC; RTE; NOP
+    for (i, word) in [0x454e, 0x002b, 0x0009].into_iter().enumerate() {
+        board.write16(cpu.vbr + 0x100 + 2 * i as u32, word).unwrap();
+    }
+    cpu.r[5] = CODE;
+    let mut blocks = BlockCache::default();
+    for budget in [1, 7, 60, 448] {
+        assert_lockstep(&mut blocks, &cpu, &board, &[budget], 0);
+    }
+}
+
+#[test]
 fn counted_loop_matches_ordinary_issue_at_each_slice_phase() {
     // MOV.L @R4,R0; ADD #-3,R0; MOV.L R0,@R4; CMP/GT R2,R0; BT
     for phase in 0..5 {

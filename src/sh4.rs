@@ -130,7 +130,7 @@ pub(crate) struct Cpu {
     dbr: u32,
     timing: Timing,
     pub(crate) sleeping: bool,
-    pub(super) fault: Option<(Fault, u16, usize)>,
+    pub(super) fault: Option<(Fault, u16, usize, i32)>,
     pub(super) scratch_t: u8,
     pub(super) scratch_target: u32,
     pub(super) scratch_link: u32,
