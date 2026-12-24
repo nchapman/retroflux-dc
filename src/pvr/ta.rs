@@ -135,6 +135,12 @@ impl Ta {
         self.parser.continues_strip = false;
         self.parser.clip = [0, 0, 39, 14];
     }
+    /// Whether a 32-byte burst could end a list and so raise an interrupt.
+    /// May claim so for the second half of a vertex, never the reverse.
+    pub fn may_end_list(&self, burst: &[u8]) -> bool {
+        !self.parser.partial.len().is_multiple_of(32) || burst[3] >> 5 == 0
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> u32 {
         let Some(ctx) = self.current.and_then(|k| self.contexts.get_mut(&k)) else {
             return 0;

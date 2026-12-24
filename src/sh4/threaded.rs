@@ -267,8 +267,13 @@ impl BlockCache {
         let mut left = budget as i32;
         let mut prev_chain: usize = 0;
         let mut prev_fkey: u32 = 0;
-        while left > 0 && !cpu.sleeping {
+        // Ahead of the devices, stop as soon as something needs their clock.
+        let ahead = board.is_ahead();
+        while left > 0 && !cpu.sleeping && board.is_ahead() == ahead {
             if cpu.sr & 0x8000 != 0 {
+                if ahead {
+                    break;
+                }
                 prev_chain = 0;
                 left -= self.step(cpu, board, budget as i32 - left)?;
                 continue;
@@ -286,11 +291,7 @@ impl BlockCache {
             }
             let pc = cpu.pc;
             let fkey = cpu.fpscr & FPSCR_KEY_MASK;
-            let slot_idx = ((pc as usize >> 1)
-                ^ (pc as usize >> 16)
-                ^ (fkey as usize >> 15)
-                ^ (timing.elapsed() as usize) << 8)
-                & SLOT_MASK;
+            let slot_idx = slot_index(pc, fkey, &timing);
             let hit = {
                 let s = &self.slots[slot_idx];
                 s.generation == self.generation
@@ -317,6 +318,9 @@ impl BlockCache {
                         };
                     }
                     cpu.timing = timing;
+                    if ahead {
+                        break;
+                    }
                     prev_chain = 0;
                     left -= self.step(cpu, board, budget as i32 - left)?;
                     continue;
@@ -331,6 +335,9 @@ impl BlockCache {
             };
             if op_start == 0 {
                 cpu.timing = timing;
+                if ahead {
+                    break;
+                }
                 prev_chain = 0;
                 left -= self.step(cpu, board, budget as i32 - left)?;
                 continue;
@@ -496,7 +503,7 @@ impl BlockCache {
     #[cold]
     #[inline(never)]
     fn leave_early(
-        &self,
+        &mut self,
         cpu: &mut Cpu,
         board: &mut Board,
         budget: i32,
@@ -526,6 +533,20 @@ impl BlockCache {
         // A slot fault restarts at its branch.
         let limit = if in_slot { idx - 1 } else { idx };
         let partial = rows[limit].timing.elapsed() as i32;
+        if fault == Fault::Clock {
+            let timing = rows[limit].timing.clone();
+            cpu.pc = block.pc.wrapping_add(limit as u32 * 2);
+            cpu.timing = timing.clone();
+            self.suspended = Some(Suspended {
+                timing,
+                pc: cpu.pc,
+                fpscr_key: cpu.fpscr & FPSCR_KEY_MASK,
+                slot: slot_index(block.pc, block.fpscr_key, &block.timing),
+                op_start: block.op_start,
+                index: limit,
+            });
+            return Ok(left - partial);
+        }
         let fault = if in_slot { fault.in_slot() } else { fault };
         let fault_pc = block.pc.wrapping_add((limit as u32) * 2);
         cpu.pc = fault_pc;
@@ -2209,6 +2230,15 @@ fn op_end_indirect(
     cpu.pc = target;
     cpu.scratch_chain = ((ip & ARENA_MASK) as u32) | 0x8000_0000;
     left
+}
+
+#[inline(always)]
+fn slot_index(pc: u32, fpscr_key: u32, timing: &Timing) -> usize {
+    ((pc as usize >> 1)
+        ^ (pc as usize >> 16)
+        ^ (fpscr_key as usize >> 15)
+        ^ (timing.elapsed() as usize) << 8)
+        & SLOT_MASK
 }
 
 #[inline(always)]

@@ -344,6 +344,11 @@ impl Pvr {
         irq
     }
 
+    /// Whether `ta` could raise an interrupt for this 32-byte burst.
+    pub(crate) fn ta_may_raise(&self, addr: u32, burst: &[u8]) -> bool {
+        addr & 0x800000 != 0 || self.ta.may_end_list(burst)
+    }
+
     /// TA FIFO (bit 23 clear) or YUV converter (bit 23 set). Partial transfers
     /// are retained so DMA, store queues and CPU writes share the same parser.
     pub(crate) fn ta(&mut self, addr: u32, data: &[u8], vram: &mut [u8]) -> u32 {

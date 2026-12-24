@@ -33,6 +33,9 @@ pub(crate) enum Fault {
     SlotIllegal = 0x1a0,
     Disabled = 0x800,
     SlotDisabled = 0x820,
+    // Not a guest exception. The access needs the devices' clock, which is
+    // behind the CPU's. It had no effect and is to be repeated.
+    Clock = 0xffff_fffd,
     FatalReturnSlot = 0xffff_fffe,
     Unsupported = 0xffff_ffff,
 }

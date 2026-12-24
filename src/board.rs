@@ -7,6 +7,7 @@
 //! flashrom/flashrom.{h,cpp}, including corresponding register declarations.
 //! storeq.cpp and flashrom.{h,cpp} carry Flycast GPL-2.0-or-later notices.
 
+mod ahead;
 mod cache;
 #[cfg(test)]
 mod differential;
@@ -52,10 +53,12 @@ pub(crate) struct Board {
     pub(crate) maple: crate::maple::Maple,
     maple_delay: u32,
     maple_wait: bool,
+    // The CPU has passed deadlines that the devices have not.
+    ahead: bool,
 }
 
 crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
- skip {boot,fetch_line}
+ skip {boot,fetch_line,ahead}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
 
@@ -89,6 +92,7 @@ impl Board {
             maple: crate::maple::Maple::default(),
             maple_delay: 0,
             maple_wait: false,
+            ahead: false,
         }
     }
 
@@ -345,6 +349,7 @@ impl Board {
         } else {
             self.mmu.translate(addr, size, access)?
         };
+        self.sync(mapped.0, None)?;
         Ok(self.read_mapped(addr, size, access, mapped))
     }
     fn read_mapped(
@@ -365,6 +370,7 @@ impl Board {
     }
     fn write(&mut self, addr: u32, size: usize, value: u32) -> Result<(), Fault> {
         let mapped = self.map_data(addr, size, Access::Write)?;
+        self.sync(mapped.0, Some(value))?;
         self.write_mapped(addr, size, value, mapped)
     }
     fn write_mapped(
@@ -500,6 +506,7 @@ impl Board {
                     self.mmu.read(0x3c)
                 };
                 let dst = ((qacr & 0x1c) << 24) | (addr & 0x03ff_ffe0);
+                self.sync_burst(dst, (addr & 32) as usize)?;
                 if matches!(dst >> 24, 0x10 | 0x12) {
                     let i = (addr & 32) as usize;
                     self.holly
@@ -514,8 +521,7 @@ impl Board {
             }
             return self.cache(0x0083, addr);
         }
-        self.prefetch(addr);
-        Ok(())
+        self.prefetch(addr)
     }
 
     #[inline(always)]
@@ -570,6 +576,7 @@ impl Bus for Board {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::BusReads, 1);
         let (phys, policy) = self.map_data(addr, 4, Access::Read)?;
+        self.sync(phys, None)?;
         let lo = self.read_mapped(addr, 4, Access::Read, (phys, policy));
         let hi = self.read_mapped(
             addr.wrapping_add(4),
@@ -583,6 +590,8 @@ impl Bus for Board {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::BusWrites, 1);
         let (phys, policy) = self.map_data(addr, 4, Access::Write)?;
+        self.sync(phys, Some(value as u32))?;
+        self.sync(phys.wrapping_add(4), Some((value >> 32) as u32))?;
         self.write_mapped(addr, 4, value as u32, (phys, policy))?;
         self.write_mapped(
             addr.wrapping_add(4),
@@ -663,6 +672,7 @@ impl Bus for Board {
             0x38 if op == 0x38 => self.mmu.ldtlb()?,
             0x83 if addr >> 26 == 0x38 => {
                 let (dst, _) = self.mmu.translate(addr & !31, 4, Access::Flush)?;
+                self.sync_burst(dst, (addr & 32) as usize)?;
                 if matches!(dst >> 24, 0x10 | 0x12) {
                     let i = (addr & 32) as usize;
                     self.holly
@@ -674,7 +684,7 @@ impl Bus for Board {
                     self.store(dst + offset, 4, word);
                 }
             }
-            0x83 => self.prefetch(addr),
+            0x83 => self.prefetch(addr)?,
             0x93 | 0xa3 | 0xb3 => self.maintain(op as u8, addr)?,
             _ => return Err(Fault::Illegal),
         }

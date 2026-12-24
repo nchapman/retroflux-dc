@@ -73,6 +73,11 @@ impl Board {
         crate::profile::add(crate::profile::Counter::BiosTraps, 1);
         self.with_bios(|bios, bus| bios.trap(cpu, bus))
     }
+    pub(super) fn cycles_to_bios(&self) -> u32 {
+        self.firmware
+            .as_ref()
+            .map_or(u32::MAX, |fw| fw.bios.cycles_to_dma())
+    }
     pub(crate) fn clock_bios(&mut self, cycles: u32) -> Result<(), Fault> {
         if self.firmware.is_none() {
             return Ok(());

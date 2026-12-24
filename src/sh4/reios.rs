@@ -66,6 +66,10 @@ impl Reios {
         Ok(())
     }
 
+    pub(crate) fn cycles_to_dma(&self) -> u32 {
+        self.gd.cycles_to_dma()
+    }
+
     /// Clock the regular DMA command independently of guest server polling.
     pub(crate) fn advance(&mut self, cycles: u32, bus: &mut impl GdBus) -> Result<(), Fault> {
         self.gd.advance(cycles, bus)

@@ -24,8 +24,6 @@ pub struct Dreamcast {
         allow(dead_code, reason = "profile builds step via step_decoded")
     )]
     blocks: crate::sh4::BlockCache,
-    poll_period: u32,
-    poll_epoch: u32,
     poll_cooldown: u8,
 }
 
@@ -76,8 +74,6 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
-            poll_period: 0,
-            poll_epoch: 0,
             poll_cooldown: 0,
         }
     }
@@ -108,8 +104,6 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
-            poll_period: 0,
-            poll_epoch: 0,
             poll_cooldown: 0,
         })
     }
@@ -157,22 +151,36 @@ impl Dreamcast {
             .requested
             .checked_add(u64::from(cycles))
             .ok_or("guest clock exhausted")?;
+        let mut quiet = self.board.quiet_slices(SLICE as u32);
         while self.ticks < self.requested {
-            // Nothing observes the clock between device deadlines. Keep
-            // issue costs local for at most one slice, including the final
+            // Nothing observes the clock between device deadlines, nor at
+            // those where devices only count down. Keep issue costs local
+            // until the next one that matters, including the final
             // instruction's overshoot, and publish on faults as well.
-            let deadline = self.next_slice.min(self.requested);
+            let horizon = self
+                .next_slice
+                .saturating_add(u64::from(quiet) * SLICE)
+                .min(self.requested);
             let mut elapsed = 0u32;
-            let budget = deadline.saturating_sub(self.ticks) as u32;
+            #[cfg_attr(feature = "profile", allow(unused_mut))]
+            let mut budget = horizon.saturating_sub(self.ticks) as u32;
             #[cfg(not(feature = "profile"))]
             if !self.cpu.sleeping && budget > 0 {
-                match self.blocks.run(&mut self.cpu, &mut self.board, budget) {
+                self.board.set_ahead(quiet > 0);
+                let run = self.blocks.run(&mut self.cpu, &mut self.board, budget);
+                self.board.set_ahead(false);
+                match run {
                     Ok(cost) => elapsed = cost,
                     Err((fault, consumed)) => {
                         let pc = self.cpu.pc;
                         self.ticks += u64::from(consumed);
+                        self.catch_up(quiet)?;
                         return Err(format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks));
                     }
+                }
+                if !self.cpu.sleeping {
+                    // It stopped short if an instruction needs the clock.
+                    budget = elapsed;
                 }
             }
             while elapsed < budget {
@@ -198,6 +206,8 @@ impl Dreamcast {
                 .ticks
                 .checked_add(u64::from(elapsed))
                 .ok_or("guest clock exhausted")?;
+            self.catch_up(quiet)?;
+            quiet = 0;
             if self.ticks >= self.next_slice {
                 // SPG_LOAD, SPG_CONTROL and the pixel divider can restart
                 // the field mid-step. Observe the final mode of each slice.
@@ -209,7 +219,9 @@ impl Dreamcast {
                     .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
                 let pc_before_irq = self.cpu.pc;
                 self.cpu.poll_interrupt(&mut self.board);
-                let irq_taken = self.cpu.pc != pc_before_irq;
+                if self.cpu.pc != pc_before_irq || self.board.drive_dma_active() {
+                    self.poll_cooldown = 0;
+                }
                 let deadline = self.next_slice;
                 self.next_slice = self
                     .next_slice
@@ -219,40 +231,22 @@ impl Dreamcast {
                     self.requested = deadline;
                     return Ok(());
                 }
-                let epoch = self.board.global_code_epoch();
-                if irq_taken || epoch != self.poll_epoch || self.board.drive_dma_active() {
-                    self.poll_period = 0;
-                    self.poll_cooldown = 0;
-                }
+                quiet = self.board.quiet_slices(SLICE as u32);
                 // No proof survives a device update or an interrupt. Recheck
-                // from the new CPU and cache state for this slice alone.
+                // from the new CPU and cache state for this stretch alone.
                 let left = self
-                    .requested
-                    .min(self.next_slice)
+                    .next_slice
+                    .saturating_add(u64::from(quiet) * SLICE)
+                    .min(self.requested)
                     .saturating_sub(self.ticks);
                 if left >= SLICE / 2 {
-                    if self.poll_period > 0 && !self.cpu.sleeping {
-                        let d = u64::from(self.poll_period);
-                        let turns = (left - 1) / d;
-                        #[cfg(feature = "profile")]
-                        {
-                            use crate::profile::{Counter, add};
-                            add(Counter::PollTurns, turns);
-                            add(Counter::PollCycles, turns * d);
-                        }
-                        self.ticks += turns * d;
-                    } else if self.poll_cooldown > 0 {
+                    if self.poll_cooldown > 0 {
                         self.poll_cooldown -= 1;
                     } else {
-                        let (skipped, period) =
-                            self.board.fold_poll_with_period(&mut self.cpu, left);
+                        let skipped = self.board.fold_poll(&mut self.cpu, left);
                         self.ticks += skipped;
-                        if period > 0 {
-                            self.poll_period = period;
-                            self.poll_epoch = epoch;
-                        } else if skipped == 0 {
-                            self.poll_cooldown = 15;
-                            self.poll_epoch = epoch;
+                        if skipped == 0 {
+                            self.poll_cooldown = 1;
                         }
                     }
                 }
@@ -262,6 +256,19 @@ impl Dreamcast {
             return Err("SPG did not complete a field before the audio deadline".into());
         }
         Ok(())
+    }
+
+    /// Bring the devices up to the CPU, over at most `quiet` slices.
+    fn catch_up(&mut self, quiet: u32) -> Result<(), String> {
+        if quiet == 0 || self.ticks < self.next_slice {
+            return Ok(());
+        }
+        let passed = (self.ticks - self.next_slice) / SLICE + 1;
+        let cycles = passed.min(u64::from(quiet)) * SLICE;
+        self.next_slice += cycles;
+        self.board
+            .advance_quiet(cycles as u32)
+            .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))
     }
 
     /// Power-cycle with the same RAM program and persisted A1 image.

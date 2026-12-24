@@ -352,6 +352,13 @@ impl Server {
         Ok(())
     }
 
+    pub(super) fn cycles_to_dma(&self) -> u32 {
+        match self.deadline {
+            0 => u32::MAX,
+            deadline => deadline,
+        }
+    }
+
     pub(super) fn advance(&mut self, mut cycles: u32, bus: &mut impl GdBus) -> Result<(), Fault> {
         while self.deadline != 0 && cycles >= self.deadline {
             cycles -= self.deadline;
