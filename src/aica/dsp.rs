@@ -1,6 +1,7 @@
 //! AICA programmable effects. All indices into the register image count halfwords.
 
 use crate::snapshot::{Field, record};
+use crate::sound::WaveRam;
 
 #[derive(Clone)]
 pub(super) struct Effects {
@@ -193,6 +194,30 @@ impl Field for Program {
 }
 
 impl Effects {
+    /// Copy everything but the decoded program, which is then decoded again.
+    pub(super) fn copy_state(&mut self, from: &Self) {
+        let Self {
+            inputs,
+            temp,
+            memory,
+            reads,
+            cursor,
+            base,
+            length,
+            populated,
+            program: _,
+        } = from;
+        self.inputs = *inputs;
+        self.temp = *temp;
+        self.memory = *memory;
+        self.reads = *reads;
+        self.cursor = *cursor;
+        self.base = *base;
+        self.length = *length;
+        self.populated = *populated;
+        self.forget_program();
+    }
+
     pub(super) fn valid_state(&self, regs: &[u16]) -> bool {
         let control = regs[0x2804 / 2];
         // Before the first ring write the length is 32768. Reprogramming
@@ -257,7 +282,7 @@ impl Effects {
         }
     }
 
-    pub(super) fn step(&mut self, regs: &mut [u16], wave: &mut [u8]) {
+    pub(super) fn step(&mut self, regs: &mut [u16], wave: &mut impl WaveRam) {
         if self.populated == 0 {
             return;
         }
@@ -321,7 +346,7 @@ impl Effects {
                         expand(u16::from_le_bytes([wave[byte], wave[byte + 1]]));
                 }
                 if step.stores & Step::WRITE != 0 {
-                    wave[byte..byte + 2].copy_from_slice(&compress(result).to_le_bytes());
+                    wave.store(byte, compress(result).to_le_bytes());
                 }
             }
             if step.stores & Step::ADDRESS != 0 {

@@ -115,7 +115,7 @@ impl Board {
 
     pub(crate) fn begin_field(&mut self) {
         self.pvr.begin_field();
-        self.sound.begin_field();
+        self.sound.begin_field(self.pvr.cycles_to_field_end());
     }
 
     pub(crate) fn end_field(&mut self) {
@@ -134,10 +134,8 @@ impl Board {
 
     pub(super) fn update_sound_irq(&mut self) {
         let external = self.holly.reg(0x6904) & !2;
-        self.holly.set(
-            0x6904,
-            external | (u32::from(self.sound.settle().irq()) << 1),
-        );
+        self.holly
+            .set(0x6904, external | (u32::from(self.sound.irq()) << 1));
     }
 
     fn update_drive_irq(&mut self) {

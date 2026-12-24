@@ -7,6 +7,7 @@ mod tests;
 mod voice;
 
 use crate::snapshot::{Field, invalid, record};
+use crate::sound::WaveRam;
 use dsp::Effects;
 use retroflux_dsp::{StereoQueue, floor_pcm};
 use voice::{Voice, gain, send};
@@ -81,6 +82,51 @@ impl Default for Aica {
 }
 
 impl Aica {
+    /// Copy everything but the audio waiting to be drained. This names every
+    /// field so that a new one cannot be forgotten.
+    pub(crate) fn copy_state(&mut self, from: &Self) {
+        let Self {
+            regs,
+            voices,
+            effects,
+            remaining,
+            fiq_latched,
+            level,
+            reset_control,
+            reset,
+            transferring,
+            output: _,
+        } = from;
+        self.regs.copy_from_slice(regs);
+        self.voices.copy_from_slice(voices);
+        self.effects.copy_state(effects);
+        self.remaining = *remaining;
+        self.fiq_latched = *fiq_latched;
+        self.level = *level;
+        self.reset_control = *reset_control;
+        self.reset = *reset;
+        self.transferring = *transferring;
+    }
+
+    /// Audio frames waiting to be drained.
+    pub(crate) fn queued(&self) -> usize {
+        self.output.len()
+    }
+
+    /// Frames that can still be queued without losing the oldest.
+    pub(crate) fn queue_room(&self) -> usize {
+        AUDIO_CAPACITY - self.output.len()
+    }
+
+    /// Drop all but the `count` oldest frames.
+    pub(crate) fn keep_queued(&mut self, count: usize) {
+        let kept: Vec<_> = self.output.iter().take(count).copied().collect();
+        self.output.clear();
+        for frame in kept {
+            self.output.push_latest(frame);
+        }
+    }
+
     fn valid_state(&self) -> bool {
         // DMA is synchronous. A snapshot cannot be taken inside a transfer.
         !self.transferring
@@ -164,7 +210,13 @@ impl Aica {
         }
     }
 
-    pub(crate) fn arm_write(&mut self, addr: u32, size: usize, value: u32, wave: &mut [u8]) {
+    pub(crate) fn arm_write(
+        &mut self,
+        addr: u32,
+        size: usize,
+        value: u32,
+        wave: &mut impl WaveRam,
+    ) {
         match addr & 0x7fff {
             0x2d00 => (),
             0x2d04 => {
@@ -178,11 +230,18 @@ impl Aica {
     }
 
     /// A key scan reads wave RAM immediately; internal DMA can also write it.
-    pub(crate) fn write(&mut self, addr: u32, size: usize, value: u32, wave: &mut [u8]) {
+    pub(crate) fn write(&mut self, addr: u32, size: usize, value: u32, wave: &mut impl WaveRam) {
         self.write_internal(addr, size, value, wave, true);
     }
 
-    fn write_internal(&mut self, addr: u32, size: usize, value: u32, wave: &mut [u8], main: bool) {
+    fn write_internal(
+        &mut self,
+        addr: u32,
+        size: usize,
+        value: u32,
+        wave: &mut impl WaveRam,
+        main: bool,
+    ) {
         check_wave(wave);
         let a = addr as usize & 0x7fff;
         let index = a / 2;
@@ -249,7 +308,7 @@ impl Aica {
 
     // The internal bus transfers one low halfword per longword. Pin the
     // descriptor before starting, even when the destination overlaps it.
-    fn transfer(&mut self, wave: &mut [u8]) {
+    fn transfer(&mut self, wave: &mut impl WaveRam) {
         self.transferring = true;
         let command = self.regs[DMA];
         let port = self.regs[DMA - 2];
@@ -261,7 +320,7 @@ impl Aica {
             let reg = u32::from(port & 0x7ffc) + offset as u32;
             if command & 0x8000 != 0 {
                 let word = if clear { 0 } else { self.read(reg, 4) };
-                wave[a..a + 4].copy_from_slice(&word.to_le_bytes());
+                wave.store(a, word.to_le_bytes());
             } else {
                 let word = if clear {
                     0
@@ -300,14 +359,14 @@ impl Aica {
 
     /// Advance whole 44.1 kHz ticks without external audio input.
     #[cfg(test)]
-    pub(crate) fn advance(&mut self, samples: usize, wave: &mut [u8]) {
+    pub(crate) fn advance(&mut self, samples: usize, wave: &mut impl WaveRam) {
         for _ in 0..samples {
             self.sample([0; 2], wave);
         }
     }
 
     /// Run after the ARM budget for one tick. External input is stereo CD-DA.
-    pub(crate) fn sample(&mut self, external: [i16; 2], wave: &mut [u8]) {
+    pub(crate) fn sample(&mut self, external: [i16; 2], wave: &mut impl WaveRam) {
         check_wave(wave);
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::AicaMixes, 1);
