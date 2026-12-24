@@ -28,6 +28,17 @@ struct Output {
 
 type Job = Box<dyn FnOnce() -> Output + Send>;
 
+/// Metal leaves objects to the caller's autorelease pool, which a thread
+/// without one empties only when it exits.
+#[cfg(target_vendor = "apple")]
+fn run(job: Job) -> Output {
+    objc2::rc::autoreleasepool(|_| job())
+}
+#[cfg(not(target_vendor = "apple"))]
+fn run(job: Job) -> Output {
+    job()
+}
+
 /// A thread that outlives its renders, since starting one takes a noticeable
 /// part of the time that the CPU thread may have to wait.
 struct Worker {
@@ -45,7 +56,7 @@ impl Worker {
             .spawn(move || {
                 // A panic ends the thread, and `finish` finds out why.
                 while let Ok(job) = theirs.recv() {
-                    if done.send(job()).is_err() {
+                    if done.send(run(job)).is_err() {
                         break;
                     }
                 }
@@ -171,6 +182,84 @@ fn failed_render_does_not_leave_an_unrestorable_timer() {
     assert!(p.queue.worker.is_none());
     assert!(!p.queue.enabled);
     assert_eq!(p.remaining, None);
+}
+
+#[test]
+fn a_render_thread_serves_every_field_and_is_replaced_after_a_panic() {
+    let mut p = Pvr::default();
+    let mut vram = Vram::default();
+    for (addr, value) in [
+        (0x13c, 1),
+        (0x68, 63 << 16),
+        (0x6c, 31 << 16),
+        (0x48, 1),
+        (0x4c, 16),
+        (0x60, 0x10000),
+    ] {
+        p.write(addr, value, &mut vram);
+    }
+    // One picture in each color, then what the guest finds in memory.
+    let mut draw = |p: &mut Pvr, green: bool, end_early: bool| {
+        let mut pass = Pass::default();
+        let mut t = Triangle::default();
+        t.m.isp = 7 << 29;
+        t.m.tsp[0] = 1 << 29;
+        for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (128., 0.), (0., 128.)]) {
+            (v.x, v.y, v.z) = (x, y, 1.);
+            v.attr[0].color = [0., f32::from(u8::from(green)), 0., 1.];
+        }
+        pass.triangles = vec![t];
+        p.begin_field();
+        p.submit(&mut vram, vec![pass]);
+        let thread = p.queue.worker.as_ref().unwrap().thread.as_ref().unwrap();
+        let id = thread.thread().id();
+        if end_early {
+            p.end_field(&mut vram);
+        }
+        p.complete_render(&mut vram);
+        p.end_field(&mut vram);
+        (id, [vram[0x20000], vram[0x20001]])
+    };
+    let first = draw(&mut p, true, false);
+    assert_eq!(first.1, [0xe0, 7]);
+    assert_eq!(draw(&mut p, false, true), (first.0, [0, 0]));
+    assert_eq!(draw(&mut p, true, true), first);
+
+    // Found out when the guest's timer expires rather than by waiting.
+    p.begin_field();
+    p.break_render();
+    let broken = p.queue.worker.as_ref().unwrap().thread.as_ref().unwrap();
+    while !broken.is_finished() {
+        thread::yield_now();
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        p.complete_render(&mut Vram::default());
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"render failed")
+    );
+    p.end_field(&mut Vram::default());
+    let second = draw(&mut p, false, false);
+    assert_eq!(second.1, [0, 0]);
+    assert_ne!(second.0, first.0);
+}
+
+#[test]
+fn dropping_a_machine_waits_for_its_render() {
+    let (started, rendering) = channel();
+    let (done, rendered) = channel();
+    let mut p = Pvr::default();
+    p.queue.worker = Some(Worker::spawn().unwrap());
+    p.queue.start(Box::new(move || {
+        started.send(()).unwrap();
+        thread::sleep(std::time::Duration::from_millis(20));
+        done.send(()).unwrap();
+        panic!("nobody is left to see this")
+    }));
+    rendering.recv().unwrap();
+    drop(p);
+    assert!(rendered.try_recv().is_ok());
 }
 
 #[cfg(test)]

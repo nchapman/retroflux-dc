@@ -896,6 +896,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "chd",
+ "objc2",
  "pollster",
  "retroflux-compare",
  "retroflux-core",
