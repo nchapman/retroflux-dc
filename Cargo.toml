@@ -15,12 +15,14 @@ retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev =
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "GPL-2.0-only"
 publish = false
 
 [package]
 name = "retroflux-dc"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lib]
