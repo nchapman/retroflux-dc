@@ -435,6 +435,7 @@ fn writeback_keeps_decoded_code_until_instruction_bytes_change() {
     let mut b = Board::default();
     b.write32(0xac00_0000, 0x0009).unwrap();
     b.write32(CCN + 0x1c, 0x105).unwrap();
+    assert_eq!(b.fetch(RAM), Ok(9));
     assert_eq!(b.fetch_ram_word(RAM), Some(9));
     let epoch = b.global_code_epoch();
     // Flush a whole operand line containing both code and changing data.

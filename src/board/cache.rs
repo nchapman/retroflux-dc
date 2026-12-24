@@ -210,11 +210,12 @@ impl Board {
             let line = self.caches.index(ccr, addr, 8, Access::Fetch)?;
             // Decoding must not change guest state. Only a retired fetch or a
             // threaded I-cache touch may bring a missing line into the cache.
-            let word = if self.caches.hit(line, phys) {
-                self.caches.read(line, phys, 2) as u16
-            } else {
-                self.ram_opcode(phys)
-            };
+            let word = self.ram_opcode(phys);
+            // An incoherent line can be refilled without any RAM write to
+            // drop the block. Leave its code to single steps.
+            if self.caches.hit(line, phys) && self.caches.read(line, phys, 2) as u16 != word {
+                return None;
+            }
             self.mark_code_word(phys);
             return Some(word);
         }

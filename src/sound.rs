@@ -3,12 +3,14 @@
 //! derived from Reicast (GPL v2). See core/hw/aica/{aica,aica_if}.cpp,
 //! core/hw/arm7/{arm7.cpp,arm_mem.h} and docs/arm7.md for notices.
 
+mod deferred;
 #[cfg(test)]
 mod tests;
 
 use crate::aica::Aica;
 use crate::arm7::{Arm7, Bus};
 use crate::snapshot::{invalid, record};
+pub(crate) use deferred::Deferred;
 
 // Flycast schedules a fixed AICA_TICK, not a fractional 200 MHz / 44.1 kHz.
 const SAMPLE_CLOCKS: u32 = 4535;
@@ -68,10 +70,12 @@ impl Sound {
         self.aica.irq()
     }
 
+    #[cfg(test)]
     pub(crate) fn cycles_to_sample(&self) -> u32 {
         SAMPLE_CLOCKS - self.phase
     }
 
+    #[cfg(test)]
     pub(crate) fn advance_scheduled(
         &mut self,
         cycles: u32,
@@ -85,10 +89,12 @@ impl Sound {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn advance(&mut self, cycles: u32, external: impl FnMut() -> [i16; 2]) {
         self.advance_mode::<true>(cycles, external);
     }
 
+    #[cfg(test)]
     fn advance_mode<const BLOCK: bool>(
         &mut self,
         cycles: u32,
@@ -97,11 +103,15 @@ impl Sound {
         let total = u64::from(self.phase) + u64::from(cycles);
         self.phase = (total % u64::from(SAMPLE_CLOCKS)) as u32;
         for _ in 0..total / u64::from(SAMPLE_CLOCKS) {
-            if !self.aica.arm_reset() {
-                self.run_arm::<BLOCK>();
-            }
-            self.aica.sample(external(), &mut self.wave);
+            self.tick::<BLOCK>(external());
         }
+    }
+
+    fn tick<const BLOCK: bool>(&mut self, external: [i16; 2]) {
+        if !self.aica.arm_reset() {
+            self.run_arm::<BLOCK>();
+        }
+        self.aica.sample(external, &mut self.wave);
     }
 
     fn run_arm<const BLOCK: bool>(&mut self) {
