@@ -16,6 +16,8 @@ const BATCH: usize = 4;
 const SPINS: usize = 4000;
 // Ticks between marks. Going back repeats half as many on average.
 const STRIDE: u32 = 32;
+// Stores that a job may have to take back. Far more than real programs make.
+const JOURNAL: usize = 1 << 16;
 const SILENCE: [i16; 2] = [0; 2];
 
 /// Run the `inputs`, then up to `Shared::limit` silent ticks ahead.
@@ -54,8 +56,8 @@ impl Job {
             self.ran += 1;
             let now = self.sound.irq();
             shared.publish(self.ran, now, now != line);
-            if now != line {
-                // One change is all that `progress` can describe.
+            // One change is all that `progress` can describe.
+            if now != line || self.sound.wave.stores() > JOURNAL {
                 break;
             }
         }
@@ -251,6 +253,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         // An export may be unloaded as soon as the machine is destroyed.
         if let Some(thread) = self.thread.take() {
+            self.shared.limit.store(0, Ordering::Relaxed);
             // A running job overwrites this with `Done`; close again then.
             while !thread.is_finished() {
                 let mut slot = self.shared.lock();
@@ -287,6 +290,9 @@ pub(crate) struct Deferred {
     ahead: Option<Ahead>,
     /// Ticks until the field is expected to end.
     left: u32,
+    /// Ticks to follow before running ahead again. Marking, going back and
+    /// waking the worker cost more than they save when the CPU soon returns.
+    wary: u32,
     // Allocations to use again.
     spare: Vec<[i16; 2]>,
     marks: Vec<Mark>,
@@ -328,6 +334,7 @@ impl Deferred {
             pending: Vec::new(),
             ahead: None,
             left: 0,
+            wary: 0,
             spare: Vec::new(),
             marks: Vec::new(),
             enabled: false,
@@ -344,6 +351,7 @@ impl Deferred {
     /// `cycles` is when the field should end. A wrong guess costs only time.
     pub(crate) fn begin_field(&mut self, cycles: u32) {
         self.left = (self.phase + cycles) / SAMPLE_CLOCKS;
+        self.wary = 0;
         // Work counters belong to the stepping thread.
         self.enabled = !cfg!(feature = "profile");
     }
@@ -402,7 +410,11 @@ impl Deferred {
     fn catch_up(&mut self) -> Result<(), Failed> {
         if self.sound.is_none() {
             let worker = self.worker.as_ref().expect("sound worker");
-            let elapsed = self.ahead.take().map_or(0, |ahead| ahead.elapsed);
+            let ahead = self.ahead.take();
+            let elapsed = ahead.map_or(0, |ahead| ahead.elapsed);
+            if ahead.is_some() && elapsed < STRIDE {
+                self.wary = STRIDE;
+            }
             worker.shared.limit.store(elapsed, Ordering::Relaxed);
             let mut polls = 0;
             let mut job = loop {
@@ -447,6 +459,7 @@ impl Deferred {
         while self.phase >= SAMPLE_CLOCKS {
             self.phase -= SAMPLE_CLOCKS;
             self.left = self.left.saturating_sub(1);
+            self.wary = self.wary.saturating_sub(1);
             let input = external();
             match &mut self.ahead {
                 Some(ahead) if input == SILENCE && ahead.elapsed < ahead.limit => {
@@ -468,7 +481,10 @@ impl Deferred {
 
     /// Whether the worker could run ahead if given the backlog now.
     fn can_lead(&self) -> bool {
-        self.left > 0 && !self.pending.is_empty() && self.pending.iter().all(|i| *i == SILENCE)
+        self.left > 0
+            && self.wary == 0
+            && !self.pending.is_empty()
+            && self.pending.iter().all(|i| *i == SILENCE)
     }
 
     fn hand_off(&mut self) {
@@ -485,7 +501,22 @@ impl Deferred {
             }
             self.accept(job);
         }
-        let lead = self.can_lead();
+        let mut limit = 0;
+        if self.can_lead() {
+            // Marks cannot bring back audio that the queue had to drop.
+            let room = self
+                .sound
+                .as_ref()
+                .map_or(0, |sound| sound.aica.queue_room())
+                .saturating_sub(self.pending.len());
+            limit = self.left.min(room as u32);
+            if limit == 0 {
+                self.wary = STRIDE;
+                if self.pending.len() < BATCH {
+                    return;
+                }
+            }
+        }
         if self.worker.is_none() {
             self.worker = Worker::spawn().ok();
         }
@@ -495,15 +526,12 @@ impl Deferred {
             return;
         };
         let mut sound = self.sound.take().expect("sound at home");
-        let mut limit = 0;
-        if lead {
+        if limit > 0 {
             // Finish the backlog here. Then the interrupt line is known, and
             // polling it does not take the job back before it has started.
             for input in self.pending.drain(..) {
                 sound.tick::<true>(input);
             }
-            // Marks cannot bring back audio that the queue had to drop.
-            limit = self.left.min(sound.aica.queue_room() as u32);
         }
         self.ahead = (limit > 0).then(|| Ahead {
             elapsed: 0,
@@ -583,20 +611,26 @@ mod tests {
         assert!(lagging.worker.is_some() || cfg!(feature = "profile"));
     }
 
-    /// Counts at 0x100 and raises the main CPU's interrupt now and then.
+    /// Counts at 0x100, and now and then raises the main CPU's interrupt and
+    /// copies sound registers to 0x3000 by DMA.
     fn signalling() -> Sound {
-        // LDR R1,[PC,#24]; MOV R0,#0; MOV R2,#32; loop: ADD R0,R0,#1;
-        // STR R0,[R2,#0xe0]; ANDS R3,R0,#0xff0; STREQ R2,[R1]; B loop
+        // LDR R1,[PC,#32]; MOV R0,#0; MOV R2,#32; LDR R5,[PC,#24];
+        // loop: ADD R0,R0,#1;
+        // STR R0,[R2,#0xe0]; ANDS R3,R0,#0xff0; STREQ R2,[R1];
+        // STREQ R5,[R1,#-0x2c]; B loop
         let program = [
-            0xe59f_1018_u32,
+            0xe59f_1020_u32,
             0xe3a0_0000,
             0xe3a0_2020,
+            0xe59f_5018,
             0xe280_0001,
             0xe582_00e0,
             0xe210_3eff,
             0x0581_2000,
-            0xeaff_fffa,
+            0x0501_502c,
+            0xeaff_fff9,
             0x0080_28b8,
+            0x8041,
         ];
         let mut sound = Sound::default();
         for (dst, op) in sound.wave.as_chunks_mut::<4>().0.iter_mut().zip(program) {
@@ -607,6 +641,8 @@ mod tests {
         for (reg, value) in [
             (0x28b4, 32),
             (0x2890, 0x700),
+            (0x2884, 0x3000),
+            (0x2888, 0x2800),
             (0x2800, 15),
             (0x2804, 8),
             (4, 0x1000),
@@ -648,8 +684,8 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        let (mut rises, mut rewinds) = (0, 0);
-        for field in 0..40 {
+        let (mut rises, mut rewinds, mut watch) = (0, 0, 0);
+        for field in 0..80 {
             // Expect the end too early, too late or not at all.
             let slices = 7000 + random() % 1000;
             lagging.begin_field([slices * 448, 0, 20_000 * 448, 90 * 448][field % 4]);
@@ -668,6 +704,10 @@ mod tests {
                 }
                 if random() % 256 == 0 {
                     wait_for_worker(&lagging);
+                }
+                if watch > 0 {
+                    watch -= 1;
+                    assert_eq!(lagging.settle().read(0x2814, 4), direct.read(0x2814, 4));
                 }
                 let action = random() % 4000;
                 if action < 7 && slice % 4 != 0 {
@@ -688,20 +728,60 @@ mod tests {
                         lagging.settle().wave[at] = slice as u8;
                     }
                     5 => assert_eq!(lagging.settle().wave[..], direct.wave[..]),
-                    6 => assert_eq!(lagging.settle().read(0x2814, 4), direct.read(0x2814, 4)),
+                    6 => {
+                        for reg in (0..0x8000).step_by(4) {
+                            assert_eq!(lagging.settle().read(reg, 4), direct.read(reg, 4));
+                        }
+                    }
+                    7..10 => {
+                        let (reg, value) = match random() % 6 {
+                            0 => (0, 0x8200 | (random() & 0x4000)),
+                            1 => (0x3000, random() & 0xffff),
+                            2 => (0x3404, random() & 0xffff),
+                            3 => (0x2c00, 1),
+                            _ => (0x2c00, 0),
+                        };
+                        direct.write(reg, 4, value);
+                        lagging.settle().write(reg, 4, value);
+                    }
+                    // Look at every tick for a while.
+                    10 => watch = 300,
                     _ => (),
                 }
             }
             lagging.end_field();
             assert!(bytes(&lagging) == bytes(&direct), "field {field}");
-            if field % 3 != 0 {
+            // Now and then let the queue fill up.
+            if field % 10 < 4 {
                 let audio: Vec<_> = direct.drain_audio().collect();
                 assert!(audio.iter().any(|frame| *frame != SILENCE));
                 assert!(lagging.settle().drain_audio().eq(audio));
             }
         }
+        assert!(direct.wave[0x3000..0x3040].iter().any(|&b| b != 0));
         assert!(rises > 50, "{rises}");
         assert!(rewinds > 50 || cfg!(feature = "profile"), "{rewinds}");
+    }
+
+    #[test]
+    fn a_full_queue_or_a_busy_cpu_makes_the_worker_follow() {
+        for full in [false, true] {
+            let mut lagging = Deferred::default();
+            for _ in 0..if full { 5000 } else { 0 } {
+                lagging.advance_scheduled(SAMPLE_CLOCKS, true, || SILENCE);
+            }
+            lagging.begin_field(700 * SAMPLE_CLOCKS);
+            let mut led = 0;
+            for _ in 0..700 {
+                lagging.advance_scheduled(SAMPLE_CLOCKS, true, || SILENCE);
+                led += u32::from(lagging.ahead.is_some());
+                if !full {
+                    lagging.settle();
+                }
+            }
+            lagging.end_field();
+            assert!(led <= 700 / STRIDE + 1, "{led}");
+        }
     }
 
     #[test]
