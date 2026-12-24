@@ -106,6 +106,21 @@ successful TLB translations, peripheral deadlines, sleep, scheduler timing,
 checkpoint continuation or gameplay parity. See [timing](sh4-timing.md) for
 issue-cost scope. The trace alone does not establish candidate agreement.
 
+## Caches
+
+The operand and instruction caches are **not emulated**, as in the pinned
+Flycast, which leaves `STRICT_MODE` undefined. Memory is coherent whatever CCR
+says: an access reaches RAM or the device at once, and `MOVCA.L` stores. A
+program that relies on stale lines behaves differently from hardware. Two
+details differ from Flycast. `OCBI`, `OCBP` and `OCBWB` still check their
+address, as hardware does, where Flycast ignores them. The cache arrays read
+zero and ignore writes, where Flycast keeps what was written to them.
+On-chip RAM mode, its index mode and the store queues are emulated.
+
+States keep the space where lines were saved. Loading one from a version that
+emulated caches writes its dirty operand lines to RAM or VRAM, and drops those
+of device registers.
+
 ## Source and notices
 
 [Flycast 6c97987589022eb883dcdc02c02ed69f1c44d247](https://github.com/flyinghead/flycast/tree/6c97987589022eb883dcdc02c02ed69f1c44d247),

@@ -68,11 +68,6 @@ fn us_modem_identification_repeats_only_in_the_read_only_id_window() {
     }
     assert_eq!(board.read32(0x0060_0400).unwrap(), 0);
     assert_eq!(board.read32(0x0060_0800).unwrap(), 0);
-    // The operand cache fills from longword reads, not four byte reads.
-    board.write32(CCN + 0x1c, 1).unwrap();
-    assert_eq!(board.read8(0x0060_0000).unwrap(), 2);
-    assert_eq!(board.read8(0x0060_0001).unwrap(), 0);
-    assert_eq!(board.read8(0xa060_0001).unwrap(), 2);
 }
 
 #[test]
@@ -148,6 +143,22 @@ fn maple_reply_and_irq_arrive_together_unless_disabled() {
     assert_eq!(b.read32(RAM + 64).unwrap(), 0x03230008);
     assert_eq!(b.read32(SB + 0x6c18).unwrap(), 0);
     assert_eq!(b.interrupt(), Some((6, 0x320)));
+}
+
+#[test]
+fn a_maple_reply_drops_only_the_decoded_code_it_overwrites() {
+    let reply = |code: u32| {
+        let mut b = maple_poll();
+        b.mark_code_word(code);
+        let epoch = b.global_code_epoch();
+        b.write32(SB + 0x6c14, 1).unwrap();
+        b.write32(SB + 0x6c18, 1).unwrap();
+        b.advance(CLOCK);
+        assert_ne!(b.read32(RAM + 64).unwrap(), 0);
+        b.global_code_epoch() != epoch
+    };
+    assert!(reply(RAM + 64));
+    assert!(!reply(RAM + 60));
 }
 
 #[test]
@@ -423,21 +434,87 @@ fn instruction_fetch_matches_bus_across_mapping_and_privilege_changes() {
 }
 
 #[test]
-fn consecutive_fetches_observe_instruction_array_edits_and_eviction() {
-    let mut b = Board::default();
-    b.write32(CCN + 0x1c, 0x100).unwrap();
-    b.write32(0xac00_0000, 0x1234_0009).unwrap();
-    assert_eq!(b.fetch(RAM).unwrap(), 9);
-    b.write32(0xf100_0000, 0xe011_0009).unwrap();
-    assert_eq!(b.fetch(RAM + 2).unwrap(), 0xe011);
-    b.write32(0xf000_0000, 0).unwrap();
-    assert_eq!(b.fetch(RAM + 2).unwrap(), 0x1234);
+fn memory_is_coherent_whatever_the_cache_control_register_says() {
+    let (cached, uncached) = (RAM, RAM | 0x2000_0000);
+    // Off, instructions only, both, write-through, index modes, on-chip RAM.
+    for ccr in [0, 0x100, 0x105, 0x103, 0x8185, 0x125] {
+        let mut b = Board::default();
+        b.write32(CCN + 0x1c, ccr).unwrap();
+        b.refresh_direct_ram();
+        b.write32(cached, 0x1234_0009).unwrap();
+        assert_eq!(b.read32(uncached).unwrap(), 0x1234_0009, "{ccr:x}");
+        assert_eq!(b.fetch(cached).unwrap(), 9, "{ccr:x}");
+        b.write16(uncached + 2, 0xe012).unwrap();
+        assert_eq!(b.fetch(cached + 2).unwrap(), 0xe012, "{ccr:x}");
+        assert_eq!(b.read32(cached).unwrap(), 0xe012_0009, "{ccr:x}");
+        // Neither invalidating a line, nor all of them, loses anything.
+        for op in [0x0083, 0x0093, 0x00a3, 0x00b3] {
+            b.cache(op, cached).unwrap();
+        }
+        b.write32(CCN + 0x1c, ccr | 0x808).unwrap();
+        assert_eq!(b.read32(uncached).unwrap(), 0xe012_0009, "{ccr:x}");
+    }
+}
 
-    // An uncached RAM write alone does not make the I-cache coherent.
-    b.write16(0xac00_0002, 0xe012).unwrap();
-    assert_eq!(b.fetch(RAM + 2).unwrap(), 0x1234);
-    b.fetch(RAM + 0x2000).unwrap();
-    assert_eq!(b.fetch(RAM + 2).unwrap(), 0xe012);
+#[test]
+fn cache_arrays_are_empty_and_ignore_writes() {
+    let mut b = Board::default();
+    b.write32(CCN + 0x1c, 0x105).unwrap();
+    b.write32(RAM, 5).unwrap();
+    for array in [0xf000_0000, 0xf100_0000, 0xf400_0000, 0xf500_0000] {
+        b.write32(array, 0x0c00_0003).unwrap();
+        assert_eq!(b.read32(array).unwrap(), 0, "{array:x}");
+    }
+    assert_eq!(b.read32(RAM).unwrap(), 5);
+}
+
+#[test]
+fn cache_maintenance_still_checks_its_address() {
+    let mut b = Board::default();
+    b.status(0);
+    for op in [0x0093, 0x00a3, 0x00b3] {
+        assert_eq!(b.cache(op, RAM), Err(Fault::Write), "{op:x}");
+    }
+    // A prefetch never faults.
+    assert_eq!(b.cache(0x0083, RAM), Ok(()));
+}
+
+#[test]
+fn restoring_emulated_caches_writes_dirty_lines_to_ram() {
+    const DIRTY: u32 = 3;
+    // Index, tag and where the line belongs in RAM, if it does.
+    let lines = [
+        (0, 0x0c00_0000 | DIRTY, Some(0)),
+        // Bits 5 to 9 come from the index, even in the upper half.
+        (0x121, 0x0cff_fc00 | DIRTY, Some(0xff_fc20)),
+        (2, 0x0f01_0000 | DIRTY, Some(0x01_0040)), // a RAM mirror
+        (3, 0x0c00_0000 | 1, None),                // clean
+        (4, 0x0c00_0000 | 2, None),                // dirty but invalid
+        (5, 0x005f_6800 | DIRTY, None),            // a device
+        (6, 0x0500_0000 | DIRTY, None),            // VRAM, checked below
+        (0x80, 0x0c00_1000 | DIRTY, Some(0x1000)),
+        (512 + 6, 0x0c00_0000 | DIRTY, None), // an instruction line
+    ];
+    for on_chip_ram in [false, true] {
+        let mut b = Board::default();
+        b.write32(CCN + 0x1c, if on_chip_ram { 0x25 } else { 5 })
+            .unwrap();
+        b.ram.fill(0xaa);
+        for (n, &(index, tag, _)) in (1..).zip(&lines) {
+            b.caches[index] = (tag, [n; 32]);
+        }
+        let mut expected = b.ram.clone();
+        for (n, &(index, _, at)) in (1..).zip(&lines) {
+            if let Some(at) = at.filter(|_| !on_chip_ram || index & 128 == 0) {
+                expected[at..at + 32].fill(n);
+            }
+        }
+        b.drain_restored_caches();
+        assert!(b.ram == expected, "on-chip RAM: {on_chip_ram}");
+        assert_eq!(b.read32(0xa500_00dc).unwrap(), 0x0707_0707);
+        assert_eq!(b.read32(0xa500_00e0).unwrap(), 0);
+        assert!(b.caches.iter().all(|line| *line == Default::default()));
+    }
 }
 
 #[test]
@@ -457,86 +534,84 @@ fn consecutive_fetches_recheck_alignment_privilege_and_translation() {
 }
 
 #[test]
-fn writeback_keeps_decoded_code_until_instruction_bytes_change() {
-    let mut b = Board::default();
-    b.write32(0xac00_0000, 0x0009).unwrap();
-    b.write32(CCN + 0x1c, 0x105).unwrap();
-    assert_eq!(b.fetch(RAM), Ok(9));
-    assert_eq!(b.fetch_ram_word(RAM), Some(9));
-    let epoch = b.global_code_epoch();
-    // Flush a whole operand line containing both code and changing data.
-    b.write32(RAM + 24, 0x1234).unwrap();
-    b.cache(0x01b3, RAM).unwrap();
-    assert_eq!(b.read32(0xac00_0018).unwrap(), 0x1234);
-    assert_eq!(b.global_code_epoch(), epoch);
-    b.write16(RAM, 0xe011).unwrap();
-    b.cache(0x01b3, RAM).unwrap();
-    assert_ne!(b.global_code_epoch(), epoch);
-    assert_eq!(b.read16(0xac00_0000).unwrap(), 0xe011);
-    assert_eq!(b.fetch(RAM).unwrap(), 9);
-}
-
-#[test]
-fn writeback_invalidation_and_split_instruction_cache() {
-    let mut b = Board::default();
-    let uncached = 0xac00_0000;
-    b.write32(uncached, 0x0009).unwrap();
-    b.write32(CCN + 0x1c, 0x105).unwrap();
-    assert_eq!(b.fetch(RAM).unwrap(), 9);
-    b.write32(RAM, 0xe011).unwrap();
-    assert_eq!(b.read32(uncached).unwrap(), 9);
-    assert_eq!(b.read32(0xf400_0000).unwrap(), 0x0c00_0003);
-    b.cache(0x01b3, RAM).unwrap();
-    assert_eq!(b.read32(uncached).unwrap(), 0xe011);
-    assert_eq!(b.fetch(RAM).unwrap(), 9);
-    b.write32(CCN + 0x1c, 0x905).unwrap();
-    assert_eq!(b.fetch(RAM).unwrap(), 0xe011);
-    b.write8(RAM, 77).unwrap();
-    b.cache(0x0093, RAM).unwrap();
-    assert_eq!(b.read8(RAM).unwrap(), 0x11);
-    // OCBI discards operand data only. Even an uncached RAM change
-    // remains invisible to an already valid instruction line.
-    b.write16(uncached, 0xe022).unwrap();
-    assert_eq!(b.fetch(RAM).unwrap(), 0xe011);
-    b.write16(RAM, 0xbeef).unwrap();
-    b.cache(0x00a3, RAM).unwrap();
-    assert_eq!(b.read16(uncached).unwrap(), 0xbeef);
-    assert_eq!(b.read32(0xf400_0000).unwrap() & 3, 0);
-}
-
-#[test]
-fn instruction_line_at_ram_mirror_end_retains_all_words_until_invalidation() {
-    let mut b = Board::default();
-    let cached = 0x8fff_ffe0;
-    let uncached = 0xacff_ffe0;
-    b.write32(CCN + 0x1c, 0x8100).unwrap();
-    for i in 0..16 {
-        b.write16(uncached + i * 2, 0xe000 + i as u16).unwrap();
+fn decoded_code_lasts_until_a_write_changes_it() {
+    type Write = fn(&mut Board, u32);
+    // Each writes the same bytes first, then 0x55 to every one of them.
+    let writes: [(&str, u32, [Write; 2]); 6] = [
+        (
+            "8",
+            1,
+            [
+                |b, a| b.write8(a, 0).unwrap(),
+                |b, a| b.write8(a, 0x55).unwrap(),
+            ],
+        ),
+        (
+            "16",
+            2,
+            [
+                |b, a| b.write16(a, 0).unwrap(),
+                |b, a| b.write16(a, 0x5555).unwrap(),
+            ],
+        ),
+        (
+            "32",
+            4,
+            [
+                |b, a| b.write32(a, 0).unwrap(),
+                |b, a| b.write32(a, 0x5555_5555).unwrap(),
+            ],
+        ),
+        (
+            "64",
+            8,
+            [
+                |b, a| b.write64(a, 0).unwrap(),
+                |b, a| b.write64(a, !0 / 3).unwrap(),
+            ],
+        ),
+        (
+            "fast",
+            8,
+            [
+                |b, a| assert!(!b.try_write64(a, 0)),
+                |b, a| {
+                    if !b.try_write64(a, !0 / 3) {
+                        b.write64(a, !0 / 3).unwrap()
+                    }
+                },
+            ],
+        ),
+        (
+            "queue",
+            32,
+            [|b, a| burst(b, a, 0), |b, a| burst(b, a, 0x5555_5555)],
+        ),
+    ];
+    fn burst(b: &mut Board, addr: u32, value: u32) {
+        b.write32(CCN + 0x38, 0xc).unwrap();
+        for i in 0..8 {
+            b.write32(0xe000_0000 + i * 4, value).unwrap();
+        }
+        b.pref_fast(0xe000_0000 | addr & 0xff_ffe0).unwrap();
     }
-    assert_eq!(b.fetch(cached + 30).unwrap(), 0xe00f);
-    for i in 0..16 {
-        b.write16(uncached + i * 2, 9).unwrap();
-        assert_eq!(b.fetch(cached + i * 2).unwrap(), 0xe000 + i as u16);
-        assert_eq!(b.fetch(uncached + i * 2).unwrap(), 9);
+    for (name, size, [same, changed]) in writes {
+        for segment in [0, 0x8000_0000, 0xa000_0000, 0x0100_0000] {
+            let mut b = Board::default();
+            b.write32(CCN + 0x1c, 0x105).unwrap();
+            b.refresh_direct_ram();
+            // The last word that the write covers.
+            let word = RAM + 0x40 + size.max(4) - 4;
+            assert_eq!(b.fetch_ram_word(word), Some(0));
+            let epoch = b.global_code_epoch();
+            let at = ((RAM & 0x1fff_ffff) + 0x40) | segment;
+            same(&mut b, at);
+            changed(&mut b, at + 32);
+            assert_eq!(b.global_code_epoch(), epoch, "{name} {segment:x}");
+            changed(&mut b, at);
+            assert_ne!(b.global_code_epoch(), epoch, "{name} {segment:x}");
+        }
     }
-    b.write32(CCN + 0x1c, 0x8900).unwrap();
-    assert_eq!(b.fetch(cached).unwrap(), 9);
-}
-
-#[test]
-fn eviction_and_prefetch_observe_bus_aliases() {
-    let mut b = Board::default();
-    b.write32(CCN + 0x1c, 5).unwrap();
-    b.write32(RAM, 10).unwrap();
-    b.cache(0x0083, RAM + 0x4000).unwrap();
-    assert_eq!(b.read32(0xac00_0000).unwrap(), 10);
-    b.write32(0xac00_4000, 20).unwrap();
-    assert_eq!(b.read32(RAM + 0x4000).unwrap(), 0);
-    b.write32(CCN + 0x1c, 9).unwrap();
-    assert_eq!(b.read32(RAM + 0x4000).unwrap(), 20);
-    b.write32(RAM + 0x4000, 30).unwrap();
-    assert_eq!(b.read32(0xac00_4000).unwrap(), 30);
-    assert_eq!(b.read32(0xf500_0000).unwrap(), 30);
 }
 
 #[test]
@@ -921,38 +996,37 @@ fn only_accesses_to_the_picture_wait_for_a_completed_render() {
 }
 
 #[test]
-fn operand_lines_are_forgotten_only_when_control_changes_how_they_are_found() {
-    let addr = 0x8c12_3460;
-    let mut cached = Board::default();
-    cached.write32(0xff00_001c, 5).unwrap();
-    cached.write32(addr, 0x1234_5678).unwrap();
-    assert_eq!(cached.try_read32(addr), Some(0x1234_5678));
-    let after = |register: u32, value: u32| {
-        let mut b = cached.clone();
-        // A clone starts without remembered lines.
-        b.refresh_fast_ocache();
-        b.read32(addr).unwrap();
-        assert_eq!(b.try_read32(addr), Some(0x1234_5678));
-        b.write32(register, value).unwrap();
-        let fast = b.try_read32(addr);
-        assert!(fast.is_none() || fast == b.read32(addr).ok());
-        fast.is_some()
-    };
-
-    // PTEH, both store queue targets, and an instruction cache invalidate.
-    for (register, value) in [(0, 0x400), (0x38, 0x10), (0x3c, 0x10), (0x1c, 0x805)] {
-        assert!(after(0xff00_0000 | register, value), "{register:02x}");
+fn ram_is_direct_only_while_privileged_and_untranslated() {
+    let mut b = Board::default();
+    b.refresh_direct_ram();
+    b.write32(RAM, 0x1234_5678).unwrap();
+    for segment in [0, 0x2000_0000, 0x8000_0000, 0xa000_0000] {
+        let addr = 0x0c00_0000 | segment;
+        assert_eq!(b.try_read32(addr), Some(0x1234_5678), "{addr:x}");
+        assert_eq!(b.try_read8(addr + 1), Some(0x56), "{addr:x}");
+        assert_eq!(b.try_read32(addr + 2), None, "{addr:x}");
+        assert_eq!(b.try_read64(addr + 4), None, "{addr:x}");
     }
-    // Translation on, then CCR: off, write-through P1, invalidate, RAM mode
-    // and index mode.
-    for (register, value) in [
-        (0x10, 1),
-        (0x1c, 0),
-        (0x1c, 1),
-        (0x1c, 0xd),
-        (0x1c, 0x25),
-        (0x1c, 0x85),
+    // Other areas, translated or on-chip segments, and other devices.
+    for addr in [
+        0x4c00_0000,
+        0x6c00_0000,
+        0xcc00_0000,
+        0xec00_0000,
+        0x7c00_0000,
+        0x0800_0000,
     ] {
-        assert!(!after(0xff00_0000 | register, value), "{value:02x}");
+        assert_eq!(b.try_read32(addr), None, "{addr:x}");
+        assert!(!b.try_write32(addr, 1), "{addr:x}");
     }
+    // Cache control has no bearing on it.
+    b.write32(CCN + 0x1c, 0x105).unwrap();
+    assert!(b.try_read32(RAM).is_some());
+    b.write32(CCN + 0x10, 1).unwrap();
+    assert!(b.try_read32(RAM).is_none() && !b.try_write32(0xe000_0000, 1));
+    b.write32(CCN + 0x10, 0).unwrap();
+    assert!(b.try_read32(RAM).is_some());
+    b.status(0);
+    assert!(b.try_read32(RAM).is_none() && !b.try_write32(0xe000_0000, 1));
+    assert_eq!(b.read32(RAM), Err(Fault::Read));
 }

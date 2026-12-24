@@ -223,18 +223,16 @@ impl Mmu {
         Ok(self.instruction[index])
     }
 
-    pub(super) fn ccr(&self) -> u32 {
-        self.registers[CCR]
+    pub(super) fn translating(&self) -> bool {
+        self.registers[MMUCR] & 1 != 0
     }
 
-    // Return the address and page cache policy (C and WT). Direct mappings
-    // have no page override, leaving cache selection to CCR and the segment.
     pub(super) fn translate(
         &mut self,
         addr: u32,
         size: usize,
         access: Access,
-    ) -> Result<(u32, u32), Fault> {
+    ) -> Result<u32, Fault> {
         let result = self.resolve(addr, size, access);
         if result.is_err() {
             self.registers[TEA] = addr;
@@ -242,12 +240,7 @@ impl Mmu {
         }
         result
     }
-    pub(super) fn resolve(
-        &mut self,
-        addr: u32,
-        size: usize,
-        access: Access,
-    ) -> Result<(u32, u32), Fault> {
+    fn resolve(&mut self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
         let write = access == Access::Write;
         let bad = if write { Fault::Write } else { Fault::Read };
         let queue = addr >> 26 == 0x38 && (write || access == Access::Flush);
@@ -261,22 +254,19 @@ impl Mmu {
         if queue {
             if control & 1 == 0 {
                 let area = self.registers[14 + ((addr >> 5) & 1) as usize] << 24;
-                return Ok((
-                    if write {
-                        addr
-                    } else {
-                        area | (addr & 0x03ff_ffe0)
-                    },
-                    0,
-                ));
+                return Ok(if write {
+                    addr
+                } else {
+                    area | (addr & 0x03ff_ffe0)
+                });
             }
         } else {
             match addr >> 29 {
                 7 if access == Access::Fetch => return Err(bad),
-                7 => return Ok((addr, 0)),
-                3 if addr >= 0x7c00_0000 => return Ok((addr, 0)),
-                4 | 5 => return Ok((addr & 0x1fff_ffff, 8)),
-                _ if control & 1 == 0 => return Ok((addr & 0x1fff_ffff, 8)),
+                7 => return Ok(addr),
+                3 if addr >= 0x7c00_0000 => return Ok(addr),
+                4 | 5 => return Ok(addr & 0x1fff_ffff),
+                _ if control & 1 == 0 => return Ok(addr & 0x1fff_ffff),
                 _ => (),
             }
         }
@@ -296,14 +286,14 @@ impl Mmu {
             return Err(Fault::InitialWrite);
         }
         if queue && write {
-            return Ok((addr, 0));
+            return Ok(addr);
         }
         let mask = entry.offset_mask();
         let phys = (entry.data & !mask) | (addr & mask);
         Ok(if phys >= 0x1c00_0000 {
-            (phys | 0xe000_0000, 0)
+            phys | 0xe000_0000
         } else {
-            (phys, entry.data & 9)
+            phys
         })
     }
 }

@@ -100,6 +100,17 @@ impl Maple {
         None
     }
 
+    /// The physical address and length of each reply that `finish_dma` will
+    /// publish.
+    pub(crate) fn replies(&self) -> impl Iterator<Item = (u32, u32)> {
+        let writes = &self.pending.writes;
+        let starts = std::iter::once(0).chain(writes.iter().map(|w| w.1));
+        writes
+            .iter()
+            .zip(starts)
+            .map(|(&(addr, end), start)| (addr, (end - start) as u32))
+    }
+
     /// Publish in order. True requests MAPLE_OVERRUN before the normal DMA IRQ.
     pub(crate) fn finish_dma(&mut self, ram: &mut [u8]) -> bool {
         let mut overrun = false;

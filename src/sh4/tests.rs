@@ -54,34 +54,22 @@ fn program_at(pc: u32, words: &[u16]) -> (Cpu, Board) {
 const CODE: u32 = START + 0x10000;
 
 #[test]
-fn decoding_past_a_slice_deadline_does_not_fetch_future_instruction_lines() {
-    let (mut cpu, mut board) = program_at(CODE, &[0x7001; 192]);
-    board.write32(0xff00_001c, 0x105).unwrap();
-    let mut blocks = BlockCache::default();
-    assert_eq!(blocks.run(&mut cpu, &mut board, 1), Ok(1));
-    assert_eq!(cpu.pc, CODE + 2);
-    let future = CODE + 32;
-    board.write16(future | 0x2000_0000, 0xe022).unwrap();
-    assert_eq!(board.fetch(future).unwrap(), 0xe022);
-}
-
-#[test]
-fn refilling_an_incoherent_instruction_line_executes_the_new_bytes() {
-    // ADD #1,R1; BRA back; NOP. Rewrite the ADD behind the valid line.
-    let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0xaffd, 0x0009]);
-    board.write32(0xff00_001c, 0x105).unwrap();
-    let mut blocks = BlockCache::default();
-    blocks.run(&mut cpu, &mut board, 1).unwrap();
-    cpu.pc = CODE;
-    cpu.timing = Timing::default();
-    board.write16(CODE | 0x2000_0000, 0x7110).unwrap();
-    let old = cpu.r[1];
-    blocks.run(&mut cpu, &mut board, 1).unwrap();
-    assert_eq!(cpu.r[1] - old, 1, "the cached line still holds ADD #1");
-    board.fetch(CODE + 0x2000).unwrap(); // evict it
-    (cpu.pc, cpu.r[1], cpu.timing) = (CODE, 0, Timing::default());
-    blocks.run(&mut cpu, &mut board, 1).unwrap();
-    assert_eq!(cpu.r[1], 0x10);
+fn rewritten_code_executes_at_once_with_the_instruction_cache_on() {
+    // ADD #1,R1; BRA back; NOP. Rewrite the ADD through either segment.
+    for segment in [CODE, CODE | 0x2000_0000] {
+        let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0xaffd, 0x0009]);
+        board.write32(0xff00_001c, 0x105).unwrap();
+        let mut blocks = BlockCache::default();
+        assert_eq!(
+            r1_after(Some(&mut blocks), (&mut cpu, &mut board), CODE, 1),
+            1
+        );
+        board.write16(segment, 0x7110).unwrap();
+        assert_eq!(
+            r1_after(Some(&mut blocks), (&mut cpu, &mut board), CODE, 1),
+            0x10
+        );
+    }
 }
 
 // Run both engines to the same sequence of deadlines, carrying overshoot as
@@ -95,7 +83,7 @@ fn assert_lockstep(
 ) {
     let (mut fast, mut fast_board) = (cpu.clone(), board.clone());
     let (mut slow, mut slow_board) = (cpu.clone(), board.clone());
-    fast_board.refresh_fast_ocache();
+    fast_board.refresh_direct_ram();
     // Board clones restart their code epochs, so drop earlier blocks.
     blocks.clear();
     let mut debt = 0;
@@ -422,14 +410,11 @@ fn polling_requires_a_fixed_point_and_rechecks_ram_at_every_deadline() {
 }
 
 #[test]
-fn polling_must_not_fill_caches_touch_devices_or_skip_stores() {
+fn polling_must_not_touch_devices_or_skip_stores() {
     // Each branch and its slot returns to exactly the same PC.
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x6012]);
     cpu.r[1] = CODE + 64;
     bus.write32(0xff00_001c, 0x101).unwrap();
-    assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
-    assert_eq!(bus.fold_poll(&mut cpu, 448), 0); // Still cold.
-    cpu.step_decoded(&mut bus).unwrap();
     assert!(bus.fold_poll(&mut cpu, 448) > 0);
     cpu.r[1] = 0xa05f_810c;
     assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
@@ -439,7 +424,7 @@ fn polling_must_not_fill_caches_touch_devices_or_skip_stores() {
 }
 
 #[test]
-fn dispatch_and_timing_follow_the_cached_word_until_invalidation() {
+fn dispatch_and_timing_follow_a_rewritten_word() {
     let (mut cpu, mut board) = program_at(CODE, &[0xe201]); // MOV #1,R2
     cpu.r[0] = CODE + 32;
     board.write32(cpu.r[0], 42).unwrap();
@@ -448,12 +433,6 @@ fn dispatch_and_timing_follow_the_cached_word_until_invalidation() {
     assert_eq!(cpu.r[2], 1);
 
     board.write16(CODE | 0x2000_0000, 0x6202).unwrap(); // MOV.L @R0,R2 via P2
-    cpu.pc = CODE;
-    cpu.r[2] = 0;
-    assert_eq!(cpu.step_decoded(&mut board), Ok(1));
-    assert_eq!(cpu.r[2], 1);
-
-    board.write32(0xff00_001c, 0x900).unwrap();
     cpu.pc = CODE;
     assert_eq!(cpu.step_decoded(&mut board), Ok(2));
     assert_eq!(cpu.r[2], 42);
@@ -606,7 +585,7 @@ fn r1_after(
 }
 
 #[test]
-fn a_folded_branch_follows_its_instruction_cache_line() {
+fn a_folded_branch_follows_the_code_it_skipped() {
     // Each reaches +0x100: taken, then by falling through.
     for (at, branch, t) in [
         (0, 0xa07e, 0),    // BRA
@@ -624,35 +603,17 @@ fn a_folded_branch_follows_its_instruction_cache_line() {
             let (mut cpu, mut board) = program_at(CODE, &words);
             cpu.sr |= t;
             board.write32(0xff00_001c, 0x105).unwrap();
-            board.refresh_fast_ocache();
+            board.refresh_direct_ram();
             let trampoline = CODE + 0x100;
-            board.fetch(trampoline).unwrap();
-            // The cached line hides this until something else takes its place.
-            board.write16(trampoline | 0x2000_0000, 0xa01e).unwrap();
             let mut blocks = BlockCache::default();
             let mut run = |board: &mut _| {
                 let blocks = threaded.then_some(&mut blocks);
                 r1_after(blocks, (&mut cpu, board), CODE + at as u32, 40)
             };
             assert_eq!(run(&mut board), 1, "{branch:x}, threaded: {threaded}");
-            board.fetch(trampoline + 0x2000).unwrap();
+            board.write16(trampoline | 0x2000_0000, 0xa01e).unwrap(); // to +0x140
             assert_eq!(run(&mut board), 2, "{branch:x}, threaded: {threaded}");
         }
-    }
-}
-
-#[test]
-fn blocks_find_instruction_lines_in_index_mode() {
-    let pc = CODE + 0x1000;
-    for threaded in [false, true] {
-        let (mut cpu, mut board) = program_at(pc, &[0xe101, 0xaffe, 9]);
-        board.write32(0xff00_001c, 0x8105).unwrap();
-        let mut blocks = BlockCache::default();
-        let mut run =
-            |board: &mut _| r1_after(threaded.then_some(&mut blocks), (&mut cpu, board), pc, 20);
-        assert_eq!(run(&mut board), 1);
-        board.write16(pc | 0x2000_0000, 0xe102).unwrap();
-        assert_eq!(run(&mut board), 1, "threaded: {threaded}");
     }
 }
 
@@ -664,7 +625,24 @@ fn user_mode_cannot_run_blocks_from_privileged_segments() {
     assert_eq!(cpu.r[1], 1);
     cpu.set_sr(0);
     board.status(0);
+    // Without the reset, a different issue state would hide the old block.
     (cpu.pc, cpu.r[1], cpu.vbr) = (CODE, 0, CODE + 0x4000);
+    cpu.timing = Timing::default();
     blocks.run(&mut cpu, &mut board, 1).unwrap();
     assert_eq!((cpu.r[1], cpu.spc), (0, CODE));
+}
+
+#[test]
+fn turning_translation_on_drops_blocks_decoded_without_it() {
+    let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0xaffe, 9]);
+    let mut blocks = BlockCache::default();
+    let alias = CODE & 0x1fff_ffff;
+    let mut run = |board: &mut _| {
+        cpu.vbr = CODE + 0x4000;
+        r1_after(Some(&mut blocks), (&mut cpu, board), alias, 1)
+    };
+    assert_eq!(run(&mut board), 1);
+    // Nothing maps the alias now, so it can only miss.
+    board.write32(0xff00_0010, 1).unwrap();
+    assert_eq!(run(&mut board), 0);
 }

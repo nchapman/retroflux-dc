@@ -119,9 +119,7 @@ Rockwell 33.6k type `0x10` in alternating longword slots below `00600400`.
 width, mirrors, writes and bounds. Calling the pinned handler at each byte
 offset 0–7 returned 2 at all four offsets in the first slot and 16 at all
 four in the second, including aligned halfword and longword reads. It ignores
-the low two address bits and access size. This is distinct from operand-cache
-hits: `sh4_cache.h` fills a device line with longword reads and then extracts
-the requested lanes, so cached byte +1 is zero while direct +1 is 2.
+the low two address bits and access size.
 This is discovery only, not dialing,
 network access or an implementation of the modem's data registers. The modem
 source is based on nullDC nullExtDev, Copyright 2018 skmp, flyinghead,

@@ -5,16 +5,42 @@ use crate::snapshot::{Field, invalid, record};
 use retroflux_state::{Reader, Result, Writer};
 
 #[test]
-fn restore_replaces_the_last_fetched_instruction_line() {
+fn restore_replaces_decoded_code() {
     use crate::sh4::Bus;
-    let mut dc = Dreamcast::from_program(&[9, 0]).unwrap();
-    dc.board.write32(0xff00_001c, 0x100).unwrap();
-    assert_eq!(dc.board.fetch(super::ENTRY).unwrap(), 9);
+    // MOVA +20,R0; ADD #1,R1; MOV.L R1,@R0; BRA to the ADD; NOP.
+    let words = [0xc704u16, 0x7101, 0x2012, 0xaffc, 9];
+    let program: Vec<u8> = words.iter().flat_map(|op| op.to_le_bytes()).collect();
+    let mut dc = Dreamcast::from_program(&program).unwrap();
+    let count = |dc: &mut Dreamcast| {
+        dc.run_cycles(1000).unwrap();
+        dc.board.read32(super::ENTRY + 20).unwrap()
+    };
     let state = dc.save_state().unwrap();
-    dc.board.write32(0xf100_0000, 0xe011).unwrap();
-    assert_eq!(dc.board.fetch(super::ENTRY).unwrap(), 0xe011);
+    dc.board.write16(super::ENTRY + 2, 0x7102).unwrap();
+    let doubled = count(&mut dc);
     dc.restore_state(&state).unwrap();
-    assert_eq!(dc.board.fetch(super::ENTRY).unwrap(), 9);
+    let restored = count(&mut dc);
+    assert!(restored > 100);
+    assert_eq!(restored * 2, doubled);
+}
+
+#[test]
+fn restore_drains_caches_that_an_older_version_saved() {
+    let mut dc = Dreamcast::from_program(&[9, 0]).unwrap();
+    dc.board.set_cache_line(0, 0x0c10_0003, [7; 32]);
+    let state = dc.save_state().unwrap();
+    assert_eq!(dc.ram()[0x10_0000], 0);
+    let mut restored = Dreamcast::from_program(&[9, 0]).unwrap();
+    restored.restore_state(&state).unwrap();
+    assert_eq!(restored.ram()[0x10_0000..0x10_0020], [7; 32]);
+    // A second trip must not write the same line again.
+    let again = restored.save_state().unwrap();
+    assert_eq!(again.len(), state.len());
+    use crate::sh4::Bus;
+    restored.board.write32(0x8c10_0000, 1).unwrap();
+    let state = restored.save_state().unwrap();
+    restored.restore_state(&state).unwrap();
+    assert_eq!(restored.ram()[0x10_0000], 1);
 }
 
 const MAGIC: &[u8; 4] = b"RFDC";
@@ -79,6 +105,7 @@ impl Dreamcast {
         }
         let mut candidate = self.clone();
         candidate.load(&mut r)?;
+        candidate.board.drain_restored_caches();
         r.finish()?;
         *self = candidate;
         Ok(())

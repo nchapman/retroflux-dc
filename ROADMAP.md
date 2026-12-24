@@ -27,7 +27,7 @@ Integrate each subsystem as it becomes usable. Independent work can overlap;
 bring up the power-on path early and use real boot failures to guide tests
 without shrinking the scope to one game's needs.
 
-2. **Motherboard.** Complete the memory map, translation, caches, store queues,
+2. **Motherboard.** Complete the memory map, translation, store queues,
    on-chip peripherals, Holly, DMA, interrupts, timers and RTC. Run programs
    that cross device deadlines and verify transfer completion and IRQ order.
 3. **Boot and storage.** Implement CHD and disc layout, GD-ROM commands,

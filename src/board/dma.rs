@@ -201,7 +201,7 @@ impl Board {
         loop {
             if link == 1 {
                 let slot = (table + index * width) & 0xff_ffff;
-                link = super::get(&self.ram, slot as usize, width as usize);
+                link = super::get(&self.ram[..], slot as usize, width as usize);
                 index += 1;
                 self.holly.set(0x6860, index);
             }
@@ -210,8 +210,8 @@ impl Board {
             }
             let offset = if shifted { link << 5 } else { link & !31 };
             let src = base.wrapping_add(offset) & 0xff_ffff;
-            let count = super::get(&self.ram, src as usize + 24, 4) as usize;
-            let next = super::get(&self.ram, src as usize + 28, 4);
+            let count = super::get(&self.ram[..], src as usize + 24, 4) as usize;
+            let next = super::get(&self.ram[..], src as usize + 28, 4);
             if count.max(1) > budget || (next == link && link != 1) {
                 self.holly.set(0x6908, self.holly.reg(0x6908) | (1 << 7));
                 return;

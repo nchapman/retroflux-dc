@@ -72,7 +72,7 @@ impl Board {
         let swap = self.holly.reg(0x6ce8) == 0;
         let seconds = self.holly.read_rtc(0) << 16 | self.holly.read_rtc(4);
         self.maple.set_clock(calendar(seconds));
-        let delay = self.maple.start_dma(&self.ram, addr, swap);
+        let delay = self.maple.start_dma(&self.ram[..], addr, swap);
         self.holly.set(0x6c18, u32::from(delay.is_some()));
         self.maple_delay = delay.unwrap_or_default();
     }
@@ -90,8 +90,14 @@ impl Board {
             self.maple.abort_dma();
             return;
         }
-        if self.maple.finish_dma(&mut self.ram) {
-            self.fetch_line.invalidate();
+        if self
+            .maple
+            .replies()
+            .any(|(addr, len)| self.code.covers(addr, len))
+        {
+            self.code.invalidate();
+        }
+        if self.maple.finish_dma(&mut self.ram[..]) {
             self.holly.set(0x6908, self.holly.reg(0x6908) | 1 << 9);
         }
         self.holly.raise(1 << 12);
