@@ -99,10 +99,11 @@ impl Board {
         &self.vram
     }
 
-    /// ISTEXT carries the sound line as of the last slice. Leave it stale
-    /// while no mask can deliver it; every register read refreshes it first.
+    /// ISTEXT carries the sound line as of the last slice. Within a field,
+    /// leave it stale while no mask can deliver it: every register read and
+    /// the end of the field refresh it first.
     fn sample_sound_irq(&mut self) {
-        if self.holly.sound_irq_enabled() {
+        if self.holly.sound_irq_enabled() || !self.sound.may_lag() {
             self.update_sound_irq();
         }
     }
@@ -117,8 +118,7 @@ impl Board {
         struct Sound<'a>(&'a mut Board);
         impl Drop for Sound<'_> {
             fn drop(&mut self) {
-                self.0.sound.end_field();
-                if !std::thread::panicking() {
+                if self.0.sound.end_field() {
                     self.0.update_sound_irq();
                 }
             }

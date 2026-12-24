@@ -38,7 +38,7 @@ pub(crate) enum Fault {
 }
 
 crate::snapshot::record!(Cpu {pc,r,bank,sr,ssr,spc,sgr,gbr,vbr,dbr,pr,mach,macl,fr,xf,fpul,fpscr,timing,sleeping}
- skip {fault,scratch_t,scratch_target,scratch_link,scratch_chain}
+ skip {fault,scratch_t,scratch_target,scratch_link,scratch_chain,scratch_epoch}
  check |c| c.sr & !SR_MASK == 0 => crate::snapshot::invalid("reserved SH-4 status bits"));
 
 impl Fault {
@@ -130,11 +130,13 @@ pub(crate) struct Cpu {
     dbr: u32,
     timing: Timing,
     pub(crate) sleeping: bool,
-    pub(super) fault: Option<(Fault, u16, usize, i32)>,
+    // Why a threaded block stopped inside, or no fault if its code changed.
+    pub(super) fault: Option<(Option<Fault>, u16, usize, i32)>,
     pub(super) scratch_t: u8,
     pub(super) scratch_target: u32,
     pub(super) scratch_link: u32,
     pub(super) scratch_chain: u32,
+    pub(super) scratch_epoch: u32,
 }
 
 impl Default for Cpu {
@@ -164,6 +166,7 @@ impl Default for Cpu {
             scratch_target: 0,
             scratch_link: 0,
             scratch_chain: 0,
+            scratch_epoch: 0,
         }
     }
 }

@@ -623,6 +623,85 @@ fn shadow_mask(
 }
 
 #[test]
+fn opaque_visibility_first_matches_drawing_in_order() {
+    let mut n = 0x9e37_79b9_u32;
+    let mut random = || {
+        n ^= n << 13;
+        n ^= n >> 17;
+        n ^= n << 5;
+        n
+    };
+    let heights = [0.25, 0.5, 0.5, 1., 2., 0., f32::NAN, f32::INFINITY];
+    let p = Pvr::default();
+    let (mut drawn, mut shaded) = (0, 0);
+    for scene in 0..60 {
+        let triangles: Vec<_> = (0..24)
+            .map(|i| {
+                let mut t = Triangle::default();
+                // Every depth mode, with and without writes, one and two volumes.
+                t.m.isp = (random() & 7) << 29 | (random() & 1) << 26;
+                t.m.pcw = (random() & 3) << 6 | random() & 2;
+                t.m.tsp = [0x20 << 24 | 2 << 22 | (random() & 1) << 20; 2];
+                t.m.list = u32::from(i >= 20);
+                let flat = random() & 1 != 0;
+                let height = heights[random() as usize & 7];
+                for v in &mut t.v {
+                    v.x = (random() & 511) as f32 / 8.;
+                    v.y = (random() & 511) as f32 / 8.;
+                    v.z = if flat {
+                        height
+                    } else {
+                        heights[random() as usize & 7]
+                    };
+                    for attr in &mut v.attr {
+                        attr.color = std::array::from_fn(|_| (random() & 255) as f32 / 255.);
+                    }
+                }
+                t
+            })
+            .collect();
+        let prims: Vec<_> = triangles
+            .iter()
+            .filter_map(|t| Primitive::new(t, 0.))
+            .collect();
+        let (volumes, draws): (Vec<_>, Vec<_>) = prims.iter().partition(|p| p.t.m.list == 1);
+        assert!(draws.iter().all(|p| p.replaces()));
+        let pass = Pass::default();
+        let run = |visibility_first: bool| {
+            let mut pixels = vec![0; 1024];
+            let mut depth = vec![0.; 1024];
+            let mut secondary = vec![0; 1024];
+            let mut render = Render {
+                p: &p,
+                vram: &[],
+                size: [64, 64],
+                row_stride: 32,
+                origin_x: 32,
+                pixels: &mut pixels,
+                depth: &mut depth,
+                secondary: &mut secondary,
+                #[cfg(feature = "profile")]
+                work: [0; 2],
+            };
+            if visibility_first {
+                render.solid(&pass, &draws, &volumes, [32, 32]);
+            } else {
+                for prim in &draws {
+                    render.draw(&pass, prim, &volumes, [32, 32], [None; 2]);
+                }
+            }
+            let depth: Vec<_> = depth.into_iter().map(f32::to_bits).collect();
+            (pixels, depth, secondary)
+        };
+        let expected = run(false);
+        drawn += expected.0.iter().filter(|p| **p != 0).count();
+        shaded += expected.1.iter().filter(|z| **z != 0).count();
+        assert!(run(true) == expected, "scene {scene}");
+    }
+    assert!(drawn > 5000 && shaded > 5000, "{drawn} {shaded}");
+}
+
+#[test]
 fn tile_shadows_match_the_per_pixel_parity_walk() {
     let triangle = |i: u32, isp: u32, list: u32| {
         let mut t = Triangle::default();

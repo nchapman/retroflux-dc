@@ -112,6 +112,7 @@ fn assert_lockstep(
         let actual = blocks.run(&mut fast, &mut fast_board, budget).unwrap();
         (fast.scratch_t, fast.scratch_target) = (slow.scratch_t, slow.scratch_target);
         (fast.scratch_link, fast.scratch_chain) = (slow.scratch_link, slow.scratch_chain);
+        fast.scratch_epoch = slow.scratch_epoch;
         assert_eq!(
             (actual, &fast),
             (expected, &slow),
@@ -240,6 +241,90 @@ fn fault_in_a_chained_block_charges_the_blocks_before_it() {
     let mut blocks = BlockCache::default();
     for budget in [1, 7, 60, 448] {
         assert_lockstep(&mut blocks, &cpu, &board, &[budget], 0);
+    }
+}
+
+#[test]
+fn fault_after_a_chain_is_charged_to_the_block_that_raised_it() {
+    // A: ADD #1,R3; BRA B; NOP. B: MOV.L @R1,R2; BRA END; NOP. END: SLEEP.
+    // C takes B's slot, but A still chains straight into B.
+    let (mut cpu, mut board) = program_at(CODE, &[0x7301, 0xa07d, 0x0009]);
+    let (b, c) = (CODE + 0x100, (CODE + 0x100) ^ 0x2_0004);
+    for (at, words) in [
+        (b, [0x6212, 0xa07d, 0x0009]),
+        (c, [0x7401, 0xa07d, 0x0009]),
+        (b + 0x100, [0x001b, 0x0009, 0x0009]),
+        (c + 0x100, [0x001b, 0x0009, 0x0009]),
+    ] {
+        for (i, word) in words.into_iter().enumerate() {
+            board.write16(at + 2 * i as u32, word).unwrap();
+        }
+    }
+    cpu.vbr = CODE + 0x1000;
+    board.write16(cpu.vbr + 0x100, 0x001b).unwrap();
+    cpu.r[1] = START + 0x2_0000;
+    let mut blocks = BlockCache::default();
+    for pc in [CODE, CODE, c] {
+        let mut cpu = Cpu { pc, ..cpu.clone() };
+        blocks.run(&mut cpu, &mut board, 448).unwrap();
+        assert!(cpu.sleeping);
+    }
+    cpu.r[1] += 1;
+    blocks.run(&mut cpu, &mut board, 448).unwrap();
+    assert_eq!(cpu.spc, b);
+}
+
+#[test]
+fn fatal_fault_inside_a_carried_issue_group_reports_the_slice_cycles() {
+    // ADD #1,R1; ADD #1,R3; MOV.L @R1,R2 with exceptions blocked.
+    let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0x7301, 0x6212]);
+    cpu.set_sr(0x5000_0000);
+    cpu.r[1] = START + 0x2_0000;
+    let (mut slow, mut slow_board) = (cpu.clone(), board.clone());
+    let mut blocks = BlockCache::default();
+    assert_eq!(blocks.run(&mut cpu, &mut board, 1), Ok(1));
+    let mut spent = 0;
+    while slow.pc != cpu.pc {
+        spent += slow.step_decoded(&mut slow_board).unwrap();
+    }
+    assert_eq!(spent, 1);
+    let mut spent = 0;
+    let fault = loop {
+        match slow.step_decoded(&mut slow_board) {
+            Ok(cost) => spent += cost,
+            Err(fault) => break fault,
+        }
+    };
+    let result = blocks.run(&mut cpu, &mut board, 448);
+    assert_eq!(result, Err((fault, spent)));
+}
+
+#[test]
+fn code_changed_within_a_slice_runs_the_new_instructions() {
+    // Each turn toggles two ADD #n,R1: one later in the storing block, one
+    // behind a chain, stored from the delay slot of the branch that leads
+    // there. XOR R6,R5; MOV.W R5,@R8; ADD #1,R2; ADD #1,R1; BRA; MOV.W R5,@R9;
+    // ADD #1,R3; ADD #1,R1; BRA start; NOP
+    let threaded = [
+        0x256a, 0x2851, 0x7201, 0x7101, 0xa000, 0x2951, 0x7301, 0x7101, 0xaff6, 0x0009,
+    ];
+    // The same store, single-stepped because LDC sets SR.FD around it:
+    // XOR; LDC R10,SR; MOV.W R5,@R8; LDC R11,SR; NOP; ADD #1,R1; BRA; NOP
+    let stepped = [
+        0x256a, 0x4a0e, 0x2851, 0x4b0e, 0x0009, 0x7101, 0xaff8, 0x0009,
+    ];
+    for (words, first, second) in [(&threaded[..], 3, 7), (&stepped[..], 5, 5)] {
+        let (mut cpu, board) = program_at(CODE, words);
+        cpu.r[5] = 0x7101;
+        cpu.r[6] = 3;
+        cpu.r[8] = CODE + 2 * first;
+        cpu.r[9] = CODE + 2 * second;
+        cpu.r[10] = 0x4000_8000;
+        cpu.r[11] = 0x4000_0000;
+        let mut blocks = BlockCache::default();
+        for budget in [1, 5, 17, 100, 448] {
+            assert_lockstep(&mut blocks, &cpu, &board, &[budget], 0);
+        }
     }
 }
 
