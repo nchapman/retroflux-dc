@@ -120,6 +120,12 @@ impl Holly {
             _ => (),
         }
     }
+    pub(super) fn cycles_to_sound_end(&self) -> u32 {
+        match self.sound_delay {
+            0 => u32::MAX,
+            delay => delay,
+        }
+    }
     pub(super) fn advance(&mut self, cycles: u32) {
         if self.sound_delay != 0 {
             self.sound_delay = self.sound_delay.saturating_sub(cycles);

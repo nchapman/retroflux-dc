@@ -164,6 +164,9 @@ pub(super) struct FetchLine {
     // accesses. `writes` holds only lines that are already dirty.
     pub(super) reads: Hits,
     pub(super) writes: Hits,
+    // Whether a cached line may hold device registers. Its writeback is a
+    // device access that no instruction shows in advance.
+    pub(super) device_lines: bool,
     // One bit per aligned longword, grouped by the operand writeback unit.
     code_words: Box<[u8]>,
 }
@@ -178,6 +181,7 @@ impl Default for FetchLine {
             fast_ocache: 0,
             reads: Hits::default(),
             writes: Hits::default(),
+            device_lines: true,
             code_words: vec![0; 0x100_0000 / 32].into_boxed_slice(),
         }
     }
@@ -407,6 +411,7 @@ impl Board {
             let base = phys as usize & 0xff_ffe0;
             self.caches.data[index].copy_from_slice(&self.ram[base..base + 32]);
         } else {
+            self.fetch_line.device_lines = true;
             // Device reads may have side effects; preserve word order.
             for i in 0..8 {
                 let word = self.load((phys & !31) + i as u32 * 4, 4).to_le_bytes();
@@ -415,15 +420,26 @@ impl Board {
         }
         &self.caches.data[index]
     }
-    pub(super) fn prefetch(&mut self, addr: u32) {
+    /// Whether an operand line's writeback could reach a device register.
+    pub(super) fn holds_device_lines(&mut self) -> bool {
+        if self.fetch_line.device_lines {
+            self.fetch_line.device_lines = self.caches.tags[..INSTRUCTIONS]
+                .iter()
+                .any(|tag| tag & VALID != 0 && super::ahead::needs_clock(tag & TAG, Some(0)));
+        }
+        self.fetch_line.device_lines
+    }
+    pub(super) fn prefetch(&mut self, addr: u32) -> Result<(), Fault> {
         // A speculative miss must not set TEA or disturb the exception VPN.
         if let Ok((phys, policy)) = self.mmu.resolve(addr & !31, 1, Access::Read)
             && let Some(index) = self
                 .caches
                 .index(self.mmu.ccr(), addr, policy, Access::Read)
         {
+            self.sync(phys, None)?;
             self.fill(index, phys);
         }
+        Ok(())
     }
     pub(super) fn maintain(&mut self, op: u8, addr: u32) -> Result<(), Fault> {
         let (phys, policy) = self.mmu.translate(addr, 1, Access::Write)?;
@@ -475,6 +491,7 @@ impl Board {
             self.write_back(index);
         }
         let flags = value & if instruction { 1 } else { 3 };
+        self.fetch_line.device_lines = true;
         self.caches.tags[index] = tag | flags;
         self.forget_line(index);
         Ok(())

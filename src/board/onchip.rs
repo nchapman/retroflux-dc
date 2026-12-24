@@ -139,6 +139,19 @@ impl OnChip {
             _ => (),
         }
     }
+    /// SH-4 cycles before a running timer can underflow.
+    pub(super) fn cycles_to_underflow(&self) -> u32 {
+        let mut least = u32::MAX;
+        for (i, timer) in self.tmu[2..].as_chunks::<3>().0.iter().enumerate() {
+            let mode = timer[2] & 7;
+            if self.tmu[1] & (1 << i) != 0 && mode <= 4 {
+                let shift = 4 + 2 * mode;
+                let end = (u64::from(self.phase >> shift) + u64::from(timer[1]) + 1) << shift;
+                least = least.min(u32::try_from(end - u64::from(self.phase)).unwrap_or(u32::MAX));
+            }
+        }
+        least
+    }
     pub(super) fn advance(&mut self, cycles: u32) {
         // The prescalers are driven by Pclk (SH-4 / 4). Keep the common
         // divider phase even while a channel's counter is stopped.
