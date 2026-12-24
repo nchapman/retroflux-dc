@@ -7,9 +7,24 @@ mod state;
 
 type Packet = [u32; 16];
 pub(super) type Color = [f32; 4]; // red, green, blue, alpha
+const U8_TO_F32: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    lut
+};
+
 pub(super) fn unpack(c: u32) -> Color {
     let [a, r, g, b] = c.to_be_bytes();
-    [r, g, b, a].map(|n| n as f32 / 255.)
+    [
+        U8_TO_F32[r as usize],
+        U8_TO_F32[g as usize],
+        U8_TO_F32[b as usize],
+        U8_TO_F32[a as usize],
+    ]
 }
 #[cfg(any(test, feature = "hardware"))]
 pub(super) fn pack(c: Color) -> u32 {
@@ -27,14 +42,14 @@ fn saturate(bits: u32) -> u32 {
     }
 }
 fn float_color(w: &[u32]) -> Color {
-    [w[1], w[2], w[3], w[0]].map(|f| saturate(f) as f32 / 255.)
+    [w[1], w[2], w[3], w[0]].map(|f| U8_TO_F32[saturate(f) as usize])
 }
 fn intensity(mut c: Color, level: u32) -> Color {
     // The two saturated bytes multiply with an eight-bit shift, not /255.
     let k = saturate(level);
     for x in &mut c[..3] {
         let byte = (*x * 255.).round() as u32;
-        *x = ((byte * k) >> 8) as f32 / 255.;
+        *x = U8_TO_F32[((byte * k) >> 8).min(255) as usize];
     }
     c
 }
@@ -111,17 +126,26 @@ struct Parser {
 }
 impl Ta {
     pub fn reset_parser(&mut self) {
-        self.parser = Parser {
-            clip: [0, 0, 39, 14],
-            ..Parser::default()
-        };
+        self.parser.partial.clear();
+        self.parser.list = None;
+        self.parser.header = None;
+        self.parser.face = [Attr::default(); 2];
+        self.parser.strip.clear();
+        self.parser.odd = false;
+        self.parser.continues_strip = false;
+        self.parser.clip = [0, 0, 39, 14];
     }
     pub fn feed(&mut self, bytes: &[u8]) -> u32 {
         let Some(ctx) = self.current.and_then(|k| self.contexts.get_mut(&k)) else {
             return 0;
         };
         if ctx.rewound && !bytes.is_empty() {
-            *ctx = Pass::default();
+            let mut triangles = std::mem::take(&mut ctx.triangles);
+            triangles.clear();
+            *ctx = Pass {
+                triangles,
+                ..Pass::default()
+            };
         }
         let mut irq = 0;
         let parser = &mut self.parser;
@@ -262,23 +286,33 @@ impl Parser {
                         self.quad(w, m, pass);
                     } else {
                         let v = self.vertex(w, m);
-                        self.strip.push(v);
-                        if let [a, b, c] = self.strip[..] {
+                        if self.strip.len() == 2 {
+                            let a = self.strip[0];
+                            let b = self.strip[1];
+                            if pass.triangles.capacity() == 0 {
+                                pass.triangles.reserve(512);
+                            }
                             pass.triangles.push(Triangle {
                                 m,
                                 continues_strip: self.continues_strip,
-                                v: if self.odd { [b, a, c] } else { [a, b, c] },
+                                v: if self.odd { [b, a, v] } else { [a, b, v] },
                             });
-                            self.continues_strip = true;
-                            self.odd = !self.odd;
-                            self.strip[0] = b;
-                            self.strip[1] = c;
-                            self.strip.truncate(2);
-                        }
-                        if pcw & (1 << 28) != 0 {
+                            if pcw & (1 << 28) != 0 {
+                                self.strip.clear();
+                                self.continues_strip = false;
+                                self.odd = false;
+                            } else {
+                                self.continues_strip = true;
+                                self.odd = !self.odd;
+                                self.strip[0] = b;
+                                self.strip[1] = v;
+                            }
+                        } else if pcw & (1 << 28) != 0 {
                             self.strip.clear();
                             self.continues_strip = false;
                             self.odd = false;
+                        } else {
+                            self.strip.push(v);
                         }
                     }
                 }
@@ -291,7 +325,34 @@ impl Parser {
         let mut v = Vertex::new(&w[1..]);
         let tex = m.pcw & 8 != 0;
         let dual = m.pcw & 64 != 0;
-        for i in 0..=usize::from(dual) {
+        if !dual {
+            let attr = &mut v.attr[0];
+            if tex {
+                attr.uv = if m.pcw & 1 != 0 {
+                    uv16(w[4])
+                } else {
+                    [f32::from_bits(w[4]), f32::from_bits(w[5])]
+                };
+            }
+            match (m.pcw >> 4) & 3 {
+                0 => {
+                    attr.color = unpack(w[6]);
+                    attr.offset = unpack(w[7]);
+                }
+                1 => {
+                    attr.color = float_color(&w[if tex { 8 } else { 4 }..]);
+                    if tex {
+                        attr.offset = float_color(&w[12..]);
+                    }
+                }
+                _ => {
+                    attr.color = intensity(self.face[0].color, w[6]);
+                    attr.offset = intensity(self.face[0].offset, w[7]);
+                }
+            }
+            return v;
+        }
+        for i in 0..=1 {
             let attr = &mut v.attr[i];
             let start = 4 + i * 4;
             if tex {
@@ -301,7 +362,7 @@ impl Parser {
                     [f32::from_bits(w[start]), f32::from_bits(w[start + 1])]
                 };
             }
-            let index = if dual && !tex { 4 + i } else { start + 2 };
+            let index = if !tex { 4 + i } else { start + 2 };
             match (m.pcw >> 4) & 3 {
                 0 => {
                     attr.color = unpack(w[index]);
@@ -401,7 +462,17 @@ impl Pvr {
         // the previous stream until data arrives at the new cursor.
         let pass = self.ta.contexts.entry(base).or_default();
         if pass.rewound {
-            *pass = Pass::default();
+            let mut triangles = std::mem::take(&mut pass.triangles);
+            triangles.clear();
+            *pass = Pass {
+                triangles,
+                ..Pass::default()
+            };
+        }
+        if pass.triangles.capacity() == 0
+            && let Some(buf) = self.queue.take_triangle_buf()
+        {
+            pass.triangles = buf;
         }
         pass.rewound = pass.bytes != 0;
         let (region, size) = self.regions(vram);

@@ -1,11 +1,20 @@
 //! One software display render can run alongside the SH-4. Only the CPU
 //! thread changes the guest timeline, presentation state or live VRAM.
-use super::{Pvr, Scanout, Surface, ta::Pass};
+use super::{
+    Pvr, Scanout, Surface,
+    framebuffer::PackedCommit,
+    ta::{Pass, Triangle},
+};
 use std::{sync::Arc, thread};
 
 struct Output {
     surface: Surface,
+    packed: Option<PackedCommit>,
+    packed_buf: Vec<[u8; 4]>,
     queued: Option<Scanout>,
+    vram_buf: Vec<u8>,
+    regs_buf: Box<[u32]>,
+    passes: Arc<Vec<Pass>>,
     #[cfg(feature = "profile")]
     work: crate::profile::Work,
 }
@@ -14,6 +23,34 @@ struct Output {
 pub(super) struct Queue {
     enabled: bool,
     active: Option<thread::JoinHandle<Output>>,
+    vram_buf: Option<Vec<u8>>,
+    regs_buf: Option<Box<[u32]>>,
+    packed_buf: Option<Vec<[u8; 4]>>,
+    packed_commit: Option<PackedCommit>,
+    triangle_bufs: Vec<Vec<Triangle>>,
+}
+
+impl Queue {
+    pub(super) fn take_packed_commit(&mut self) -> Option<PackedCommit> {
+        self.packed_commit.take()
+    }
+
+    pub(super) fn recycle_packed_buf(&mut self, buf: Vec<[u8; 4]>) {
+        if buf.capacity() > 0 {
+            self.packed_buf = Some(buf);
+        }
+    }
+
+    pub(super) fn take_triangle_buf(&mut self) -> Option<Vec<Triangle>> {
+        self.triangle_bufs.pop()
+    }
+
+    pub(super) fn recycle_triangle_buf(&mut self, mut buf: Vec<Triangle>) {
+        if buf.capacity() > 0 && self.triangle_bufs.len() < 4 {
+            buf.clear();
+            self.triangle_bufs.push(buf);
+        }
+    }
 }
 
 #[test]
@@ -58,22 +95,42 @@ impl Pvr {
     pub(crate) fn end_field(&mut self) {
         self.queue.enabled = false;
         self.finish_render();
+        // Snapshots can be restored between fields; drop transient pre-packed
+        // data so a restored `pending` surface cannot reuse stale words.
+        if let Some(packed) = self.queue.packed_commit.take() {
+            self.queue.recycle_packed_buf(packed.into_buf());
+        }
     }
 
     pub(super) fn submit(&mut self, vram: &[u8], passes: Vec<Pass>) {
         self.pending = None;
+        if let Some(packed) = self.queue.packed_commit.take() {
+            self.queue.recycle_packed_buf(packed.into_buf());
+        }
         if passes.is_empty() {
             return;
         }
         // Texture targets leave the previous queued picture untouched.
         if !self.queue.enabled || self.read(0x60) & 0x100_0000 != 0 {
             self.pending = Some(self.render(vram, &passes));
+            for pass in passes {
+                self.queue.recycle_triangle_buf(pass.triangles);
+            }
             return;
         }
         // The TA has already assembled the pass list. All remaining renderer
         // inputs (including background, textures and palette) are latched now.
-        let regs = self.regs.clone();
-        let bytes = vram.to_vec();
+        let regs = match self.queue.regs_buf.take() {
+            Some(mut buf) if buf.len() == self.regs.len() => {
+                buf.copy_from_slice(&self.regs);
+                buf
+            }
+            _ => self.regs.clone(),
+        };
+        let mut bytes = self.queue.vram_buf.take().unwrap_or_default();
+        bytes.resize(vram.len(), 0);
+        bytes.copy_from_slice(vram);
+        let packed_buf = self.queue.packed_buf.take().unwrap_or_default();
         let passes = Arc::new(passes);
         let submitted = Arc::clone(&passes);
         let worker = thread::Builder::new().spawn(move || {
@@ -84,9 +141,15 @@ impl Pvr {
                 ..Pvr::default()
             };
             let surface = renderer.render(&bytes, &submitted);
+            let (packed, packed_buf) = surface.prepare_commit(packed_buf);
             Output {
                 surface,
+                packed,
+                packed_buf,
                 queued: renderer.display.queued,
+                vram_buf: bytes,
+                regs_buf: renderer.regs,
+                passes: submitted,
                 #[cfg(feature = "profile")]
                 work: crate::profile::take_work(),
             }
@@ -113,7 +176,16 @@ impl Pvr {
             };
             #[cfg(feature = "profile")]
             crate::profile::merge(output.work);
+            self.queue.vram_buf = Some(output.vram_buf);
+            self.queue.regs_buf = Some(output.regs_buf);
+            self.queue.recycle_packed_buf(output.packed_buf);
+            if let Ok(passes) = Arc::try_unwrap(output.passes) {
+                for pass in passes {
+                    self.queue.recycle_triangle_buf(pass.triangles);
+                }
+            }
             self.pending = Some(output.surface);
+            self.queue.packed_commit = output.packed;
             self.display.queued = output.queued;
             self.swap_display(self.read(0x50));
         }

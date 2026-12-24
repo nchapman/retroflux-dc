@@ -267,8 +267,11 @@ impl Pvr {
             if dispatch && *timer == 0 {
                 self.finish_render();
                 self.remaining = None;
-                if let Some(surface) = self.pending.take() {
-                    surface.commit(vram);
+                let packed = self.queue.take_packed_commit();
+                if let Some(surface) = self.pending.take()
+                    && let Some(buf) = surface.commit_with_packed(vram, packed)
+                {
+                    self.queue.recycle_packed_buf(buf);
                 }
                 irq |= 7;
             }
