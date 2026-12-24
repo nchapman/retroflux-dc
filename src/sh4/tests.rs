@@ -409,6 +409,55 @@ fn polling_requires_a_fixed_point_and_rechecks_ram_at_every_deadline() {
     assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
 }
 
+const SCRATCH: u32 = 0x7c00_0020;
+
+/// Reads the scratchpad, tests it and goes back to the start through a jump
+/// that is looked at but never executed.
+fn waiting() -> (Cpu, Board) {
+    // MOV.L @R1,R0; TST R0,R0; BT 8; NOP; 8: BRA 0; NOP
+    let (mut cpu, mut board) = program_at(CODE, &[0x6012, 0x2008, 0x8900, 9, 0xaffa, 9]);
+    board.write32(0xff00_001c, 0x20).unwrap();
+    board.write32(SCRATCH, 0).unwrap();
+    cpu.r[1] = SCRATCH;
+    for _ in 0..16 {
+        cpu.step_decoded(&mut board).unwrap();
+    }
+    while cpu.pc != CODE {
+        cpu.step_decoded(&mut board).unwrap();
+    }
+    (cpu, board)
+}
+
+#[test]
+fn a_lap_repeats_until_its_data_or_its_code_changes() {
+    let (cpu, mut board) = waiting();
+    let lap = board.trace_lap(&cpu).unwrap();
+    assert!(board.repeats(&lap));
+    for at in [0, 2, 4, 8, 10].map(|offset| CODE + offset) {
+        let old = board.read16(at).unwrap();
+        board.write16(at, old ^ 1).unwrap();
+        assert!(!board.repeats(&lap), "{at:x}");
+        board.write16(at, old).unwrap();
+        assert!(board.repeats(&lap));
+    }
+    board.write32(SCRATCH, 1).unwrap();
+    assert!(!board.repeats(&lap));
+}
+
+#[test]
+fn a_lap_ends_on_the_boundary_that_stepping_reaches() {
+    let (cpu, mut board) = waiting();
+    let lap = board.trace_lap(&cpu).unwrap();
+    for cycles in 1..100 {
+        let mut stepped = cpu.clone();
+        let mut elapsed = 0;
+        while elapsed < cycles {
+            elapsed += u64::from(stepped.step_decoded(&mut board).unwrap());
+        }
+        assert_eq!(lap.after(cycles), (elapsed, &stepped), "{cycles}");
+    }
+}
+
 #[test]
 fn polling_must_not_touch_devices_or_skip_stores() {
     // Each branch and its slot returns to exactly the same PC.
