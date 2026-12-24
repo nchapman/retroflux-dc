@@ -314,8 +314,14 @@ impl Board {
                 } else {
                     self.fetch_line.clear_last();
                 }
+                // Games set QACR before most store queue bursts, so forget the
+                // operand lines only when how they are found changes.
+                let before = self.operand_control();
                 self.mmu.write(addr & 0xffff, value);
-                self.refresh_fast_ocache();
+                let invalidated = addr == 0xff00_001c && value & 8 != 0;
+                if invalidated || self.operand_control() != before {
+                    self.refresh_fast_ocache();
+                }
             }
             0xff if addr >> 16 == 0xffa0 => self.write_dmac(addr & 0xffff, value),
             0xff => self.chip.write(addr, value),
@@ -416,7 +422,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_read32(&self, addr: u32) -> Option<u32> {
-        let (line, at) = self.fetch_line.reads.find(addr, 4)?;
+        let line = self.fetch_line.operand_line(addr);
+        let at = self.fetch_line.reads.find(line, addr, 4)?;
         let bytes = self.caches.data[line][at..at + 4].try_into();
         Some(u32::from_le_bytes(bytes.unwrap()))
     }
@@ -427,7 +434,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write32(&mut self, addr: u32, value: u32) -> bool {
-        if let Some((line, at)) = self.fetch_line.writes.find(addr, 4) {
+        let line = self.fetch_line.operand_line(addr);
+        if let Some(at) = self.fetch_line.writes.find(line, addr, 4) {
             self.caches.data[line][at..at + 4].copy_from_slice(&value.to_le_bytes());
             return true;
         }
@@ -445,7 +453,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_read16(&self, addr: u32) -> Option<u16> {
-        let (line, at) = self.fetch_line.reads.find(addr, 2)?;
+        let line = self.fetch_line.operand_line(addr);
+        let at = self.fetch_line.reads.find(line, addr, 2)?;
         let bytes = self.caches.data[line][at..at + 2].try_into();
         Some(u16::from_le_bytes(bytes.unwrap()))
     }
@@ -456,7 +465,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write16(&mut self, addr: u32, value: u16) -> bool {
-        if let Some((line, at)) = self.fetch_line.writes.find(addr, 2) {
+        let line = self.fetch_line.operand_line(addr);
+        if let Some(at) = self.fetch_line.writes.find(line, addr, 2) {
             self.caches.data[line][at..at + 2].copy_from_slice(&value.to_le_bytes());
             return true;
         }
@@ -469,7 +479,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_read8(&self, addr: u32) -> Option<u8> {
-        let (line, at) = self.fetch_line.reads.find(addr, 1)?;
+        let line = self.fetch_line.operand_line(addr);
+        let at = self.fetch_line.reads.find(line, addr, 1)?;
         Some(self.caches.data[line][at])
     }
 
@@ -479,7 +490,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write8(&mut self, addr: u32, value: u8) -> bool {
-        if let Some((line, at)) = self.fetch_line.writes.find(addr, 1) {
+        let line = self.fetch_line.operand_line(addr);
+        if let Some(at) = self.fetch_line.writes.find(line, addr, 1) {
             self.caches.data[line][at..at + 1].copy_from_slice(&value.to_le_bytes());
             return true;
         }
@@ -492,7 +504,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_read64(&self, addr: u32) -> Option<u64> {
-        let (line, at) = self.fetch_line.reads.find(addr, 8)?;
+        let line = self.fetch_line.operand_line(addr);
+        let at = self.fetch_line.reads.find(line, addr, 8)?;
         let bytes = self.caches.data[line][at..at + 8].try_into();
         Some(u64::from_le_bytes(bytes.unwrap()))
     }
@@ -536,7 +549,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write64(&mut self, addr: u32, value: u64) -> bool {
-        if let Some((line, at)) = self.fetch_line.writes.find(addr, 8) {
+        let line = self.fetch_line.operand_line(addr);
+        if let Some(at) = self.fetch_line.writes.find(line, addr, 8) {
             self.caches.data[line][at..at + 8].copy_from_slice(&value.to_le_bytes());
             return true;
         }
