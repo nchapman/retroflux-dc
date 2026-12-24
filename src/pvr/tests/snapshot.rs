@@ -189,7 +189,7 @@ fn field_render_latches_textures_and_preserves_pending_state_at_each_barrier() {
             if let Some(addr) = barrier {
                 p.write(addr, 0x30000, v);
             }
-            p.end_field();
+            p.end_field(v);
             assert_eq!(p.image().unwrap().pixels[0], 0xff0000ff);
             assert_eq!(word(v, 0x10000), 0);
             (

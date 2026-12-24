@@ -9,7 +9,8 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, mpsc},
+    thread,
 };
 
 const FRAME: usize = 2448;
@@ -44,10 +45,22 @@ enum Source {
     Raw(Vec<File>),
     Chd(Box<Cache>),
 }
+/// The hunk being read, and the one after it already on its way. Hunks take
+/// long enough to decompress to delay a frame, and most reads are sequential.
 struct Cache {
-    chd: Chd<BufReader<File>>,
+    hunks: u32,
     index: Option<u32>,
     data: Vec<u8>,
+    ahead: Option<u32>,
+    spare: Vec<u8>,
+    // Closing this ends the reader.
+    requests: Option<mpsc::Sender<(u32, Vec<u8>)>>,
+    replies: mpsc::Receiver<(io::Result<()>, Vec<u8>)>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+/// Decompresses hunks on its own thread.
+struct Decoder {
+    chd: Chd<BufReader<File>>,
     compressed: Vec<u8>,
 }
 fn invalid(reason: impl ToString) -> io::Error {
@@ -63,7 +76,7 @@ fn add(a: u32, b: u32) -> io::Result<u32> {
         .ok_or_else(|| invalid("disc address outside FAD range"))
 }
 
-impl Cache {
+impl Decoder {
     // The decoder follows self-references recursively. Resolve aliases here to
     // bound malformed chains and reuse the cache for deduplicated hunks.
     fn resolve(&self, mut index: u32) -> io::Result<u32> {
@@ -97,27 +110,110 @@ impl Cache {
         Err(invalid("cyclic or excessively deep CHD hunk reference"))
     }
 
+    fn decode(&mut self, index: u32, data: &mut [u8]) -> io::Result<()> {
+        let index = self.resolve(index)?;
+        let written = self
+            .chd
+            .hunk(index)
+            .map_err(invalid)?
+            .read_hunk_in(&mut self.compressed, data)
+            .map_err(invalid)?;
+        if written != data.len() {
+            return Err(invalid("short CHD hunk"));
+        }
+        Ok(())
+    }
+}
+
+impl Cache {
+    fn new(chd: Chd<BufReader<File>>, hunk_size: usize) -> io::Result<Self> {
+        let hunks = chd.header().hunk_count();
+        let mut decoder = Decoder {
+            chd,
+            compressed: Vec::new(),
+        };
+        let (requests, inbox) = mpsc::channel::<(u32, Vec<u8>)>();
+        let (outbox, replies) = mpsc::channel();
+        let reader = thread::Builder::new()
+            .name("dc-disc".into())
+            .spawn(move || {
+                for (index, mut data) in inbox {
+                    let result = decoder.decode(index, &mut data);
+                    if outbox.send((result, data)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            hunks,
+            index: None,
+            data: vec![0; hunk_size],
+            ahead: None,
+            spare: vec![0; hunk_size],
+            requests: Some(requests),
+            replies,
+            reader: Some(reader),
+        })
+    }
+
+    fn request(&mut self, index: u32) -> io::Result<()> {
+        let data = std::mem::take(&mut self.spare);
+        self.requests
+            .as_ref()
+            .and_then(|requests| requests.send((index, data)).ok())
+            .ok_or_else(|| invalid("disc reader stopped"))?;
+        self.ahead = Some(index);
+        Ok(())
+    }
+
+    /// Wait for the requested hunk, leaving its bytes in `spare`.
+    fn receive(&mut self) -> io::Result<()> {
+        let (result, data) = self
+            .replies
+            .recv()
+            .map_err(|_| invalid("disc reader stopped"))?;
+        self.ahead = None;
+        self.spare = data;
+        result
+    }
+
+    fn load(&mut self, index: u32) -> io::Result<()> {
+        if self.ahead.is_some_and(|ahead| ahead != index) {
+            // Nobody asked for this hunk, so its failure is not an error yet.
+            let _ = self.receive();
+        }
+        if self.ahead.is_none() {
+            self.request(index)?;
+        }
+        self.receive()?;
+        std::mem::swap(&mut self.data, &mut self.spare);
+        self.index = Some(index);
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::MediaHunksDecoded, 1);
+        if index + 1 < self.hunks {
+            self.request(index + 1)?;
+        }
+        Ok(())
+    }
+
     fn read(&mut self, frame: u64, out: &mut [u8]) -> io::Result<()> {
         let per_hunk = (self.data.len() / FRAME) as u64;
-        let index = self.resolve((frame / per_hunk) as u32)?;
+        let index = (frame / per_hunk) as u32;
         if self.index != Some(index) {
-            self.index = None;
-            let written = self
-                .chd
-                .hunk(index)
-                .map_err(invalid)?
-                .read_hunk_in(&mut self.compressed, &mut self.data)
-                .map_err(invalid)?;
-            if written != self.data.len() {
-                return Err(invalid("short CHD hunk"));
-            }
-            #[cfg(feature = "profile")]
-            crate::profile::add(crate::profile::Counter::MediaHunksDecoded, 1);
-            self.index = Some(index);
+            self.load(index)?;
         }
         let offset = (frame % per_hunk) as usize * FRAME;
         out.copy_from_slice(&self.data[offset..offset + out.len()]);
         Ok(())
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -337,12 +433,7 @@ impl Disc {
         } else {
             (0x10, None, cursor)
         };
-        let cache = Cache {
-            chd,
-            index: None,
-            data: vec![0; size],
-            compressed: Vec::new(),
-        };
+        let cache = Cache::new(chd, size)?;
         Ok(Self {
             tracks,
             format,

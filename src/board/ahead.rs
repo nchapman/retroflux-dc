@@ -26,9 +26,21 @@ pub(super) fn needs_clock(phys: u32, value: Option<u32>) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Update the devices at every slice instead, for comparison.
+    pub(crate) static LOCKSTEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Slices whose updates were made together or late.
+    pub(crate) static PASSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl Board {
     /// How many of the coming slices of `slice` cycles only count down.
     pub(crate) fn quiet_slices(&mut self, slice: u32) -> u32 {
+        #[cfg(test)]
+        if LOCKSTEP.get() {
+            return 0;
+        }
         // Profile builds step single instructions, which cannot stop early.
         if cfg!(feature = "profile")
             || self.interrupt().is_some()
@@ -61,6 +73,8 @@ impl Board {
 
     /// Make the updates of slices that `quiet_slices` counted.
     pub(crate) fn advance_quiet(&mut self, cycles: u32) -> Result<(), Fault> {
+        #[cfg(test)]
+        PASSED.set(PASSED.get() + cycles / 448);
         self.advance_devices(cycles, false);
         self.clock_bios(cycles)
     }

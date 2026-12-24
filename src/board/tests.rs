@@ -790,3 +790,132 @@ fn profile_counts_only_dma_beats_before_an_address_error() {
     assert_eq!(counts["dist.dma.bytes.manual"], 4);
     assert_eq!(counts["dist.dma.bytes.channel2"], 0);
 }
+
+// A board whose render of one green strip to VRAM offset 0x10000 has just
+// raised its interrupt.
+fn completed_render(overlap: bool) -> Board {
+    let mut board = Board::default();
+    let Board { pvr, vram, .. } = &mut board;
+    for (addr, value) in [
+        (0x13c, 1),
+        (0x68, 63 << 16),
+        (0x6c, 31 << 16),
+        (0x48, 1),
+        (0x4c, 16),
+        (0x60, 0x10000),
+        (0x44, 5),
+        (0x5c, 1 << 20 | 31 << 10 | 31),
+        (0x148, 0x10000),
+        (0x164, 0x10000),
+        (0x144, 1 << 31),
+    ] {
+        pvr.write(addr, value, vram);
+    }
+    let mut send = |words: [u32; 8]| {
+        pvr.ta(0x1000_0000, &words.map(u32::to_le_bytes).concat(), vram);
+    };
+    let replace = 1 << 29 | 2 << 22 | 1 << 20;
+    send([0x8000_0000, 7 << 29, replace, 0, 0, 0, 0, 0]);
+    for (code, x, y) in [
+        (0xe000_0000, 0f32, 0f32),
+        (0xe000_0000, 64., 0.),
+        (0xe000_0000, 0., 32.),
+        (0xf000_0000, 64., 32.),
+    ] {
+        let z = 1f32.to_bits();
+        send([code, x.to_bits(), y.to_bits(), z, 0, 0, 0xff00_ff00, 0]);
+    }
+    send([0; 8]);
+    if overlap {
+        board.begin_field();
+    }
+    board.pvr.write(0x14, 1, &mut board.vram);
+    if overlap {
+        board.pvr.slow_render();
+    }
+    assert_eq!(board.pvr.advance(1_500_000, &mut board.vram) & 7, 7);
+    assert_eq!(board.pvr.is_landing(), overlap);
+    board
+}
+
+#[test]
+fn a_completed_render_is_in_vram_before_anything_can_observe_it() {
+    const PIXEL: u32 = 0xa501_0000;
+    type Observe = fn(&mut Board) -> u32;
+    let observers: [(&str, Observe); 7] = [
+        ("read", |b| b.read32(PIXEL).unwrap()),
+        ("partial write", |b| {
+            b.write16(PIXEL, 0x1234).unwrap();
+            b.read32(PIXEL).unwrap()
+        }),
+        ("list start", |b| {
+            b.write32(0xa05f_8144, 1 << 31).unwrap();
+            get(b.vram(), 0x2_0000, 4)
+        }),
+        ("next render", |b| {
+            b.write32(0xa05f_8014, 1).unwrap();
+            get(b.vram(), 0x2_0000, 4)
+        }),
+        ("YUV macroblock", |b| {
+            b.write32(0xa05f_814c, 1).unwrap();
+            b.pvr.ta(0x1080_0000, &[9; 384], &mut b.vram);
+            b.read32(PIXEL).unwrap()
+        }),
+        ("vertical blank", |b| {
+            b.pvr.advance(b.pvr.cycles_to_field_end(), &mut b.vram);
+            get(b.vram(), 0x2_0000, 4)
+        }),
+        ("field end", |b| {
+            b.end_field();
+            get(b.vram(), 0x2_0000, 4)
+        }),
+    ];
+    for (name, observe) in observers {
+        let mut expected = completed_render(false);
+        let mut actual = completed_render(true);
+        let seen = observe(&mut expected);
+        assert_ne!(seen, 0, "{name}");
+        assert_eq!(observe(&mut actual), seen, "{name}");
+        actual.end_field();
+        expected.end_field();
+        assert!(actual.vram == expected.vram, "{name}");
+    }
+}
+
+#[test]
+fn only_accesses_to_the_picture_wait_for_a_completed_render() {
+    // Lines of 128 bytes from 0x10000 on the narrow bus, which stripes them
+    // across every other longword of the wide bus.
+    let accesses = [
+        (0xa500_fffc, false),
+        (0xa501_0000, true),
+        (0xa501_0ffc, true),
+        (0xa501_1000, false),
+        (0xa541_0000, false),
+        (0xa401_fff8, false),
+        (0xa402_0000, true),
+        (0xa402_0004, false),
+        (0xa402_1ff8, true),
+        (0xa402_2000, false),
+    ];
+    for (addr, waits) in accesses {
+        for write in [false, true] {
+            let mut expected = completed_render(false);
+            let mut actual = completed_render(true);
+            for board in [&mut expected, &mut actual] {
+                if write {
+                    board.write32(addr, 0x1234_5678).unwrap();
+                }
+            }
+            assert_eq!(
+                actual.read32(addr).unwrap(),
+                expected.read32(addr).unwrap(),
+                "{addr:x}"
+            );
+            assert_eq!(actual.pvr.is_landing(), !waits, "{addr:x}");
+            actual.end_field();
+            expected.end_field();
+            assert!(actual.vram == expected.vram, "{addr:x}");
+        }
+    }
+}

@@ -124,14 +124,7 @@ impl Render<'_> {
         if workers <= 1 {
             run();
         } else {
-            thread::scope(|scope| {
-                for _ in 1..workers {
-                    if thread::Builder::new().spawn_scoped(scope, run).is_err() {
-                        break;
-                    }
-                }
-                run();
-            });
+            thread::scope(|scope| share(scope, workers, &run));
         }
         #[cfg(feature = "profile")]
         {
@@ -172,14 +165,7 @@ impl Render<'_> {
                 let Some((i, row)) = next else { break };
                 row.row(i * 32, pass, prims);
             };
-            thread::scope(|scope| {
-                for _ in 1..workers {
-                    if thread::Builder::new().spawn_scoped(scope, run).is_err() {
-                        break;
-                    }
-                }
-                run();
-            });
+            thread::scope(|scope| share(scope, workers, &run));
         }
         #[cfg(feature = "profile")]
         for row in rows {
@@ -188,6 +174,25 @@ impl Render<'_> {
             add(Counter::PvrSamples, row.work[1]);
         }
     }
+}
+
+/// Run `work` on `workers` threads including this one. Each new thread takes
+/// over half of the starting still to be done, as one takes a noticeable part
+/// of a whole render.
+fn share<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    mut workers: usize,
+    work: &'scope (impl Fn() + Sync),
+) {
+    while workers > 1 {
+        let theirs = workers / 2;
+        let start = move || share(scope, theirs, work);
+        if thread::Builder::new().spawn_scoped(scope, start).is_err() {
+            break;
+        }
+        workers -= theirs;
+    }
+    work();
 }
 
 #[inline(always)]
