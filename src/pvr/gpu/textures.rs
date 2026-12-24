@@ -5,10 +5,15 @@ use std::collections::HashMap;
 
 /// Texels that fit, at one word each.
 pub(super) const CAPACITY: u32 = 1 << 24;
+/// Textures to keep track of. With the texels, this bounds the items.
+const COUNT: u32 = 1 << 12;
 /// In place of a position: decode from VRAM while drawing.
 pub(super) const ABSENT: u32 = u32::MAX;
 /// Texels that one item decodes. Matches the shader.
 const ITEM: u32 = 1024;
+// Each of up to 11 levels can end in a partly used item. One dispatch may have
+// this many on any device.
+const _: () = assert!(CAPACITY / ITEM + COUNT * 11 <= 65535);
 
 /// Everything that decides which texels memory decodes to. Palettes apply
 /// when drawing, so that changing one leaves the texture alone.
@@ -141,7 +146,8 @@ impl Textures {
     }
 
     /// Find room for every texture of a scene, and list what must be decoded
-    /// before it is drawn. Returns their positions in order.
+    /// before it is drawn. Returns their positions in order, or decodes nothing
+    /// if they do not all fit.
     pub fn place(&mut self, used: &[Texture], capacity: u32, items: &mut Vec<Item>) -> Vec<u32> {
         items.clear();
         let mut places = Vec::with_capacity(used.len());
@@ -154,15 +160,21 @@ impl Textures {
             places.clear();
             places.extend(used.iter().map(|&t| self.find(t, capacity, items)));
         }
+        if places.contains(&ABSENT) {
+            *self = Self::default();
+            items.clear();
+            places.fill(ABSENT);
+        }
         places
     }
 
     fn find(&mut self, texture: Texture, capacity: u32, items: &mut Vec<Item>) -> u32 {
+        let full = self.entries.len() >= COUNT as usize;
         let entry = match self.entries.entry(texture) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 let texels = texture.texels();
-                if texels > capacity - self.end {
+                if full || texels > capacity - self.end {
                     return ABSENT;
                 }
                 let at = self.end;
@@ -210,15 +222,32 @@ mod tests {
     }
 
     #[test]
-    fn a_full_buffer_keeps_only_the_scene_and_leaves_out_what_cannot_fit() {
+    fn a_full_buffer_keeps_only_the_scene_and_nothing_of_one_that_cannot_fit() {
         let mut textures = Textures::default();
         place(&mut textures, &[at(1), at(2)], 2048);
         assert_eq!(
             place(&mut textures, &[at(2), at(3)], 2048),
             (vec![0, 1024], 2)
         );
-        let (places, items) = place(&mut textures, &[at(4), at(5), at(6), at(4)], 2048);
-        assert_eq!((places, items), (vec![0, 1024, ABSENT, 0], 2));
+        for _ in 0..2 {
+            assert_eq!(
+                place(&mut textures, &[at(4), at(5), at(6), at(4)], 2048),
+                (vec![ABSENT; 4], 0)
+            );
+        }
+        assert_eq!(place(&mut textures, &[at(4)], 2048), (vec![0], 1));
+    }
+
+    #[test]
+    fn a_scene_has_as_many_textures_as_one_dispatch_can_decode() {
+        let mut textures = Textures::default();
+        // The most levels, and the most items for each texel.
+        let tiny = |n: u32| Texture::new(0, 1 << 31 | n, 0);
+        let used: Vec<_> = (0..COUNT).map(tiny).collect();
+        assert_eq!(place(&mut textures, &used, CAPACITY).1, used.len() * 4);
+        let used: Vec<_> = (0..=COUNT).map(tiny).collect();
+        let (places, items) = place(&mut textures, &used, CAPACITY);
+        assert_eq!((places, items), (vec![ABSENT; used.len()], 0));
     }
 
     #[test]

@@ -104,6 +104,8 @@ fn texel(t: Texture, k: Colors, place: u32, p: vec2u) -> vec4f {
     if is_paletted(t.format) {
         c |= t.tcw >> 17u & select(0x300u, 0x3f0u, t.format == 5u);
         c = tables[PALETTE + c];
+        // Dividing can round differently.
+        if g.palette_format == ARGB8888 { return unpack4x8unorm(c).zyxw; }
     }
     return vec4f(vec4u(c | k.solid) >> k.shift & k.mask) / vec4f(k.mask);
 }

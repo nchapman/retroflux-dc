@@ -659,6 +659,7 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
     // A machine keeps track of what the GPU has of its own memory.
     let mut memories = [vram.clone(), vram];
     let mut distinct = std::collections::BTreeSet::<u32>::new();
+    let mut altered = 0;
     for case in 0..8 * 16 * 3 {
         let (format, flags, size) = (case % 8, case / 8 % 16, case / 128);
         let size = [6 << 3, 4, 5 << 3 | 5][size as usize];
@@ -670,8 +671,12 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
         };
         let tcw = flags >> 2 << 30 | format << 27 | (flags & 3) << 25 | bank << 21 | 0x1000;
         let (_, uv, step) = sweep(size, tcw);
-        for filter in [0, 1 << 13] {
-            let t = textured_corner(size | filter, tcw, uv, step);
+        // Mipmaps from the larger levels down to the last.
+        let sweeps = [(0, 1.), (1 << 13, 1.), (1 << 13, 8.), (1 << 13, 128.)];
+        let count = if tcw >> 31 == 0 { 2 } else { 4 };
+        for (filter, scale) in sweeps.into_iter().take(count) {
+            let t = textured_corner(size | filter, tcw, uv, step.map(|n| n * scale));
+            let mut before = Vec::new();
             // Again as it was, with another palette, then with new memory.
             for change in 0..4u32 {
                 let pictures = [0, 1].map(|i| {
@@ -683,19 +688,43 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
                 });
                 assert!(
                     pictures[0] == pictures[1],
-                    "tcw {tcw:08x} size {size:02x} filter {filter:x} change {change}"
+                    "tcw {tcw:08x} size {size:02x} filter {filter:x} scale {scale} change {change}"
                 );
+                altered += u32::from(change == 3 && pictures[0] != before);
                 distinct.extend(&pictures[0]);
+                [before, _] = pictures;
                 if change == 2 {
-                    let at = 0x8000 + (case as usize * 977 + 13) % 0x4000;
+                    // Most of the smallest texture, or of a codebook.
                     for vram in &mut memories {
-                        vram.written(at, 256)[at..at + 256].fill(case as u8);
+                        for b in &mut vram.written(0x8000, 0x700)[0x8000..0x8700] {
+                            *b ^= case as u8 | 1;
+                        }
                     }
                 }
             }
         }
     }
     assert!(distinct.len() > 1000, "{}", distinct.len());
+    assert!(altered > 400, "{altered}");
+    assert_eq!(machines.map(|p| p.gpu.unwrap().decodes()), [true, false]);
+}
+
+#[test]
+fn a_scene_of_very_many_textures_is_drawn() {
+    let (mut p, _) = setup();
+    regs(
+        &mut p,
+        &mut Vram::default(),
+        &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16)],
+    );
+    let mut vram = Vram::default();
+    vram.written(0, 0x80_0000).fill(0xff);
+    let mut pass = ta::Pass::default();
+    // Eight by eight mipmaps, each decoded in four parts.
+    pass.triangles = (0..1 << 14)
+        .map(|n| textured_corner(1 << 13, 1 << 31 | 1 << 27 | (n * 16), [0.; 2], [0.01; 2]))
+        .collect();
+    assert_eq!(p.render_now(&mut vram, &[pass]).pixels[0], 0xffff_ffff);
 }
 
 #[test]
