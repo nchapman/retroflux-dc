@@ -70,10 +70,16 @@ impl Gpu {
         Self(Arc::new(Mutex::new(Renderer::new().unwrap())))
     }
 
-    /// Leave room for this many decoded texels.
+    /// Leave room for this many decoded texels in memory not drawn from yet.
     #[cfg(test)]
     pub(super) fn limit_textures(&self, texels: u32) {
         self.lock().capacity = texels;
+    }
+
+    /// Whether the last render decoded a texture in advance.
+    #[cfg(test)]
+    pub(super) fn decodes(&self) -> bool {
+        !self.lock().item_list.is_empty()
     }
 
     #[cfg(test)]
@@ -356,9 +362,8 @@ impl Renderer {
     fn place_textures(&mut self, vram: &mut Mirror) -> bool {
         let memory = vram.gpu.as_mut().expect("VRAM was just uploaded");
         let used = &self.scene.textures;
-        let places = memory
-            .textures
-            .place(used, self.capacity, &mut self.item_list);
+        let capacity = (memory.texels.size() / 4) as u32;
+        let places = memory.textures.place(used, capacity, &mut self.item_list);
         let decoded = !places.contains(&textures::ABSENT);
         self.scene.place(places);
         let bytes = bytemuck::cast_slice(&self.item_list);
@@ -372,7 +377,6 @@ impl Renderer {
         let mut pass = commands.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.decoder);
         pass.set_bind_group(0, &group, &[]);
-        // Everything that fits is far fewer than a dispatch may have.
         pass.dispatch_workgroups(self.item_list.len() as u32, 1, 1);
     }
 
