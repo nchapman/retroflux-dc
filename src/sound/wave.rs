@@ -14,12 +14,23 @@ impl WaveRam for Vec<u8> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Wave {
     bytes: Box<[u8]>,
     /// The longword each store replaced, oldest first.
     replaced: Vec<(u32, [u8; 4])>,
     journaling: bool,
+}
+
+/// A copy has nothing to take back.
+impl Clone for Wave {
+    fn clone(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            replaced: Vec::new(),
+            journaling: false,
+        }
+    }
 }
 
 impl Wave {
@@ -47,6 +58,20 @@ impl Wave {
         for (at, bytes) in self.replaced.drain(kept..).rev() {
             self.bytes[at as usize..][..4].copy_from_slice(&bytes);
         }
+    }
+
+    /// A copy from when there were only `kept`.
+    pub(super) fn before(&self, kept: usize) -> Self {
+        let mut wave = self.clone();
+        for (at, bytes) in self.replaced[kept..].iter().rev() {
+            wave.bytes[*at as usize..][..4].copy_from_slice(bytes);
+        }
+        wave
+    }
+
+    /// Make the `count` oldest permanent.
+    pub(super) fn confirm(&mut self, count: usize) {
+        self.replaced.drain(..count);
     }
 }
 

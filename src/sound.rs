@@ -78,6 +78,22 @@ impl Sound {
         self.wave.undo(mark.stores);
     }
 
+    /// Like a copy that is then rewound, without copying the journal.
+    fn before(&self, mark: &Mark, queued: usize) -> Self {
+        let mut aica = self.aica.clone();
+        aica.copy_state(&mark.aica);
+        aica.keep_queued(queued);
+        let mut arm = self.arm.clone();
+        arm.copy_state(&mark.arm);
+        Self {
+            wave: self.wave.before(mark.stores),
+            aica,
+            arm,
+            phase: self.phase,
+            overshoot: mark.overshoot,
+        }
+    }
+
     pub(crate) fn read(&mut self, addr: u32, size: usize) -> u32 {
         self.aica.read(addr, size)
     }
