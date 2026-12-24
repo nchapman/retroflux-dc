@@ -31,6 +31,7 @@ name = "native_retroflux_dc"
 [features]
 diagnostics = ["dep:retroflux-trace"]
 profile = []
+timeline = []
 
 [dependencies]
 blake3 = "1.8"
@@ -55,6 +56,11 @@ tempfile = "3"
 retroflux-core.workspace = true
 retroflux-test-host.workspace = true
 serde_json = "1"
+
+# Examples are only built by default. This one has tests.
+[[example]]
+name = "profile_replay"
+test = true
 
 # The tests step millions of instructions. Overflow checks stay on.
 [profile.test]

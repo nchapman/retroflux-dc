@@ -1,4 +1,5 @@
 //! Image layout and sector conversion (Flycast core/imgread; see docs/gdrom.md).
+use crate::timeline::{Span, span};
 use chd::{
     Chd,
     header::Header,
@@ -158,6 +159,7 @@ impl Cache {
             .spawn(move || {
                 for (index, mut data) in inbox {
                     let result = (!skips.load(Ordering::Relaxed)).then(|| {
+                        let _span = span(Span::Disc);
                         // Every machine with this disc needs the thread, so a
                         // hunk that breaks the decoder is only unreadable.
                         catch_unwind(AssertUnwindSafe(|| decode(index, &mut data)))
@@ -213,6 +215,7 @@ impl Cache {
     fn rest(&mut self) {
         self.ahead = false;
         self.skip.store(true, Ordering::Relaxed);
+        let _span = (!self.asked.is_empty()).then(|| span(Span::WaitDisc));
         while !self.asked.is_empty() && self.receive().is_ok() {}
         self.skip.store(false, Ordering::Relaxed);
     }
@@ -242,6 +245,7 @@ impl Cache {
         }
         loop {
             let Some((i, result, data)) = self.ready.pop_front() else {
+                let _span = span(Span::WaitDisc);
                 self.receive()?;
                 continue;
             };

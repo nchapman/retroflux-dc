@@ -10,6 +10,7 @@
 //! its lead is kept. The state at the end is worked out if anything asks.
 use super::{Mark, SAMPLE_CLOCKS, Sound};
 use crate::snapshot::Field;
+use crate::timeline::{Span, span};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -269,7 +270,9 @@ fn serve(shared: &Shared) {
         if close.0.posted.load(Ordering::Acquire) {
             match close.0.take() {
                 Slot::Ready(mut job) => {
+                    let running = span(Span::Sound);
                     job.run(close.0);
+                    running.end();
                     close.0.finish(Slot::Done(job));
                 }
                 Slot::Closed => return,
@@ -592,6 +595,10 @@ impl Deferred {
             if ahead.elapsed == 0 {
                 return ahead.line;
             }
+            if let Some(line) = worker.shared.line(ahead.elapsed) {
+                return line;
+            }
+            let _span = span(Span::WaitSound);
             let mut polls = 0;
             loop {
                 if let Some(line) = worker.shared.line(ahead.elapsed) {
@@ -620,6 +627,7 @@ impl Deferred {
             };
             self.finish(job);
         }
+        let _span = span(Span::HostSound);
         let sound = self.sound.as_mut().expect("returned sound");
         for input in self.pending.drain(..) {
             sound.tick::<true>(input);
@@ -629,6 +637,7 @@ impl Deferred {
 
     /// Have the worker's job back as soon as it can stop.
     fn recall(&mut self) -> Result<Job, Failed> {
+        let _span = span(Span::WaitSound);
         let worker = self.worker.as_ref().expect("sound worker");
         let elapsed = self.ahead.map_or(0, |ahead| ahead.elapsed);
         worker.shared.limit.store(elapsed, Ordering::Relaxed);
@@ -648,6 +657,7 @@ impl Deferred {
         if ahead.is_some() && elapsed < STRIDE {
             self.wary = STRIDE;
         }
+        let _span = span(Span::HostSound);
         job.settle(elapsed);
         self.accept(job);
     }
@@ -748,6 +758,7 @@ impl Deferred {
         };
         let mut sound = self.sound.take().expect("sound at home");
         if limit > 0 {
+            let _span = span(Span::HostSound);
             // Finish the backlog here. Then the interrupt line is known, and
             // polling it does not take the job back before it has started.
             for input in self.pending.drain(..) {
