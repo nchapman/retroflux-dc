@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 // Ticks per hand-off. A register read can wait for at most one batch.
-const BATCH: usize = 64;
+const BATCH: usize = 16;
 // Sleeping and waking cost more than a batch, so poll for a while first.
 const SPINS: usize = 4000;
 
