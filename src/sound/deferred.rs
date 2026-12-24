@@ -4,13 +4,12 @@
 //! The guest sees the same order of events whatever the host timing.
 use super::{SAMPLE_CLOCKS, Sound};
 use crate::snapshot::Field;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-// Ticks per hand-off: long enough to pay for waking a sleeping thread,
-// short enough that a register poll does not wait on much work.
-const BATCH: usize = 16;
-
+// Ticks per hand-off. A register read can wait for at most one batch.
+const BATCH: usize = 64;
+// Sleeping and waking cost more than a batch, so poll for a while first.
 const SPINS: usize = 4000;
 
 struct Job {
@@ -26,51 +25,117 @@ impl Job {
     }
 }
 
-/// Spin briefly before sleeping: a wake-up costs more than a whole batch.
-fn receive(channel: &Receiver<Job>) -> Option<Job> {
-    for _ in 0..SPINS {
-        match channel.try_recv() {
-            Ok(job) => return Some(job),
-            Err(TryRecvError::Disconnected) => return None,
-            Err(TryRecvError::Empty) => std::hint::spin_loop(),
-        }
-    }
-    channel.recv().ok()
+/// The one job in flight. The CPU thread takes back a job that has not
+/// started, so it never depends on the host scheduling the worker promptly.
+enum Slot {
+    Idle,
+    Ready(Job),
+    Running,
+    Done(Job),
+    Closed,
 }
 
 struct Worker {
-    jobs: Option<Sender<Job>>,
-    done: Receiver<Job>,
+    slot: Arc<Mutex<Slot>>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
+    // Jobs run outside the lock, so a panic cannot leave a slot half written.
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn serve(slot: &Mutex<Slot>) {
+    // Leave `Closed` behind on any exit, including a panic in the job.
+    struct Close<'a>(&'a Mutex<Slot>);
+    impl Drop for Close<'_> {
+        fn drop(&mut self) {
+            *lock(self.0) = Slot::Closed;
+        }
+    }
+    let close = Close(slot);
+    let mut idle = 0;
+    loop {
+        let mut current = lock(close.0);
+        if matches!(*current, Slot::Closed) {
+            return;
+        }
+        if matches!(*current, Slot::Ready(_)) {
+            let Slot::Ready(mut job) = std::mem::replace(&mut *current, Slot::Running) else {
+                unreachable!("checked above")
+            };
+            drop(current);
+            job.run();
+            *lock(close.0) = Slot::Done(job);
+            idle = 0;
+            continue;
+        }
+        drop(current);
+        idle += 1;
+        if idle < SPINS {
+            std::hint::spin_loop();
+        } else {
+            // A token from `unpark` makes this return at once, so a job
+            // published after the check above is not missed.
+            thread::park();
+            idle = 0;
+        }
+    }
 }
 
 impl Worker {
     fn spawn() -> std::io::Result<Self> {
-        let (jobs, inbox) = channel::<Job>();
-        let (outbox, done) = channel();
+        let slot = Arc::new(Mutex::new(Slot::Idle));
+        let shared = Arc::clone(&slot);
         let thread = thread::Builder::new()
             .name("dc-sound".into())
-            .spawn(move || {
-                while let Some(mut job) = receive(&inbox) {
-                    job.run();
-                    if outbox.send(job).is_err() {
-                        break;
-                    }
-                }
-            })?;
+            .spawn(move || serve(&shared))?;
         Ok(Self {
-            jobs: Some(jobs),
-            done,
+            slot,
             thread: Some(thread),
         })
+    }
+
+    fn submit(&self, job: Job) {
+        *lock(&self.slot) = Slot::Ready(job);
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+
+    /// Take the job back unless it is running right now.
+    fn reclaim(&self) -> Option<Job> {
+        let mut slot = lock(&self.slot);
+        match std::mem::replace(&mut *slot, Slot::Idle) {
+            Slot::Ready(job) | Slot::Done(job) => Some(job),
+            Slot::Running => {
+                *slot = Slot::Running;
+                None
+            }
+            Slot::Idle | Slot::Closed => {
+                *slot = Slot::Closed;
+                drop(slot);
+                panic!("sound worker failed");
+            }
+        }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         // An export may be unloaded as soon as the machine is destroyed.
-        drop(self.jobs.take());
         if let Some(thread) = self.thread.take() {
+            // A running job overwrites this with `Done`; close again then.
+            while !thread.is_finished() {
+                let mut slot = lock(&self.slot);
+                if !matches!(*slot, Slot::Running) {
+                    *slot = Slot::Closed;
+                }
+                drop(slot);
+                thread.thread().unpark();
+                thread::yield_now();
+            }
             let _ = thread.join();
         }
     }
@@ -160,11 +225,21 @@ impl Deferred {
     #[inline(never)]
     fn catch_up(&mut self) {
         if self.sound.is_none() {
-            let done = self
-                .worker
-                .as_ref()
-                .and_then(|worker| receive(&worker.done));
-            self.accept(done.expect("sound worker failed"));
+            let worker = self.worker.as_ref().expect("sound worker");
+            let mut polls = 0;
+            let mut job = loop {
+                if let Some(job) = worker.reclaim() {
+                    break job;
+                }
+                polls += 1;
+                if polls < SPINS {
+                    std::hint::spin_loop();
+                } else {
+                    thread::yield_now();
+                }
+            };
+            job.run();
+            self.accept(job);
         }
         let sound = self.sound.as_mut().expect("returned sound");
         for input in self.pending.drain(..) {
@@ -204,29 +279,30 @@ impl Deferred {
 
     fn hand_off(&mut self) {
         if self.sound.is_none() {
-            let done = self.worker.as_ref().map(|worker| worker.done.try_recv());
-            match done {
-                Some(Ok(job)) => self.accept(job),
-                Some(Err(TryRecvError::Empty)) => return,
-                _ => panic!("sound worker failed"),
+            let worker = self.worker.as_ref().expect("sound worker");
+            let Some(mut job) = worker.reclaim() else {
+                return;
+            };
+            if !job.inputs.is_empty() {
+                // Not started yet. Grow the job instead of waiting for it.
+                job.inputs.append(&mut self.pending);
+                worker.submit(job);
+                return;
             }
+            self.accept(job);
         }
         if self.worker.is_none() {
             self.worker = Worker::spawn().ok();
         }
-        let Some(jobs) = self.worker.as_ref().and_then(|w| w.jobs.as_ref()) else {
+        let Some(worker) = &self.worker else {
             self.enabled = false;
             self.settle();
             return;
         };
-        let job = Job {
+        worker.submit(Job {
             sound: self.sound.take().expect("sound at home"),
             inputs: std::mem::replace(&mut self.pending, std::mem::take(&mut self.spare)),
-        };
-        if let Err(lost) = jobs.send(job) {
-            self.accept(lost.0);
-            panic!("sound worker failed");
-        }
+        });
     }
 }
 
@@ -282,6 +358,20 @@ mod tests {
             assert_eq!(bytes(&lagging), bytes(&direct));
         }
         assert!(lagging.worker.is_some() || cfg!(feature = "profile"));
+    }
+
+    #[test]
+    fn dropping_a_busy_machine_joins_its_worker() {
+        for ticks in [16, 17, 200] {
+            let mut lagging = Deferred::default();
+            lagging.begin_field();
+            for _ in 0..ticks {
+                lagging.advance_scheduled(SAMPLE_CLOCKS, true, || [0; 2]);
+            }
+            let slot = lagging.worker.as_ref().map(|w| Arc::downgrade(&w.slot));
+            drop(lagging);
+            assert!(slot.is_none_or(|slot| slot.upgrade().is_none()));
+        }
     }
 
     #[test]
