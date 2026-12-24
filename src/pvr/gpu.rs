@@ -36,15 +36,30 @@ static SHARED: Mutex<Weak<Mutex<Renderer>>> = Mutex::new(Weak::new());
 impl Gpu {
     pub(crate) fn open() -> std::result::Result<Self, String> {
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(live) = shared.upgrade()
-            && !live.is_poisoned()
+        if let Some(live) = shared.upgrade().map(Self)
+            && live.is_usable()
         {
-            return Ok(Self(live));
+            return Ok(live);
         }
         let renderer = Renderer::new().map_err(|e| format!("Dreamcast needs a GPU: {e}"))?;
         let gpu = Arc::new(Mutex::new(renderer));
         *shared = Arc::downgrade(&gpu);
         Ok(Self(gpu))
+    }
+
+    /// A panic while drawing may have left the renderer half updated.
+    pub(super) fn is_usable(&self) -> bool {
+        !self.0.is_poisoned()
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison(&self) {
+        let gpu = self.clone();
+        let unwound = std::thread::spawn(move || {
+            let _guard = gpu.0.lock();
+            panic!("render failed");
+        });
+        assert!(unwound.join().is_err());
     }
 
     /// A device that no other machine shares.
@@ -87,6 +102,9 @@ pub(super) struct Memory {
     group: wgpu::BindGroup,
 }
 
+/// Set to accept a Vulkan driver that draws on the CPU, as in CI.
+const SOFTWARE_GPU: &str = "RETROFLUX_DC_SOFTWARE_GPU";
+
 struct Renderer {
     id: u64,
     device: wgpu::Device,
@@ -128,6 +146,12 @@ impl Renderer {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))?;
+        // wgpu offers a CPU rasterizer when there is nothing better. It is far
+        // too slow to play on, but tests may ask for it.
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu && std::env::var_os(SOFTWARE_GPU).is_none() {
+            return Err(format!("only a software GPU was found: {}", info.name).into());
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
         // wgpu's default handler panics on whichever thread notices. Record the
         // failure instead, so the render that hit it can be repeated.

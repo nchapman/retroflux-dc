@@ -1034,6 +1034,13 @@ fn draw(p: &mut Pvr, triangles: Vec<ta::Triangle>) -> Surface {
     p.render_now(&mut Vram::default(), &[pass])
 }
 
+/// Like `draw`, in a second pass, where opaque polygons do blend.
+fn draw_later(p: &mut Pvr, triangles: Vec<ta::Triangle>) -> Surface {
+    let mut pass = ta::Pass::default();
+    pass.triangles = triangles;
+    p.render_now(&mut Vram::default(), &[ta::Pass::default(), pass])
+}
+
 fn sized(tiles: [u32; 2]) -> Pvr {
     let mut p = Pvr::default();
     let clip = tiles.map(|n| (n * 32 - 1) << 16);
@@ -1059,7 +1066,7 @@ fn each_triangle_reads_what_the_last_one_left_in_the_secondary_buffer() {
         flat(0, doubled, 1., 60.),
         flat(0, ONE_ZERO | FROM_SECONDARY, 1., 60.),
     ];
-    let surface = draw(&mut sized([2, 2]), triangles);
+    let surface = draw_later(&mut sized([2, 2]), triangles);
     assert_eq!(surface.pixels[0] & 0xff_ffff, 0x80_8080);
 }
 
@@ -1073,7 +1080,7 @@ fn a_two_volume_polygon_blends_each_side_its_own_way() {
         v.attr[1].color = [16. / 255.; 4];
     }
     // The volume ends inside a tile, and its box covers more than it does.
-    let surface = draw(&mut sized([2, 2]), vec![ground, receiver, face(40.)]);
+    let surface = draw_later(&mut sized([2, 2]), vec![ground, receiver, face(40.)]);
     let at = |x: usize, y: usize| surface.pixels[y * 64 + x] & 0xff;
     assert_eq!([at(0, 0), at(34, 2), at(2, 34)], [0x30; 3]);
     assert_eq!([at(42, 2), at(20, 30), at(2, 42)], [0x40; 3]);
@@ -1106,6 +1113,20 @@ fn a_lost_gpu_is_replaced_without_changing_the_picture() {
     assert_ne!(before[0] & 0xff_ffff, 0);
     p.gpu().lose();
     assert!(render(&mut p) == before);
+}
+
+#[test]
+fn a_reset_machine_keeps_its_gpu_unless_drawing_on_it_panicked() {
+    let mut old = Pvr {
+        gpu: Some(gpu::Gpu::private()),
+        ..Pvr::default()
+    };
+    let mut fresh = Pvr::default();
+    fresh.inherit_gpu(&old);
+    assert!(fresh.gpu.is_some());
+    old.gpu().poison();
+    fresh.inherit_gpu(&old);
+    assert!(fresh.gpu.is_none());
 }
 
 #[test]
@@ -1298,7 +1319,7 @@ fn background_tag_uses_narrow_bus_and_lut_fog_interpolates() {
             (0x88, 1f32.to_bits()),
             (0xb0, 0x00ff00),
             (0xb8, 0x8400),
-            (0x200, 0xff00),
+            (0x200, 0xfe00), // off the edge between two output levels
         ],
     );
     write_word(&mut v, 0x404, REPLACE & !(3 << 22));
@@ -1340,4 +1361,68 @@ fn full_viewport_user_clip_is_disabled_and_culling_respects_strip_parity() {
     );
     render(&mut p, &mut v);
     assert!(p.scanout(&v).pixels.iter().all(|&c| c == 0xfff80000));
+}
+
+#[test]
+fn table_fog_thickens_with_distance() {
+    // Each table entry holds its own index, so a white fog shows which was read.
+    for (z, index) in [(0.25, 0), (1., 0), (4., 32), (16., 64)] {
+        let mut p = sized([2, 2]);
+        let mut v = Vram::default();
+        for i in 0..128 {
+            p.write(0x200 + 4 * i, i << 8 | i, &mut v);
+        }
+        p.write(0xb0, 0xffffff, &mut v);
+        p.write(0xb8, 0x8000, &mut v); // density 1.0
+        let mut t = flat(0, 1 << 29, 0., 60.);
+        for q in &mut t.v {
+            q.z = z;
+        }
+        assert_eq!(draw(&mut p, vec![t]).pixels[0] & 255, index, "1/W {z}");
+    }
+}
+
+#[test]
+fn opaque_polygons_replace_the_picture_in_the_first_pass_only() {
+    let pass = |gray| {
+        let mut pass = ta::Pass::default();
+        pass.triangles = vec![flat(0, 1 << 29 | 1 << 26 | 2 << 22, gray, 60.)];
+        pass
+    };
+    let mut p = sized([2, 2]);
+    let mut first = pass(0.5);
+    first.triangles.extend(pass(0.25).triangles);
+    let mut v = Vram::default();
+    let s = p.render_now(&mut v, &[first]);
+    assert_eq!(s.pixels[0] & 255, 0x40);
+    let s = p.render_now(&mut v, &[pass(0.5), pass(0.25)]);
+    assert_eq!(s.pixels[0] & 255, 0xc0);
+}
+
+#[test]
+fn compressed_mipmaps_are_twiddled_whatever_the_scan_order_bit_says() {
+    let (p, mut v) = setup();
+    for i in 0..4 {
+        v[8 + i * 2..10 + i * 2].copy_from_slice(&0xf800u16.to_le_bytes());
+        v[16 + i * 2..18 + i * 2].copy_from_slice(&0x001fu16.to_le_bytes());
+    }
+    v[2048..2054].fill(1); // the smaller levels
+    v[2054..2070].fill(2);
+    let tcw = 1 << 31 | 1 << 30 | 1 << 27;
+    let twiddled = texel(&p, &v, 0, tcw, [0.01; 2]);
+    assert_eq!(twiddled, 0xff0000ff);
+    assert_eq!(texel(&p, &v, 0, tcw | 1 << 26, [0.01; 2]), twiddled);
+}
+
+#[test]
+fn a_volume_shades_only_the_tiles_its_user_clip_allows() {
+    for (mode, shaded) in [(0, [true, true]), (2, [true, false]), (3, [false, true])] {
+        let mut receiver = flat(0, 1 << 29 | 2 << 22, 1., 200.);
+        receiver.m.pcw = 0x80;
+        let mut volume = face(200.);
+        volume.m.pcw = mode << 16;
+        volume.m.clip = [0; 4];
+        let s = draw(&mut sized([2, 2]), vec![receiver, volume]);
+        assert_eq!([0, 40].map(|x| s.pixels[x] & 255 != 255), shaded, "{mode}");
+    }
 }

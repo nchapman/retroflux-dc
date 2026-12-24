@@ -77,6 +77,8 @@ pub(super) struct Scene {
     /// Every page of VRAM that a texture in the scene can touch.
     pub textures: Pages,
     order: Vec<(f32, u32)>,
+    /// Triangles belong to the first pass of the render.
+    first_pass: bool,
     /// A limit was reached.
     full: bool,
 }
@@ -101,6 +103,7 @@ impl Scene {
         self.textures.clear();
         self.full = false;
         for (index, pass) in passes.iter().enumerate() {
+            self.first_pass = index == 0;
             if index > 0 && !pass.keep_z {
                 self.steps.push(Step::ClearDepth);
             }
@@ -181,8 +184,14 @@ impl Scene {
             self.full = true;
             return;
         }
+        let mut blend = (m.tsp[usize::from(side == Side::Shadowed)] >> 24) as u8;
+        if self.first_pass && m.list == 0 {
+            // Nothing lies behind these, so they replace the picture whatever
+            // their factors say. The buffer selection still counts.
+            blend = blend & 3 | 1 << 5;
+        }
         let state = State {
-            blend: (m.tsp[usize::from(side == Side::Shadowed)] >> 24) as u8,
+            blend,
             depth: depth as u8,
             write,
             rejects: m.list == 4 || side != Side::Both || clips(m, view.size),
@@ -251,7 +260,7 @@ impl Scene {
                 let before = listed;
                 for y in span(|v| v.y, down) {
                     for x in span(|v| v.x, across) {
-                        if !reaches(&volume, [x, y]) {
+                        if !in_clip(&t.m, [x, y]) || !reaches(&volume, [x, y]) {
                             continue;
                         }
                         // Leave room for the mark that ends the group.
@@ -302,6 +311,17 @@ fn depth_state(m: &Material, autosort: bool) -> (u32, bool) {
     (mode, write)
 }
 
+/// The user clip of a header leaves a tile visible.
+fn in_clip(m: &Material, [x, y]: [usize; 2]) -> bool {
+    let [left, top, right, bottom] = m.clip.map(|n| n as usize);
+    let inside = (left..=right).contains(&x) && (top..=bottom).contains(&y);
+    match m.pcw >> 16 & 3 {
+        2 => inside,
+        3 => !inside,
+        _ => true,
+    }
+}
+
 /// The user clip rectangle removes something.
 fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
     let [a, b, c, d] = m.clip.map(|n| n as usize);
@@ -314,7 +334,7 @@ fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
 fn texture(tsp: u32, tcw: u32, stride: usize) -> (usize, usize) {
     let bit = |n: u32| tcw >> n & 1 != 0;
     let paletted = matches!(tcw >> 27 & 7, 5 | 6);
-    let planar = bit(26) && !paletted;
+    let planar = bit(26) && !paletted && !(bit(30) && bit(31));
     let width = 8usize << (tsp >> 3 & 7);
     let height = 8usize << (tsp & 7);
     let texels = if bit(31) && !planar {

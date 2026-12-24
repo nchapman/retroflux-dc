@@ -60,7 +60,8 @@ struct In {
 }
 // Attributes are multiplied by reciprocal depth and vary linearly on screen.
 struct Varying {
-    @builtin(position) pos: vec4f,
+    // Later passes compare for equal depth, possibly in another pipeline.
+    @invariant @builtin(position) pos: vec4f,
     @location(0) uv: vec4f,
     @location(1) color0: vec4f,
     @location(2) offset0: vec4f,
@@ -127,8 +128,10 @@ fn level(tsp: u32, tcw: u32, lod: u32) -> Texture {
     t.tcw = tcw;
     t.format = tcw >> 27u & 7u;
     let paletted = t.format == 5u || t.format == 6u;
-    t.planar = (tcw & (1u << 26u)) != 0u && !paletted;
     t.vq = (tcw & (1u << 30u)) != 0u;
+    // Compressed mipmaps are always twiddled.
+    let twiddled = paletted || (t.vq && (tcw >> 31u) != 0u);
+    t.planar = (tcw & (1u << 26u)) != 0u && !twiddled;
     t.base = (tcw & 0x1fffffu) * 8u;
     let width = 8u << (tsp >> 3u & 7u);
     if (tcw >> 31u) != 0u && !t.planar {
@@ -241,8 +244,9 @@ fn sample(tsp: u32, tcw: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool) -> v
     return c;
 }
 
+// `z` is already 1/W, which shrinks with distance along with the table index.
 fn fog(z: f32) -> f32 {
-    let arg = clamp(g.fog_density / z, 1.0, 255.9999);
+    let arg = clamp(g.fog_density * z, 1.0, 255.9999);
     let exponent = (bitcast<u32>(arg) >> 23u) - 127u;
     let m = arg * 16.0 / f32(1u << exponent) - 16.0;
     let pair = tables[16u * exponent + u32(m)];
