@@ -20,6 +20,17 @@ mod imp {
             unsafe { Self(vld1q_f32(a.as_ptr())) }
         }
 
+        /// Convert each masked field of `bits` in place, without shifting it
+        /// down. Masks must select at most 24 contiguous bits below bit 31.
+        #[inline(always)]
+        pub(crate) fn fields(bits: u32, masks: [u32; 4]) -> Self {
+            // SAFETY: NEON is guaranteed available on aarch64 targets and `masks` has exact length 4.
+            unsafe {
+                let masks = vld1q_u32(masks.as_ptr());
+                Self(vcvtq_f32_u32(vandq_u32(vdupq_n_u32(bits), masks)))
+            }
+        }
+
         #[inline(always)]
         pub(crate) fn to_array(self) -> [f32; 4] {
             let mut out = [0.0f32; 4];
@@ -135,6 +146,20 @@ mod imp {
             unsafe { Self(_mm_loadu_ps(a.as_ptr())) }
         }
 
+        /// Convert each masked field of `bits` in place, without shifting it
+        /// down. Masks must select at most 24 contiguous bits below bit 31.
+        #[inline(always)]
+        pub(crate) fn fields(bits: u32, masks: [u32; 4]) -> Self {
+            // SAFETY: SSE2 is guaranteed available on x86_64 targets and `masks` has exact length 4.
+            unsafe {
+                let masks = _mm_loadu_si128(masks.as_ptr().cast());
+                Self(_mm_cvtepi32_ps(_mm_and_si128(
+                    _mm_set1_epi32(bits as i32),
+                    masks,
+                )))
+            }
+        }
+
         #[inline(always)]
         pub(crate) fn to_array(self) -> [f32; 4] {
             let mut out = [0.0f32; 4];
@@ -227,6 +252,13 @@ mod imp {
         pub(crate) fn from_array(a: [f32; 4]) -> Self {
             Self(a)
         }
+        /// Convert each masked field of `bits` in place, without shifting it
+        /// down. Masks must select at most 24 contiguous bits below bit 31.
+        #[inline(always)]
+        pub(crate) fn fields(bits: u32, masks: [u32; 4]) -> Self {
+            Self(masks.map(|mask| (bits & mask) as f32))
+        }
+
         #[inline(always)]
         pub(crate) fn to_array(self) -> [f32; 4] {
             self.0
@@ -323,4 +355,15 @@ fn simd_matches_scalar_rounding_and_packing() {
         .to_array();
     let exp = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f);
     assert_eq!(got, exp);
+}
+
+#[test]
+fn fields_convert_in_place() {
+    let masks = [0xf800, 0x07e0, 0x001f, 0x1_0000];
+    for bits in (0..0x2_0000).step_by(37) {
+        assert_eq!(
+            F32x4::fields(bits, masks).to_array(),
+            masks.map(|mask| (bits & mask) as f32)
+        );
+    }
 }

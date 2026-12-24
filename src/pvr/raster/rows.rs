@@ -17,8 +17,10 @@ impl Render<'_> {
         let workers = if width * height < 128 * 128 || prims.is_empty() {
             1
         } else {
+            // Leave cores for the SH-4 and sound threads. They run alongside
+            // most renders, and the guest waits on them, not on the picture.
             thread::available_parallelism()
-                .map_or(1, usize::from)
+                .map_or(1, |n| n.get().saturating_sub(2).max(1))
                 .min((width / 32) * (height / 32))
         };
         if single_pass && width.is_multiple_of(32) && height.is_multiple_of(32) {
