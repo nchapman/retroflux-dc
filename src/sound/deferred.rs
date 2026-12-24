@@ -35,6 +35,10 @@ enum Slot {
     Closed,
 }
 
+/// The worker panicked and took the sound state with it.
+#[derive(Debug)]
+struct Failed;
+
 struct Worker {
     slot: Arc<Mutex<Slot>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -105,18 +109,17 @@ impl Worker {
     }
 
     /// Take the job back unless it is running right now.
-    fn reclaim(&self) -> Option<Job> {
+    fn reclaim(&self) -> Result<Option<Job>, Failed> {
         let mut slot = lock(&self.slot);
         match std::mem::replace(&mut *slot, Slot::Idle) {
-            Slot::Ready(job) | Slot::Done(job) => Some(job),
+            Slot::Ready(job) | Slot::Done(job) => Ok(Some(job)),
             Slot::Running => {
                 *slot = Slot::Running;
-                None
+                Ok(None)
             }
             Slot::Idle | Slot::Closed => {
                 *slot = Slot::Closed;
-                drop(slot);
-                panic!("sound worker failed");
+                Err(Failed)
             }
         }
     }
@@ -202,20 +205,29 @@ impl Deferred {
         self.enabled = !cfg!(feature = "profile");
     }
 
-    pub(crate) fn end_field(&mut self) {
+    /// Whether elapsed ticks may still be outstanding between slices.
+    pub(crate) fn may_lag(&self) -> bool {
+        self.enabled
+    }
+
+    /// Bring the state home, whatever ended the field. Returns false if it
+    /// is lost, which is only possible while unwinding.
+    pub(crate) fn end_field(&mut self) -> bool {
         self.enabled = false;
-        // A failed worker has already reported itself. Don't panic again
-        // while unwinding from it.
-        if self.sound.is_some() || !thread::panicking() {
-            self.settle();
+        if let Err(failure) = self.catch_up() {
+            // A second panic would abort instead of reporting the first.
+            assert!(thread::panicking(), "sound worker: {failure:?}");
+            return false;
         }
+        self.settle();
+        true
     }
 
     /// Finish every elapsed tick before the caller observes sound state.
     #[inline]
     pub(crate) fn settle(&mut self) -> &mut Sound {
         if self.sound.is_none() || !self.pending.is_empty() {
-            self.catch_up();
+            self.catch_up().expect("sound worker");
         }
         let sound = self.sound.as_mut().expect("settled sound");
         sound.phase = self.phase;
@@ -223,12 +235,12 @@ impl Deferred {
     }
 
     #[inline(never)]
-    fn catch_up(&mut self) {
+    fn catch_up(&mut self) -> Result<(), Failed> {
         if self.sound.is_none() {
             let worker = self.worker.as_ref().expect("sound worker");
             let mut polls = 0;
             let mut job = loop {
-                if let Some(job) = worker.reclaim() {
+                if let Some(job) = worker.reclaim()? {
                     break job;
                 }
                 polls += 1;
@@ -245,6 +257,7 @@ impl Deferred {
         for input in self.pending.drain(..) {
             sound.tick::<true>(input);
         }
+        Ok(())
     }
 
     fn accept(&mut self, job: Job) {
@@ -264,6 +277,9 @@ impl Deferred {
     ) {
         self.phase += cycles;
         if !dispatch {
+            if !self.enabled {
+                self.settle();
+            }
             return;
         }
         while self.phase >= SAMPLE_CLOCKS {
@@ -280,7 +296,7 @@ impl Deferred {
     fn hand_off(&mut self) {
         if self.sound.is_none() {
             let worker = self.worker.as_ref().expect("sound worker");
-            let Some(mut job) = worker.reclaim() else {
+            let Some(mut job) = worker.reclaim().expect("sound worker") else {
                 return;
             };
             if !job.inputs.is_empty() {
@@ -358,6 +374,33 @@ mod tests {
             assert_eq!(bytes(&lagging), bytes(&direct));
         }
         assert!(lagging.worker.is_some() || cfg!(feature = "profile"));
+    }
+
+    #[test]
+    fn unwinding_from_another_panic_brings_the_sound_state_home() {
+        struct Leave<'a>(&'a mut Deferred);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.end_field();
+            }
+        }
+        for ticks in [16, 17, 200] {
+            let mut direct = Sound::default();
+            let mut lagging = Deferred::default();
+            for _ in 0..ticks {
+                direct.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
+            }
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let field = Leave(&mut lagging);
+                field.0.begin_field();
+                for _ in 0..ticks {
+                    field.0.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
+                }
+                panic!("renderer failed");
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(bytes(&lagging), bytes(&direct));
+        }
     }
 
     #[test]

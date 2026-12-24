@@ -311,6 +311,32 @@ fn sound_dma_completion_deadline() {
 }
 
 #[test]
+fn sound_state_is_current_after_every_slice_outside_a_field() {
+    use crate::snapshot::Field;
+    let bytes = |b: &Board| {
+        let mut bytes = vec![0; b.size()];
+        let mut writer = retroflux_state::Writer::new(&mut bytes[..]);
+        b.save(&mut writer).unwrap();
+        writer.finish().unwrap();
+        bytes
+    };
+    for mask in [0, 2] {
+        let mut b = Board::default();
+        b.write32(SB + 0x6924, mask).unwrap();
+        // Timer A overflows after a few samples and raises the sound line.
+        b.write32(0xa070_28b4, 0x40).unwrap();
+        b.write32(0xa070_2890, 0xfc).unwrap();
+        for _ in 0..60 {
+            b.advance_slice(448);
+            let saved = bytes(&b);
+            b.update_sound_irq();
+            assert!(saved == bytes(&b), "mask {mask}");
+        }
+        assert_eq!(b.holly.reg(0x6904) & 2, 2);
+    }
+}
+
+#[test]
 fn flash_requires_unlock_and_only_programs_zeroes() {
     let mut b = Board::default();
     let base = 0xa020_0000;
