@@ -1,14 +1,19 @@
 # Retroflux DC
 
-A Rust Sega Dreamcast port targeting Flycast. Start with the [port plan](PLAN.md)
-and [roadmap](ROADMAP.md). The first milestone is the SH-4 processor integrated
-with memory and scheduling. Tests and targeted Flycast probes verify each
-subsystem; development doesn't depend on a gameplay recording.
+A Sega Dreamcast emulator core in Rust, ported from
+[Flycast](https://github.com/flyinghead/flycast) for Retroflux and libretro.
+It interprets the SH-4 and ARM7 without a JIT, draws on the GPU with wgpu
+(Metal, or Vulkan on Linux) and starts discs without BIOS files.
 
-Level 0: a synthetic moving bar and stereo tone, not a system emulator.
-`src/machine.rs` owns deterministic state, `src/lib.rs` adapts it to the
+Work in progress: it runs commercial games, but no frozen acceptance suite
+confirms that it matches Flycast yet. See the [handoff](handoff.md) for speed
+and known differences, the [port plan](PLAN.md) for scope and the
+[roadmap](ROADMAP.md) for what comes next.
+
+`src/system.rs` owns the machine, `src/lib.rs` adapts it to the
 [Retroflux SDK](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/CORE_SDK.md),
-and `libretro/` exports the same implementation. No ROM or reference required.
+and `libretro/` exports the same implementation. The checks need no ROM or
+reference core, but drawing needs a GPU.
 
 Install mise and a C compiler/linker (on Linux also install `pkg-config`,
 `libasound2-dev` and `libudev-dev`). Review `mise.toml`, then run:
@@ -61,6 +66,11 @@ Keep binaries, firmware, content, saves, recordings and credentials private.
 Loading a core runs native code; use only trusted libraries.
 See [gameplay verification](suites/gameplay/README.md) for project commands.
 
-[NOTICE-Retroflux](NOTICE-Retroflux) covers the starter material. See the
-[port plan](PLAN.md) for Flycast attribution and licensing. Neither a Flycast
+## License
+
+Retroflux DC is free software under the [GNU General Public License,
+version 2 only](LICENSE) (`GPL-2.0-only`), without warranty. It is a port of
+Flycast by flyinghead and contributors, derived from Reicast; see the
+[port plan](PLAN.md) and `docs/` for revisions and file notices. The original
+starter material retains its [MIT notice](NOTICE-Retroflux). Neither a Flycast
 binary nor game content is included.
