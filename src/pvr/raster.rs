@@ -14,6 +14,7 @@ use super::{
     Pvr, Surface,
     simd::F32x4,
     ta::{Attr, Color, Material, Pass, Triangle, Vertex, unpack},
+    texture::Sampler,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -213,22 +214,34 @@ impl<'a> Primitive<'a> {
         if x0 >= x1 {
             return;
         }
-        let step = self.coverage.each_ref().map(|c| c.x * 256.);
         for y in y0..y1 {
-            let mut e = self.edges(x0, y);
-            let mut covered = false;
-            for x in x0..x1 {
-                if e[0] >= 0. && e[1] >= 0. && e[2] >= 0. {
-                    covered = true;
-                    visit(x, y, e);
-                } else if covered {
-                    break; // a triangle covers one run per row
-                }
-                for (e, step) in e.iter_mut().zip(step) {
-                    *e += step;
-                }
+            for x in self.span(y, x0, x1) {
+                visit(x, y, self.edges(x, y));
             }
         }
+    }
+
+    /// The covered pixel centers of one row, a single run for a triangle.
+    #[inline(always)]
+    fn span(&self, y: usize, x0: usize, x1: usize) -> std::ops::Range<usize> {
+        let edges = self.edges(x0, y);
+        // Solve for the crossings instead of testing every center. Edges are
+        // whole numbers, so a quotient cannot round across an integer.
+        let (mut first, mut last) = (0., (x1 - x0) as f64 - 1.);
+        for (e, c) in edges.into_iter().zip(&self.coverage) {
+            let step = c.x * 256.;
+            if step > 0. {
+                first = f64::max(first, (-e / step).ceil());
+            } else if step < 0. {
+                last = f64::min(last, (e / -step).floor());
+            } else if e < 0. {
+                return x0..x0;
+            }
+        }
+        if first > last {
+            return x0..x0;
+        }
+        x0 + first as usize..x0 + last as usize + 1
     }
 
     #[inline(always)]
@@ -332,6 +345,39 @@ fn viewport_round_trip_precedes_subpixel_snapping() {
     t.v[1].y = 1.;
     let prim = Primitive::new(&t, 0.).unwrap();
     assert_eq!(prim.points[0].x, 31.953125);
+}
+
+#[test]
+fn row_spans_match_testing_every_pixel_center() {
+    let mut covered = 0;
+    for i in 0..4000u32 {
+        let mut t = Triangle::default();
+        for (k, v) in t.v.iter_mut().enumerate() {
+            let n = (i * 3 + k as u32).wrapping_mul(0x9e37_79b9);
+            let m = n.wrapping_mul(0x85eb_ca6b);
+            // Mix on-screen, whole-pixel and far offscreen vertices.
+            let scale = [1., 1., 40., 3000.][i as usize % 4];
+            v.x = ((n >> 8 & 0xffff) as f32 / 1024. - 16.) * scale;
+            v.y = ((m >> 8 & 0xffff) as f32 / 1024. - 16.) * scale;
+            if i % 4 == 0 {
+                (v.x, v.y) = (v.x.round(), v.y.round());
+            }
+            v.z = 1.;
+        }
+        let Some(prim) = Primitive::new(&t, 0.) else {
+            continue;
+        };
+        let mut found = Vec::new();
+        prim.fragments([0, 0], |x, y, _| found.push((x, y)));
+        let [l, t, r, b] = prim.bounds;
+        let expected: Vec<_> = (t..b.min(32))
+            .flat_map(|y| (l..r.min(32)).map(move |x| (x, y)))
+            .filter(|&(x, y)| prim.covers(x as f32 + 0.5, y as f32 + 0.5))
+            .collect();
+        assert_eq!(found, expected, "triangle {i}");
+        covered += found.len();
+    }
+    assert!(covered > 50_000, "{covered}");
 }
 
 #[test]
@@ -489,10 +535,12 @@ struct Setup<'a> {
     planes: Option<[TilePlane; 2]>,
     colors: [Option<GouraudPlanes>; 2],
     quad_margin: [f64; 3],
+    samplers: [Sampler<'a>; 2],
 }
 
 impl<'a> Setup<'a> {
     fn new(
+        (pvr, vram): (&'a Pvr, &'a [u8]),
         pass: &Pass,
         prim: &'a Primitive<'a>,
         volumes: &[&Primitive],
@@ -518,6 +566,7 @@ impl<'a> Setup<'a> {
                 .coverage
                 .each_ref()
                 .map(|c| (c.x * 256.).abs() + (c.y * 256.).abs() + 1.),
+            samplers: [0, 1].map(|i| Sampler::new(pvr, vram, m.tsp[i], m.tcw[i])),
         }
     }
 
@@ -799,6 +848,7 @@ impl Render<'_> {
         }
         let shadows = (!volumes.is_empty() && draws.iter().any(|p| p.t.m.pcw & 128 != 0))
             .then(|| shadow_mask(volumes, 1, [tx, ty], &heights));
+        let source = (self.p, self.vram);
         let mut setups: Vec<Option<Setup>> = Vec::new();
         setups.resize_with(draws.len(), || None);
         for (cell, (&i, z)) in owner.iter().zip(heights).enumerate() {
@@ -806,8 +856,9 @@ impl Render<'_> {
                 continue;
             }
             let prim = draws[i as usize];
-            let setup = setups[i as usize]
-                .get_or_insert_with(|| Setup::new(pass, prim, volumes, [tx, ty], [None; 2]));
+            let setup = setups[i as usize].get_or_insert_with(|| {
+                Setup::new(source, pass, prim, volumes, [tx, ty], [None; 2])
+            });
             let (x, y) = (tx + cell % 32, ty + cell / 32);
             let interior = setup.interior(prim.edges(x, y));
             let shadow = prim.t.m.pcw & 128 != 0
@@ -830,7 +881,7 @@ impl Render<'_> {
         adjacent: [Option<&Primitive>; 2],
     ) {
         let (mode, write) = depth_state(prim.t.m, pass.autosort);
-        let setup = Setup::new(pass, prim, volumes, tile, adjacent);
+        let setup = Setup::new((self.p, self.vram), pass, prim, volumes, tile, adjacent);
         prim.fragments(tile, |x, y, edges| {
             let Some((weights, z)) = prim.depth(x, y) else {
                 return;
@@ -911,15 +962,7 @@ impl Render<'_> {
             self.work[0] += 1;
             self.work[1] += u64::from(m.pcw & 8 != 0);
         }
-        let mut src = self.shade(
-            prim,
-            second,
-            attr,
-            fragment_z,
-            [x, y],
-            setup.adjacent,
-            interior_quad,
-        );
+        let mut src = self.shade(setup, second, attr, fragment_z, [x, y], interior_quad);
         if m.list == 4 {
             if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
                 return None;
@@ -939,14 +982,14 @@ impl Render<'_> {
     )]
     fn shade(
         &self,
-        prim: &Primitive,
+        setup: &Setup,
         index: usize,
         attr: Attr,
         z: f32,
         pixel: [usize; 2],
-        adjacent: [Option<&Primitive>; 2],
         interior_quad: bool,
     ) -> Color {
+        let prim = setup.prim;
         let m = prim.t.m;
         let (tsp, tcw) = (m.tsp[index], m.tcw[index]);
         let mut c = attr.color;
@@ -970,8 +1013,8 @@ impl Render<'_> {
         }
         let bump = tcw >> 27 & 7 == 4;
         if m.pcw & 8 != 0 {
-            let filter = prim.filter(index, attr.uv, z, pixel, adjacent, interior_quad);
-            let mut tex = filter.sample(self.p, self.vram, tsp, tcw, attr.uv);
+            let filter = prim.filter(index, attr.uv, z, pixel, setup.adjacent, interior_quad);
+            let mut tex = filter.sample(&setup.samplers[index], attr.uv);
             if bump {
                 let s = FRAC_PI_2 * (16. * tex[3] + tex[0]) / 17.;
                 let r = TAU * ((16. * tex[1] + tex[2]) / 17. - off[2]);

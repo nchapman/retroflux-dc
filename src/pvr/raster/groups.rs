@@ -24,26 +24,11 @@ fn mask(p: &Primitive, [tx, ty]: [usize; 2]) -> [u32; 32] {
     if x0 >= x1 || y0 >= y1 {
         return rows;
     }
-    let [c0, c1, c2] = &p.coverage;
-    let dx0 = c0.x * 256.;
-    let dx1 = c1.x * 256.;
-    let dx2 = c2.x * 256.;
-    let x0_256 = (x0 as f64 + 0.5) * 256.;
     for y in y0..y1 {
-        let y_256 = (y as f64 + 0.5) * 256.;
-        let mut e0 = c0.x * x0_256 + c0.y * y_256 + c0.bias;
-        let mut e1 = c1.x * x0_256 + c1.y * y_256 + c1.bias;
-        let mut e2 = c2.x * x0_256 + c2.y * y_256 + c2.bias;
-        let mut bits = 0u32;
-        for x in x0..x1 {
-            if e0 >= 0. && e1 >= 0. && e2 >= 0. {
-                bits |= 1 << (x - tx);
-            }
-            e0 += dx0;
-            e1 += dx1;
-            e2 += dx2;
+        let span = p.span(y, x0, x1);
+        if !span.is_empty() {
+            rows[y - ty] = u32::MAX >> (32 - span.len()) << (span.start - tx);
         }
-        rows[y - ty] = bits;
     }
     rows
 }

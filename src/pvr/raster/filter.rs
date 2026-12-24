@@ -1,5 +1,8 @@
 //! Implicit texture gradients for the Mac GL sampling path. See docs/pvr.md.
-use super::{super::simd::F32x4, Color, Primitive};
+use super::{
+    super::{simd::F32x4, texture::Sampler},
+    Color, Primitive,
+};
 
 #[derive(Default)]
 pub(super) struct Filter {
@@ -314,7 +317,7 @@ fn rgb565_half_steps_round_before_normalization() {
     // The 7 -> 6 ramp at 224/256 is 808.5 sampler units. Normalizing
     // before interpolation puts the result just below this tie.
     let uv = [1.375 / 32., 0.5 / 32.];
-    let c = Filter::default().sample(&p, &vram, 0x2012, 0x0c000000, uv);
+    let c = Filter::default().sample(&Sampler::new(&p, &vram, 0x2012, 0x0c000000), uv);
     assert_eq!(c[2], 809. / 4092.);
 }
 
@@ -336,7 +339,7 @@ fn packed_filter_rounds_once_after_combining_taps() {
         offset: [0.1875 / 32., 0.],
         lod: 0.,
     };
-    let c = filter.sample(&p, &vram, 0x2012, 0x0c000000, uv);
+    let c = filter.sample(&Sampler::new(&p, &vram, 0x2012, 0x0c000000), uv);
     // Mac GL RGBA32F capture: individual red taps returned 720 and
     // 621 in 12-bit units, but sampling the pair returned 670, not 670.5.
     assert_eq!(c, [670. / 4092., 2227. / 4095., 514. / 4092., 1.]);
@@ -480,49 +483,7 @@ fn projected_diagonal_uses_the_opposite_quad_corner() {
 
 impl Filter {
     #[inline(always)]
-    pub(super) fn sample(
-        &self,
-        p: &super::Pvr,
-        vram: &[u8],
-        tsp: u32,
-        tcw: u32,
-        uv: [f32; 2],
-    ) -> Color {
-        let color = if self.offset == [0.; 2] {
-            if self.lod == 0. {
-                p.sample_as::<true>(vram, tsp, tcw, uv, 0.)
-            } else {
-                let a = p.sample_as::<true>(vram, tsp, tcw, uv, self.lod.floor());
-                let mix = self.lod.fract();
-                if mix == 0. {
-                    a
-                } else {
-                    let b = p.sample_as::<true>(vram, tsp, tcw, uv, self.lod.ceil());
-                    F32x4::from_array(a)
-                        .lerp(F32x4::from_array(b), mix)
-                        .to_array()
-                }
-            }
-        } else {
-            let uv_a = [uv[0] + self.offset[0], uv[1] + self.offset[1]];
-            let uv_b = [uv[0] - self.offset[0], uv[1] - self.offset[1]];
-            let lo = self.lod.floor();
-            let mix = self.lod.fract();
-            let (ta, tb) = if mix == 0. {
-                (
-                    F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_a, lo)),
-                    F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_b, lo)),
-                )
-            } else {
-                let hi = self.lod.ceil();
-                let a0 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_a, lo));
-                let a1 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_a, hi));
-                let b0 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_b, lo));
-                let b1 = F32x4::from_array(p.sample_as::<true>(vram, tsp, tcw, uv_b, hi));
-                (a0.lerp(a1, mix), b0.lerp(b1, mix))
-            };
-            ta.add(tb).mul(F32x4::splat(0.5)).to_array()
-        };
-        super::super::texture::finish(tcw, color)
+    pub(super) fn sample(&self, sampler: &Sampler, uv: [f32; 2]) -> Color {
+        sampler.sample(uv, self.offset, self.lod)
     }
 }
