@@ -585,3 +585,86 @@ fn trap_saves_next_pc_and_records_scaled_vector() {
     assert_eq!(board.read32(0xff00_0020).unwrap(), 1020);
     assert_eq!(board.read32(0xff00_0024).unwrap(), 0x160);
 }
+
+/// Run `cycles` from `pc` with R1 clear, in blocks or one step at a time.
+fn r1_after(
+    blocks: Option<&mut BlockCache>,
+    (cpu, board): (&mut Cpu, &mut Board),
+    pc: u32,
+    cycles: u32,
+) -> u32 {
+    (cpu.pc, cpu.r[1], cpu.timing) = (pc, 0, Timing::default());
+    if let Some(blocks) = blocks {
+        blocks.run(cpu, board, cycles).unwrap();
+    } else {
+        let mut spent = 0;
+        while spent < cycles {
+            spent += cpu.step_decoded(board).unwrap();
+        }
+    }
+    cpu.r[1]
+}
+
+#[test]
+fn a_folded_branch_follows_its_instruction_cache_line() {
+    // Each reaches +0x100: taken, then by falling through.
+    for (at, branch, t) in [
+        (0, 0xa07e, 0),    // BRA
+        (0, 0x897e, 1),    // BT
+        (0, 0x8f7e, 0),    // BF/S
+        (0xfe, 0x8b7e, 1), // BF
+        (0xfc, 0x8d7e, 0), // BT/S
+    ] {
+        let mut words = vec![9; 0x200];
+        words[at / 2] = branch;
+        words[0x80] = 0xa00e; // BRA to +0x120
+        words[0x90..0x92].copy_from_slice(&[0xe101, 0xaffe]);
+        words[0xa0..0xa2].copy_from_slice(&[0xe102, 0xaffe]);
+        for threaded in [false, true] {
+            let (mut cpu, mut board) = program_at(CODE, &words);
+            cpu.sr |= t;
+            board.write32(0xff00_001c, 0x105).unwrap();
+            board.refresh_fast_ocache();
+            let trampoline = CODE + 0x100;
+            board.fetch(trampoline).unwrap();
+            // The cached line hides this until something else takes its place.
+            board.write16(trampoline | 0x2000_0000, 0xa01e).unwrap();
+            let mut blocks = BlockCache::default();
+            let mut run = |board: &mut _| {
+                let blocks = threaded.then_some(&mut blocks);
+                r1_after(blocks, (&mut cpu, board), CODE + at as u32, 40)
+            };
+            assert_eq!(run(&mut board), 1, "{branch:x}, threaded: {threaded}");
+            board.fetch(trampoline + 0x2000).unwrap();
+            assert_eq!(run(&mut board), 2, "{branch:x}, threaded: {threaded}");
+        }
+    }
+}
+
+#[test]
+fn blocks_find_instruction_lines_in_index_mode() {
+    let pc = CODE + 0x1000;
+    for threaded in [false, true] {
+        let (mut cpu, mut board) = program_at(pc, &[0xe101, 0xaffe, 9]);
+        board.write32(0xff00_001c, 0x8105).unwrap();
+        let mut blocks = BlockCache::default();
+        let mut run =
+            |board: &mut _| r1_after(threaded.then_some(&mut blocks), (&mut cpu, board), pc, 20);
+        assert_eq!(run(&mut board), 1);
+        board.write16(pc | 0x2000_0000, 0xe102).unwrap();
+        assert_eq!(run(&mut board), 1, "threaded: {threaded}");
+    }
+}
+
+#[test]
+fn user_mode_cannot_run_blocks_from_privileged_segments() {
+    let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0xaffe, 9]);
+    let mut blocks = BlockCache::default();
+    blocks.run(&mut cpu, &mut board, 1).unwrap();
+    assert_eq!(cpu.r[1], 1);
+    cpu.set_sr(0);
+    board.status(0);
+    (cpu.pc, cpu.r[1], cpu.vbr) = (CODE, 0, CODE + 0x4000);
+    blocks.run(&mut cpu, &mut board, 1).unwrap();
+    assert_eq!((cpu.r[1], cpu.spc), (0, CODE));
+}

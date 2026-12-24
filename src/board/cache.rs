@@ -147,12 +147,11 @@ impl Hits {
 }
 
 // A one-line shortcut for repeated fetches from directly mapped, cached
-// main RAM, plus per-line I-cache epochs for the static block cache.
+// main RAM, plus what the static block cache needs to notice changed code.
 pub(super) struct FetchLine {
     base: u32,
     bytes: [u8; 32],
     pub(crate) global_epoch: u32,
-    pub(crate) icache_epoch: [u32; 256],
     pub(crate) fast_ocache: u8,
     // Brings the address bit that picks the operand cache half to bit 8.
     half_shift: u8,
@@ -173,7 +172,6 @@ impl Default for FetchLine {
             base: u32::MAX,
             bytes: [0; 32],
             global_epoch: 1,
-            icache_epoch: [1; 256],
             fast_ocache: 0,
             half_shift: 5,
             reads: Hits::default(),
@@ -242,6 +240,11 @@ impl Board {
         if addr & 1 != 0 || self.mmu.read(0x10) & 1 != 0 || addr >= 0xc000_0000 {
             return None;
         }
+        // Only a fetch can raise the address error. Changing mode drops every
+        // block, so none decoded with privilege outlives it.
+        if addr >= 0x8000_0000 && !self.mmu.privileged {
+            return None;
+        }
         let phys = addr & 0x1fff_ffff;
         if !matches!(phys >> 24, 0x0c..=0x0f) {
             return None;
@@ -286,6 +289,28 @@ impl Board {
     #[inline(always)]
     pub(crate) fn global_code_epoch(&self) -> u32 {
         self.fetch_line.global_epoch
+    }
+
+    /// The line that an instruction at `addr` occupies when it is cached.
+    pub(crate) fn icache_line(&self, addr: u32) -> Option<u8> {
+        let index = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch)?;
+        Some((index - INSTRUCTIONS) as u8)
+    }
+
+    /// The instruction cache holds something other than RAM for `addr`, and
+    /// may drop it without any write to notice.
+    pub(crate) fn is_stale_code(&self, addr: u32) -> bool {
+        crate::sh4::Bus::peek_code(self, addr)
+            .is_some_and(|word| word != self.ram_opcode(addr & 0x1fff_ffff))
+    }
+
+    /// Forget decoded code if a device wrote over any of it.
+    pub(super) fn device_wrote(&mut self, start: u32, len: u32) {
+        let first = start & !3;
+        let mut words = (first..start.saturating_add(len)).step_by(4);
+        if words.any(|addr| self.is_code_word(addr as usize & 0xff_ffff)) {
+            self.fetch_line.invalidate();
+        }
     }
 
     #[inline(always)]
@@ -409,9 +434,6 @@ impl Board {
         if index < INSTRUCTIONS {
             self.write_back(index);
         } else {
-            let slot = index - INSTRUCTIONS;
-            self.fetch_line.icache_epoch[slot] =
-                self.fetch_line.icache_epoch[slot].wrapping_add(1).max(1);
             self.fetch_line.base = u32::MAX;
         }
         self.forget_line(index);
