@@ -4,6 +4,7 @@
 //! caches hold nothing, so an access reaches RAM whatever CCR says and OCBI,
 //! OCBP and OCBWB write nothing back. On-chip RAM and store queues remain.
 use super::{Board, Bus, Fault};
+use std::collections::HashSet;
 
 pub(super) const RAM_SIZE: usize = 16 << 20;
 const MASK: usize = RAM_SIZE - 1;
@@ -26,10 +27,23 @@ pub(super) struct CodeMap {
     direct: u32,
     // One bit per aligned longword that decoded code depends on.
     words: Box<[u8; RAM_SIZE / 32]>,
+    // Longwords that changed after code came to depend on them. They are
+    // likely to change again, so code that could copy one reads it instead.
+    changing: HashSet<usize>,
 }
 
 impl CodeMap {
     const INDIRECT: u32 = u32::MAX;
+
+    /// More than any program's own variables among its constants. Beyond
+    /// this it is code being overwritten, which needs no remembering.
+    const MOST_CHANGING: usize = 4096;
+
+    fn note_change(&mut self, offset: usize) {
+        if self.changing.insert(offset & !3) && self.changing.len() > Self::MOST_CHANGING {
+            self.changing.clear();
+        }
+    }
 
     pub(super) fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
@@ -54,6 +68,7 @@ impl Default for CodeMap {
             epoch: 1,
             direct: Self::INDIRECT,
             words: vec![0; RAM_SIZE / 32].try_into().unwrap(),
+            changing: HashSet::new(),
         }
     }
 }
@@ -102,6 +117,7 @@ impl Board {
     pub(super) fn store_ram(&mut self, addr: u32, size: usize, value: u32) {
         let at = addr as usize & MASK;
         if self.code.contains(at) && super::get(&self.ram[..], at, size) != value & low_bits(size) {
+            self.code.note_change(at);
             self.code.invalidate();
         }
         super::put(&mut self.ram[..], at, size, value);
@@ -170,6 +186,23 @@ impl Board {
         let phys = self.code_ram_phys(addr)?;
         self.mark_code_word(phys);
         Some(self.ram_opcode(phys))
+    }
+
+    /// The value of a constant that decoded code may hold: it is dropped if
+    /// the constant changes, so not one that has before.
+    pub(crate) fn literal(&mut self, addr: u32, size: u32) -> Option<u32> {
+        let at = self.direct_ram(addr, size)?;
+        if self.code.changing.contains(&(at & !3)) {
+            return None;
+        }
+        self.mark_code_word(at as u32);
+        Some(super::get(&self.ram[..], at, size as usize))
+    }
+
+    /// Whether accesses to this address, if aligned, go straight to RAM.
+    #[inline(always)]
+    pub(crate) fn is_direct(&self, addr: u32) -> bool {
+        self.direct_ram(addr, 1).is_some()
     }
 
     /// The RAM offset of an aligned access of `size` bytes, if it is direct.

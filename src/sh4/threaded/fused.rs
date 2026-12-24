@@ -122,20 +122,19 @@ impl Sequences {
 }
 
 code! {
-    op_add op_add_imm op_addc op_and op_cmp_eq op_cmp_eq_imm op_cmp_ge op_cmp_gt op_cmp_hi
-    op_cmp_hs op_cmp_pl op_cmp_pz op_div1 op_dt op_exts_b op_exts_w op_extu_b op_fadd op_fadd_dn
-    op_fallback_fpu op_fcmp_gt_dn op_fdiv_dn op_fipr_dn op_fldi0 op_fldi1 op_flds op_fload32
-    op_fload64 op_fload_idx32 op_fload_post32 op_fload_post64 op_float_s op_fmac_dn op_fmov32
-    op_fmov64 op_fmul_dn op_frchg op_fschg op_fsqrt_dn op_fstore32 op_fstore64 op_fstore_idx32
-    op_fstore_pre32 op_fstore_pre64 op_fsts op_fsub op_fsub_dn op_ftrc op_ftrc_dn op_ftrv
-    op_ftrv_dn op_lds_fpul op_lds_l_pr op_load_b op_load_disp_l op_load_idx_b op_load_idx_l
-    op_load_l op_load_pc_l op_load_pc_w op_load_post_b op_load_post_l op_load_post_w op_mov
-    op_mov_imm op_movt op_mul_l op_or op_or_imm op_pref op_rotcl op_save_pr op_save_reg
-    op_save_t op_set_pr op_sett op_shad op_shar op_shld op_shll op_shll16 op_shll2 op_shlr
-    op_shlr16 op_shlr2 op_shlr8 op_store_b op_store_disp_b op_store_disp_l op_store_disp_w
-    op_store_idx_b op_store_idx_w op_store_l op_store_pre_l op_store_w op_sts_fpul op_sts_l_pr
-    op_sts_macl op_sub op_tst op_tst_imm;
-    op_end_bf op_end_bt op_end_chain op_end_indirect op_end_saved_bf op_end_saved_bt
+    op_add op_add_imm op_addc op_and op_and_imm op_cmp_eq op_cmp_eq_imm op_cmp_ge op_cmp_gt
+    op_cmp_hi op_cmp_hs op_cmp_pl op_cmp_pz op_div1 op_dt op_exts_b op_exts_w op_extu_b op_fadd
+    op_fcmp_gt op_fdiv op_fipr op_fldi0 op_fldi1 op_flds op_fload32 op_fload64 op_fload_idx32
+    op_fload_post32 op_fload_post64 op_float op_fmac op_fmac_chop op_fmov32 op_fmov64 op_fmul
+    op_frchg op_fsca op_fschg op_fsqrt op_fstore32 op_fstore64 op_fstore_idx32 op_fstore_pre32
+    op_fstore_pre64 op_fsts op_fsub op_ftrc op_ftrv op_lds_fpul op_lds_l_pr op_load_b
+    op_load_disp_l op_load_idx_b op_load_idx_l op_load_l op_load_post_b op_load_post_l
+    op_load_post_w op_mov op_mov_imm op_movt op_mul_l op_or op_or_imm op_pref op_rotcl op_save_t
+    op_set_pr op_sett op_shad op_shar op_shld op_shll op_shll2 op_shll8 op_shlr op_shlr16
+    op_shlr2 op_shlr8 op_store_b op_store_disp_b op_store_disp_l op_store_disp_w op_store_idx_b
+    op_store_idx_w op_store_l op_store_pre_l op_store_w op_sts_fpul op_sts_l_pr op_sts_macl
+    op_sub op_tst op_tst_imm;
+    op_end_bf op_end_bt op_end_chain op_end_jsr op_end_rts op_end_saved_bt
 }
 
 // Chosen by repeatedly merging the pair of adjacent ops, or runs, executed
@@ -146,40 +145,48 @@ code! {
 #[rustfmt::skip]
 static SEQUENCES: &[Sequence] = sequences! {
     op_add op_add;
+    op_add op_add op_end_bf;
     op_add op_add_imm;
+    op_add op_add_imm op_load_l;
+    op_add op_end_bf;
     op_add op_end_bt;
-    op_add op_end_saved_bf;
-    op_add op_end_saved_bt;
     op_add op_extu_b;
     op_add op_extu_b op_load_idx_b;
+    op_add op_load_disp_l;
     op_add op_load_idx_b;
-    op_add op_load_pc_w;
+    op_add op_load_l;
     op_add op_load_post_b op_shar op_load_post_b;
     op_add op_load_post_w op_load_idx_b;
+    op_add op_mov;
+    op_add op_mov_imm;
     op_add op_mov_imm op_cmp_ge op_end_bf;
-    op_add op_save_t;
-    op_add op_save_t op_add op_end_saved_bf;
+    op_add op_shll2;
     op_add op_store_disp_l;
+    op_add op_store_disp_l op_load_post_l op_load_l;
+    op_add op_store_disp_l op_store_disp_l;
     op_add_imm op_add_imm;
     op_add_imm op_add_imm op_tst op_end_bf;
     op_add_imm op_cmp_ge;
-    op_add_imm op_cmp_ge op_end_bf;
     op_add_imm op_cmp_ge op_end_bt;
-    op_add_imm op_end_indirect;
-    op_add_imm op_fcmp_gt_dn;
-    op_add_imm op_fcmp_gt_dn op_flds op_fipr_dn;
+    op_add_imm op_end_bf;
+    op_add_imm op_exts_w;
+    op_add_imm op_exts_w op_cmp_ge;
+    op_add_imm op_exts_w op_cmp_ge op_store_w;
+    op_add_imm op_fcmp_gt;
+    op_add_imm op_fcmp_gt op_flds op_fipr;
     op_add_imm op_fldi0;
     op_add_imm op_fldi0 op_add_imm op_fload_post64;
     op_add_imm op_fload_post64;
     op_add_imm op_fload_post64 op_end_bf;
-    op_add_imm op_float_s;
-    op_add_imm op_float_s op_lds_fpul;
-    op_add_imm op_fmul_dn;
+    op_add_imm op_float;
+    op_add_imm op_float op_lds_fpul;
+    op_add_imm op_fmul;
     op_add_imm op_fstore_pre64;
+    op_add_imm op_lds_fpul;
     op_add_imm op_lds_l_pr;
     op_add_imm op_load_disp_l;
     op_add_imm op_mov_imm;
-    op_add_imm op_save_t;
+    op_add_imm op_pref op_add_imm;
     op_add_imm op_set_pr op_end_chain;
     op_add_imm op_shar;
     op_add_imm op_shll;
@@ -193,33 +200,35 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_addc op_store_idx_b op_shar;
     op_addc op_store_idx_b op_shar op_store_idx_b;
     op_and op_fsts;
+    op_and op_mov_imm;
+    op_and_imm op_mov_imm op_shll2;
     op_cmp_eq op_end_bf;
     op_cmp_eq op_end_bt;
     op_cmp_eq_imm op_end_bf;
     op_cmp_eq_imm op_end_bt;
+    op_cmp_ge op_add op_end_bf;
+    op_cmp_ge op_add_imm op_end_bf;
     op_cmp_ge op_end_bf;
     op_cmp_ge op_end_bt;
-    op_cmp_ge op_float_s;
-    op_cmp_ge op_float_s op_fmov32 op_fmul_dn;
-    op_cmp_ge op_save_t op_add op_end_saved_bf;
-    op_cmp_ge op_save_t op_add_imm op_end_saved_bf;
+    op_cmp_ge op_float;
+    op_cmp_ge op_float op_fmov32 op_fmul;
     op_cmp_gt op_end_bf;
     op_cmp_hi op_end_bf;
+    op_cmp_hi op_end_rts;
     op_cmp_hs op_end_bf;
     op_cmp_pl op_end_bt;
-    op_cmp_pl op_load_pc_l op_save_t;
     op_cmp_pl op_mov_imm;
     op_cmp_pz op_end_bf;
     op_cmp_pz op_end_bt;
-    op_cmp_pz op_end_saved_bt;
     op_dt op_add op_add;
-    op_dt op_save_t op_add op_end_saved_bf;
-    op_dt op_store_b;
+    op_dt op_add op_end_bf;
+    op_dt op_pref op_add_imm;
     op_dt op_store_b op_add_imm;
+    op_dt op_store_b op_add_imm op_end_bf;
     op_dt op_store_disp_b;
-    op_exts_w op_cmp_ge;
-    op_exts_w op_cmp_ge op_store_w;
+    op_dt op_store_disp_b op_add_imm op_end_bf;
     op_extu_b op_add;
+    op_extu_b op_end_bf;
     op_extu_b op_load_post_b;
     op_extu_b op_load_post_b op_add;
     op_extu_b op_load_post_b op_add op_load_idx_b;
@@ -230,97 +239,108 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_extu_b op_mul_l op_mov_imm op_sts_macl;
     op_fadd op_fadd;
     op_fadd op_fadd op_fadd op_fadd;
+    op_fadd op_fadd op_ftrc op_sts_fpul;
+    op_fadd op_fldi0;
+    op_fadd op_fldi0 op_dt;
+    op_fadd op_fldi1;
+    op_fadd op_fldi1 op_fmul;
+    op_fadd op_fmul;
+    op_fadd op_fmul op_fadd op_fmul;
     op_fadd op_fschg;
     op_fadd op_fschg op_fstore32;
-    op_fadd op_fschg op_fstore32 op_fadd;
-    op_fadd_dn op_fldi0;
-    op_fadd_dn op_fldi0 op_dt;
-    op_fadd_dn op_fldi1;
-    op_fadd_dn op_fldi1 op_fmul_dn;
-    op_fadd_dn op_fmul_dn;
-    op_fadd_dn op_fmul_dn op_fadd_dn op_fmul_dn;
-    op_fadd_dn op_ftrc_dn;
-    op_fcmp_gt_dn op_end_bf;
-    op_fcmp_gt_dn op_end_bt;
-    op_fcmp_gt_dn op_fload_post32 op_fmul_dn;
-    op_fcmp_gt_dn op_fload_post32 op_fmul_dn op_save_t;
-    op_fcmp_gt_dn op_save_t op_add_imm op_end_saved_bf;
-    op_fipr_dn op_end_saved_bt;
-    op_fipr_dn op_fmov32;
-    op_fipr_dn op_fmov32 op_fsqrt_dn;
-    op_fipr_dn op_tst_imm op_load_post_l op_save_t;
+    op_fadd op_fstore_idx32;
+    op_fadd op_load_disp_l;
+    op_fcmp_gt op_add_imm op_end_bf;
+    op_fcmp_gt op_end_bf;
+    op_fcmp_gt op_end_bt;
+    op_fcmp_gt op_fload_post32 op_fmul;
+    op_fipr op_end_bt;
+    op_fipr op_fmov32;
+    op_fipr op_fmov32 op_end_bf;
+    op_fipr op_fmov32 op_fsqrt;
+    op_fipr op_fmov32 op_fsqrt op_end_rts;
+    op_fipr op_tst_imm op_load_post_l;
     op_fldi0 op_dt;
-    op_fldi0 op_fadd_dn op_fldi1;
-    op_fldi0 op_fcmp_gt_dn;
-    op_fldi0 op_fcmp_gt_dn op_fload64;
+    op_fldi0 op_fadd op_fldi1;
+    op_fldi0 op_fcmp_gt;
+    op_fldi0 op_fcmp_gt op_fload64;
+    op_fldi0 op_fipr;
+    op_fldi0 op_fipr op_pref op_add_imm;
     op_fldi0 op_fldi0;
     op_fldi0 op_fldi0 op_fldi0;
-    op_fldi0 op_fsub_dn;
-    op_fldi1 op_end_saved_bf;
-    op_fldi1 op_fdiv_dn;
-    op_fldi1 op_fdiv_dn op_fsts;
-    op_fldi1 op_fdiv_dn op_load_post_l op_save_t;
+    op_fldi0 op_fsub;
+    op_fldi1 op_end_bf;
+    op_fldi1 op_fdiv;
+    op_fldi1 op_fdiv op_fsts;
+    op_fldi1 op_fdiv op_fsts op_fcmp_gt;
+    op_fldi1 op_fdiv op_load_post_l;
     op_fldi1 op_fload_post32 op_fload_post32;
-    op_flds op_fipr_dn;
-    op_flds op_fipr_dn op_fldi1;
+    op_flds op_fipr;
+    op_flds op_fipr op_fldi1 op_fdiv;
     op_flds op_fmov32 op_fsts;
     op_flds op_sts_fpul;
-    op_fload32 op_fcmp_gt_dn op_end_bf;
     op_fload32 op_fload32;
-    op_fload32 op_fload32 op_fsub_dn;
-    op_fload32 op_fmul_dn;
+    op_fload32 op_fload32 op_fsub;
+    op_fload32 op_fmul;
+    op_fload32 op_fmul op_fmul;
     op_fload64 op_add_imm;
+    op_fload64 op_fsub op_fload_post64;
+    op_fload_idx32 op_mov;
     op_fload_idx32 op_mov_imm;
-    op_fload_post32 op_end_saved_bf;
+    op_fload_idx32 op_mov_imm op_fmul op_fstore_idx32;
+    op_fload_post32 op_end_bf;
     op_fload_post32 op_fload_post32;
     op_fload_post32 op_fload_post32 op_fload_post32;
     op_fload_post32 op_fload_post32 op_fload_post32 op_fldi0;
     op_fload_post32 op_fload_post32 op_fload_post32 op_fload_post32;
-    op_fload_post32 op_fmul_dn;
+    op_fload_post32 op_fmul;
     op_fload_post64 op_add_imm;
     op_fload_post64 op_add_imm op_fstore_pre64;
     op_fload_post64 op_fload_post64;
+    op_fload_post64 op_fload_post64 op_add_imm op_end_bf;
     op_fload_post64 op_fload_post64 op_fload_post64 op_fload_post64;
-    op_fload_post64 op_fmul_dn op_fstore_pre64;
+    op_fload_post64 op_fmul op_fstore_pre64;
     op_fload_post64 op_mov;
     op_fload_post64 op_mov_imm;
     op_fload_post64 op_pref op_end_chain;
-    op_fmac_dn op_fmov32;
-    op_fmov32 op_fallback_fpu;
-    op_fmov32 op_fdiv_dn;
+    op_fmac op_fmov32;
+    op_fmac op_shll2 op_fload_idx32 op_mov;
+    op_fmac_chop op_fmov32;
+    op_fmov32 op_fdiv;
+    op_fmov32 op_fdiv op_end_bt;
     op_fmov32 op_fmov32;
-    op_fmov32 op_fmul_dn;
+    op_fmov32 op_fmov32 op_fmac op_fmov32;
+    op_fmov32 op_fmul;
+    op_fmov32 op_fmul op_fmov32 op_sts_fpul;
     op_fmov32 op_fsts;
-    op_fmov32 op_load_pc_l;
-    op_fmov32 op_save_t op_fdiv_dn op_end_saved_bt;
     op_fmov32 op_sts_fpul;
-    op_fmov32 op_sts_fpul op_shlr16;
-    op_fmov32 op_sts_fpul op_shlr16 op_add_imm;
     op_fmov64 op_fmov64;
     op_fmov64 op_fmov64 op_fadd op_fadd;
     op_fmov64 op_fmov64 op_fmov64 op_fmov64;
-    op_fmul_dn op_fstore_idx32;
-    op_fmul_dn op_fstore_pre64;
-    op_fmul_dn op_fstore_pre64 op_fmul_dn op_fstore_pre64;
+    op_fmul op_fstore_idx32;
+    op_fmul op_fstore_pre64;
+    op_fmul op_fstore_pre64 op_fmul op_fstore_pre64;
+    op_frchg op_end_rts;
     op_frchg op_fschg;
     op_fschg op_add_imm;
-    op_fschg op_fload_post64 op_fload_post64;
-    op_fschg op_save_pr op_end_indirect;
+    op_fschg op_end_rts;
+    op_fschg op_pref op_add_imm;
     op_fschg op_shld;
     op_fstore32 op_add_imm;
-    op_fstore32 op_fload32 op_fcmp_gt_dn op_end_bf;
+    op_fstore32 op_end_rts;
+    op_fstore32 op_fload32;
+    op_fstore32 op_fload32 op_fcmp_gt op_end_bf;
     op_fstore64 op_add_imm;
     op_fstore64 op_add_imm op_fstore64;
     op_fstore64 op_add_imm op_fstore64 op_add_imm;
-    op_fstore_idx32 op_fstore_idx32;
-    op_fstore_idx32 op_fstore_idx32 op_dt;
-    op_fstore_idx32 op_fstore_idx32 op_dt op_fstore_idx32;
-    op_fstore_idx32 op_fsub;
-    op_fstore_idx32 op_fsub op_fstore_idx32 op_fsub;
+    op_fstore_idx32 op_dt;
+    op_fstore_idx32 op_dt op_fstore_idx32;
+    op_fstore_idx32 op_dt op_fstore_idx32 op_fschg;
     op_fstore_idx32 op_shlr2;
     op_fstore_idx32 op_shlr2 op_end_chain;
     op_fstore_pre32 op_fstore_pre32;
     op_fstore_pre32 op_fstore_pre32 op_fstore_pre32;
+    op_fstore_pre32 op_fstore_pre32 op_fstore_pre32 op_end_rts;
     op_fstore_pre32 op_fstore_pre32 op_fstore_pre32 op_fstore_pre32;
     op_fstore_pre64 op_add_imm op_fstore_pre64;
     op_fstore_pre64 op_exts_w;
@@ -328,34 +348,41 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_fstore_pre64 op_fstore_pre64;
     op_fstore_pre64 op_fstore_pre64 op_add_imm;
     op_fstore_pre64 op_fstore_pre64 op_fstore_pre64 op_fstore_pre64;
-    op_fstore_pre64 op_fsub_dn op_pref op_add_imm;
+    op_fstore_pre64 op_fsub op_pref op_add_imm;
+    op_fsts op_end_bf;
     op_fsts op_mov op_save_t;
     op_fsts op_mov op_save_t op_shar;
-    op_fsub op_fload64;
-    op_fsub op_fload64 op_fsub op_fload_post64;
+    op_fsub op_end_bf;
+    op_fsub op_fload32 op_fload32 op_fsub;
+    op_fsub op_fload_post32;
     op_fsub op_fload_post64;
     op_fsub op_fload_post64 op_fadd;
-    op_fsub_dn op_end_saved_bf;
-    op_fsub_dn op_fload32 op_fload32 op_fsub_dn;
-    op_fsub_dn op_fload_post32;
-    op_fsub_dn op_pref op_add_imm;
+    op_fsub op_fstore_idx32;
+    op_fsub op_fstore_idx32 op_fsub op_fstore_idx32;
+    op_fsub op_fsub;
+    op_fsub op_pref op_add_imm;
+    op_ftrc op_fmov32 op_sts_fpul;
+    op_ftrc op_fmov32 op_sts_fpul op_shlr16;
     op_ftrc op_sts_fpul;
-    op_ftrc op_sts_fpul op_ftrc op_sts_fpul;
+    op_ftrc op_sts_fpul op_sub;
     op_ftrc op_sts_fpul op_sub op_store_idx_w;
+    op_ftrc op_sts_fpul op_sub op_store_w;
+    op_ftrv op_add_imm;
+    op_ftrv op_fldi0 op_dt;
+    op_ftrv op_fldi0 op_dt op_load_post_l;
+    op_ftrv op_fload_post32;
+    op_ftrv op_fload_post32 op_fldi0;
     op_ftrv op_fload_post64 op_fload_post64;
+    op_ftrv op_fschg;
     op_ftrv op_fstore_pre64;
     op_ftrv op_fstore_pre64 op_fload_post64;
     op_ftrv op_fstore_pre64 op_fload_post64 op_fstore_pre64;
     op_ftrv op_fstore_pre64 op_fstore_pre64 op_add_imm;
-    op_ftrv_dn op_add_imm;
-    op_ftrv_dn op_fldi0 op_dt;
-    op_ftrv_dn op_fload_post32;
-    op_ftrv_dn op_fschg;
-    op_ftrv_dn op_fstore_pre64;
-    op_ftrv_dn op_fstore_pre64 op_store_l op_mov;
+    op_ftrv op_fstore_pre64 op_store_l op_mov;
     op_lds_fpul op_add_imm;
-    op_lds_fpul op_float_s;
-    op_lds_fpul op_float_s op_load_disp_l op_shll2;
+    op_lds_fpul op_float;
+    op_lds_fpul op_float op_load_disp_l op_shll2;
+    op_lds_fpul op_fsca;
     op_lds_fpul op_mov op_shll;
     op_load_b op_extu_b;
     op_load_disp_l op_add;
@@ -363,62 +390,37 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_load_disp_l op_add_imm;
     op_load_disp_l op_add_imm op_store_disp_l;
     op_load_disp_l op_cmp_eq op_end_bf;
-    op_load_disp_l op_end_indirect;
-    op_load_disp_l op_end_saved_bf;
     op_load_disp_l op_load_disp_l;
     op_load_disp_l op_load_l;
+    op_load_disp_l op_load_l op_mov op_add_imm;
     op_load_disp_l op_mov;
+    op_load_disp_l op_mov op_shll8 op_cmp_ge;
     op_load_disp_l op_mov_imm;
     op_load_disp_l op_shll;
     op_load_disp_l op_shll2;
     op_load_disp_l op_shll2 op_load_idx_l;
-    op_load_disp_l op_store_disp_l;
     op_load_disp_l op_tst op_end_bf;
-    op_load_disp_l op_tst op_end_bt;
     op_load_idx_b op_store_b op_add_imm;
     op_load_idx_l op_and;
-    op_load_l op_add;
     op_load_l op_add_imm;
     op_load_l op_add_imm op_cmp_hs op_end_bf;
     op_load_l op_cmp_eq op_end_bf;
-    op_load_l op_cmp_hi op_end_bf;
-    op_load_l op_end_indirect;
     op_load_l op_load_disp_l;
     op_load_l op_load_l;
     op_load_l op_mov;
     op_load_l op_mov_imm;
+    op_load_l op_mov_imm op_load_l;
     op_load_l op_shll2;
-    op_load_l op_store_disp_l;
-    op_load_l op_tst op_end_bt;
-    op_load_l op_tst_imm op_save_t;
-    op_load_pc_l op_add;
-    op_load_pc_l op_add_imm;
-    op_load_pc_l op_fmov32;
-    op_load_pc_l op_load_disp_l op_load_l;
-    op_load_pc_l op_load_l;
-    op_load_pc_l op_load_l op_load_pc_l;
-    op_load_pc_l op_load_l op_tst op_end_bf;
-    op_load_pc_l op_load_pc_l;
-    op_load_pc_l op_mov;
-    op_load_pc_l op_mov_imm;
-    op_load_pc_l op_save_reg;
-    op_load_pc_l op_save_reg op_end_indirect;
-    op_load_pc_l op_save_t;
-    op_load_pc_l op_shll2;
-    op_load_pc_l op_shll2 op_add;
-    op_load_pc_l op_store_l;
-    op_load_pc_w op_add;
-    op_load_pc_w op_load_idx_l;
-    op_load_pc_w op_load_pc_w;
-    op_load_pc_w op_mov;
+    op_load_l op_tst_imm;
+    op_load_l op_tst_imm op_fload_post32 op_end_bf;
     op_load_post_b op_add op_load_post_w op_load_idx_b;
     op_load_post_b op_extu_b;
     op_load_post_b op_extu_b op_extu_b;
     op_load_post_b op_extu_b op_extu_b op_sett;
     op_load_post_b op_extu_b op_load_post_b;
     op_load_post_b op_extu_b op_load_post_w;
-    op_load_post_b op_fmov32 op_load_pc_l;
-    op_load_post_b op_fmov32 op_load_pc_l op_extu_b;
+    op_load_post_b op_fmov32;
+    op_load_post_b op_fmov32 op_mov_imm op_extu_b;
     op_load_post_b op_load_post_b;
     op_load_post_b op_load_post_b op_add_imm;
     op_load_post_b op_load_post_b op_extu_b op_load_post_b;
@@ -428,62 +430,83 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_load_post_l op_dt;
     op_load_post_l op_dt op_flds;
     op_load_post_l op_end_chain;
-    op_load_post_l op_end_indirect;
-    op_load_post_l op_load_l op_add;
+    op_load_post_l op_end_rts;
+    op_load_post_l op_load_l;
     op_load_post_l op_load_post_l;
+    op_load_post_l op_load_post_l op_end_rts;
+    op_load_post_l op_load_post_l op_load_post_l op_end_rts;
     op_load_post_l op_load_post_l op_load_post_l op_load_post_l;
-    op_load_post_l op_save_pr op_load_post_l op_end_indirect;
-    op_load_post_l op_save_t;
-    op_load_post_l op_save_t op_mov op_end_saved_bt;
-    op_load_post_l op_tst_imm op_load_post_l op_save_t;
+    op_load_post_l op_tst_imm op_load_post_l;
     op_load_post_w op_load_idx_b;
     op_load_post_w op_load_post_w;
-    op_mov op_add;
     op_mov op_add_imm;
     op_mov op_add_imm op_add_imm;
     op_mov op_add_imm op_add_imm op_end_chain;
     op_mov op_add_imm op_exts_b;
     op_mov op_add_imm op_mov;
-    op_mov op_end_indirect;
-    op_mov op_end_saved_bf;
-    op_mov op_end_saved_bt;
+    op_mov op_add_imm op_pref;
+    op_mov op_end_bf;
+    op_mov op_end_bt;
+    op_mov op_end_jsr;
     op_mov op_fload_post32;
-    op_mov op_load_disp_l op_load_disp_l;
     op_mov op_load_disp_l op_shll2;
-    op_mov op_load_pc_l;
+    op_mov op_load_l op_shll2;
     op_mov op_mov;
+    op_mov op_mov op_add_imm;
     op_mov op_mov_imm;
     op_mov op_save_t;
     op_mov op_set_pr op_end_chain;
     op_mov op_shll;
     op_mov op_shll op_add;
     op_mov op_shll op_add op_add_imm;
-    op_mov op_shll op_mov op_add;
+    op_mov op_shll op_mov;
     op_mov op_shll2;
     op_mov op_shlr16 op_shlr8;
     op_mov op_store_disp_w;
+    op_mov op_store_l;
+    op_mov op_tst_imm;
+    op_mov_imm op_add;
+    op_mov_imm op_add_imm;
     op_mov_imm op_add_imm op_cmp_ge op_end_bf;
     op_mov_imm op_and;
-    op_mov_imm op_cmp_ge op_end_bf;
+    op_mov_imm op_and_imm;
     op_mov_imm op_cmp_ge op_end_bt;
     op_mov_imm op_cmp_hi op_end_bf;
-    op_mov_imm op_end_indirect;
-    op_mov_imm op_fadd_dn;
+    op_mov_imm op_end_bt;
+    op_mov_imm op_end_jsr;
+    op_mov_imm op_extu_b;
+    op_mov_imm op_fadd;
     op_mov_imm op_fload32;
     op_mov_imm op_fload_idx32;
     op_mov_imm op_fload_idx32 op_mov_imm;
     op_mov_imm op_fload_post64 op_fload_post64;
+    op_mov_imm op_fmov32;
+    op_mov_imm op_fmov32 op_ftrc;
     op_mov_imm op_fstore_idx32;
+    op_mov_imm op_load_disp_l;
+    op_mov_imm op_load_disp_l op_load_l;
     op_mov_imm op_load_idx_l;
     op_mov_imm op_load_idx_l op_shad;
-    op_mov_imm op_load_pc_l;
+    op_mov_imm op_load_l;
+    op_mov_imm op_load_l op_load_disp_l;
+    op_mov_imm op_load_l op_load_disp_l op_end_jsr;
+    op_mov_imm op_load_l op_load_l;
+    op_mov_imm op_load_l op_load_l op_end_jsr;
+    op_mov_imm op_load_l op_mov_imm;
+    op_mov_imm op_load_l op_tst op_end_bf;
     op_mov_imm op_mov;
+    op_mov_imm op_mov op_add_imm;
+    op_mov_imm op_mov op_mov op_end_jsr;
     op_mov_imm op_mov_imm;
+    op_mov_imm op_mov_imm op_end_jsr;
+    op_mov_imm op_mov_imm op_load_l;
     op_mov_imm op_shll;
     op_mov_imm op_shll op_mov_imm op_mov_imm;
+    op_mov_imm op_shll2;
     op_mov_imm op_store_l;
     op_mov_imm op_sts_macl;
     op_movt op_end_chain;
+    op_mul_l op_load_disp_l;
     op_mul_l op_load_idx_b;
     op_mul_l op_load_idx_b op_sts_macl;
     op_mul_l op_mov_imm op_sts_macl;
@@ -492,36 +515,11 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_pref op_add_imm op_end_chain;
     op_pref op_add_imm op_load_post_l op_load_post_l;
     op_pref op_end_chain;
-    op_pref op_save_pr op_add_imm op_end_indirect;
-    op_pref op_save_t;
-    op_pref op_save_t op_add_imm op_end_saved_bf;
-    op_pref op_save_t op_fsts;
-    op_pref op_save_t op_fsts op_end_saved_bf;
     op_rotcl op_div1;
     op_rotcl op_div1 op_rotcl op_div1;
-    op_save_pr op_add_imm op_end_indirect;
-    op_save_pr op_end_indirect;
-    op_save_pr op_fschg;
-    op_save_pr op_fschg op_end_indirect;
-    op_save_pr op_load_post_l op_end_indirect;
-    op_save_reg op_add_imm op_end_indirect;
-    op_save_reg op_load_disp_l op_end_indirect;
-    op_save_reg op_load_l op_end_indirect;
-    op_save_reg op_mov op_end_indirect;
-    op_save_reg op_mov_imm op_end_indirect;
-    op_save_t op_add op_end_saved_bf;
-    op_save_t op_add_imm;
-    op_save_t op_add_imm op_end_saved_bf;
-    op_save_t op_extu_b;
-    op_save_t op_extu_b op_end_saved_bf;
-    op_save_t op_fdiv_dn;
-    op_save_t op_fdiv_dn op_end_saved_bt;
-    op_save_t op_fmul_dn;
-    op_save_t op_mov op_end_saved_bf;
-    op_save_t op_mov_imm;
-    op_save_t op_mov_imm op_end_saved_bt;
-    op_save_t op_store_l;
-    op_save_t op_store_l op_end_saved_bt;
+    op_save_t op_cmp_pz;
+    op_save_t op_cmp_pz op_end_saved_bt;
+    op_save_t op_rotcl;
     op_set_pr op_end_chain;
     op_shad op_add_imm op_tst;
     op_shad op_mov op_shll2;
@@ -531,22 +529,23 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_shld op_end_chain;
     op_shld op_or;
     op_shld op_or op_shll op_end_bf;
-    op_shll op_add;
     op_shll op_end_bf;
     op_shll op_end_bt;
     op_shll op_load_disp_l op_add;
     op_shll op_load_disp_l op_add op_load_b;
-    op_shll16 op_save_t;
-    op_shll2 op_add;
-    op_shll2 op_fload_idx32;
+    op_shll2 op_add op_load_disp_l;
+    op_shll2 op_add op_load_disp_l op_end_jsr;
+    op_shll2 op_end_bf;
     op_shll2 op_fload_idx32 op_mov;
     op_shll2 op_load_idx_l;
     op_shll2 op_shll;
-    op_shll2 op_shll op_add op_load_pc_w;
+    op_shll2 op_shll op_add;
+    op_shll8 op_cmp_ge;
     op_shlr op_load_disp_l op_shll2 op_load_idx_l;
     op_shlr16 op_shlr8;
     op_shlr16 op_store_w op_add_imm;
     op_shlr16 op_store_w op_add_imm op_fload_idx32;
+    op_shlr2 op_shlr2;
     op_store_b op_add_imm;
     op_store_b op_add_imm op_load_post_w;
     op_store_b op_add_imm op_load_post_w op_add_imm;
@@ -557,16 +556,18 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_store_disp_b op_load_b op_extu_b;
     op_store_disp_b op_load_b op_extu_b op_load_b;
     op_store_disp_b op_load_post_b op_extu_b op_load_post_b;
-    op_store_disp_l op_add_imm;
-    op_store_disp_l op_end_saved_bf;
-    op_store_disp_l op_fadd;
+    op_store_disp_l op_end_bf;
     op_store_disp_l op_fadd op_load_disp_l;
+    op_store_disp_l op_load_disp_l;
+    op_store_disp_l op_load_l;
     op_store_disp_l op_store_disp_l;
-    op_store_disp_l op_store_disp_l op_load_post_l;
     op_store_disp_l op_store_disp_l op_store_disp_l;
+    op_store_disp_l op_store_disp_l op_store_disp_l op_store_disp_l;
     op_store_idx_b op_addc op_sett op_shar;
     op_store_idx_b op_load_b;
     op_store_idx_b op_load_post_b;
+    op_store_l op_end_bf;
+    op_store_l op_end_bt;
     op_store_l op_mov;
     op_store_pre_l op_mov;
     op_store_pre_l op_mov_imm;
@@ -574,27 +575,25 @@ static SEQUENCES: &[Sequence] = sequences! {
     op_store_pre_l op_store_pre_l op_store_pre_l;
     op_store_pre_l op_store_pre_l op_store_pre_l op_store_pre_l;
     op_store_w op_add_imm;
+    op_sts_fpul op_cmp_gt;
+    op_sts_fpul op_cmp_gt op_shll2 op_end_bf;
     op_sts_l_pr op_add_imm;
-    op_sts_macl op_add;
+    op_sts_l_pr op_add_imm op_mov_imm op_mov;
     op_sub op_mov;
     op_sub op_store_idx_w;
-    op_sub op_store_idx_w op_add_imm op_save_t;
-    op_sub op_store_w;
+    op_sub op_store_idx_w op_add_imm op_load_disp_l;
     op_tst op_add op_end_bt;
     op_tst op_end_bf;
     op_tst op_end_bt;
     op_tst op_fstore_pre64 op_fstore_pre64;
-    op_tst op_save_t;
-    op_tst op_save_t op_mov op_end_saved_bt;
-    op_tst_imm op_add op_save_t;
-    op_tst_imm op_add op_save_t op_fsts;
-    op_tst_imm op_add_imm op_save_t;
+    op_tst op_mov op_end_bt;
+    op_tst_imm op_add;
+    op_tst_imm op_add op_fsts;
+    op_tst_imm op_add op_fsts op_end_bt;
     op_tst_imm op_end_bf;
     op_tst_imm op_end_bt;
-    op_tst_imm op_load_post_l op_save_t;
-    op_tst_imm op_mov;
+    op_tst_imm op_load_post_l;
     op_tst_imm op_mov op_end_bt;
-    op_tst_imm op_save_t;
 };
 
 #[cfg(test)]
@@ -629,10 +628,19 @@ mod tests {
         }
         let blank = Op {
             handler: op_end_plain,
-            data: 0,
+            data: UNLINKED,
         };
         let mut arena: Box<Arena> = vec![blank; ARENA_CAP].try_into().ok().unwrap();
-        let is = |a: Handler, b: Handler| std::ptr::fn_addr_eq(a, b);
+        let mut opcodes: HashMap<usize, Vec<u64>> = HashMap::new();
+        for op in (0xf000..=0xffff).filter(|&op| Cpu::fpu_name(op).is_some()) {
+            let mut mode = Mode::new(0);
+            if let Some(Some(op)) = decode(&mut boards[0], op, DATA, 0, &mut mode) {
+                opcodes
+                    .entry(op.handler as usize)
+                    .or_default()
+                    .push(op.data);
+            }
+        }
         let mut faults = 0;
         for (n, &(run, fused)) in SEQUENCES.iter().enumerate() {
             // Runs of accesses rarely get through on random addresses.
@@ -640,28 +648,19 @@ mod tests {
             while finished < 20 {
                 tries += 1;
                 assert!(tries < 50_000, "sequence {n} never runs to its end");
-                // Zeros after a block's end mean that no block follows it.
+                // Nothing is linked to the end of a block.
                 arena[AT..AT + 16].fill(blank);
                 for (op, &handler) in arena[AT..].iter_mut().zip(run) {
-                    let imm = if is(handler, op_fallback_any::<Dispatch>) {
-                        0x300c | random() & 0xff0 // ADD Rm,Rn
-                    } else if is(handler, op_fallback_fpu::<Dispatch>) {
-                        0xf000 | random() & 0xff0 // FADD FRm,FRn
-                    } else {
-                        operand(&mut random)
+                    let [rn, rm, aux] = std::array::from_fn(|_| random() as u8 & 15);
+                    let made_up = pack(rn, rm, u16::from(aux), operand(&mut random));
+                    // Arithmetic carries its opcode, so that has to be real.
+                    let data = opcodes
+                        .get(&(handler as usize))
+                        .map(|data| data[random() as usize % data.len()]);
+                    *op = Op {
+                        handler,
+                        data: data.unwrap_or(made_up),
                     };
-                    // Pairs start at an even register, vectors at a multiple of four.
-                    let vector = [
-                        op_ftrv::<Dispatch> as Handler,
-                        op_ftrv_dn::<Dispatch>,
-                        op_fipr_dn::<Dispatch>,
-                    ]
-                    .iter()
-                    .any(|&v| is(handler, v));
-                    let pair = if vector { 12 } else { 14 };
-                    let [rn, rm, aux] = [pair, pair, 15].map(|mask| random() as u8 & mask);
-                    op.handler = handler;
-                    op.data = pack(rn, rm, u16::from(aux), imm);
                 }
                 let mut cpu = Cpu::default();
                 cpu.set_sr(0x4000_0000 | random() & 1);

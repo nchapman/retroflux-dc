@@ -153,6 +153,7 @@ impl Board {
 
     /// UpdateSystem_INTC dispatches only after the first deadline goes
     /// negative. Once awake, sh4_sched_tick includes ties at the endpoint.
+    #[cfg(test)]
     pub(crate) fn drive_dma_active(&self) -> bool {
         self.drive.dma_active()
     }
