@@ -187,6 +187,66 @@ impl<'a> Primitive<'a> {
             }),
         })
     }
+    /// Opaque and written straight to the picture, whatever is beneath it.
+    fn replaces(&self) -> bool {
+        let m = self.t.m;
+        let direct = |tsp: u32| tsp >> 24 == 0x20;
+        m.list == 0 && direct(m.tsp[0]) && (m.pcw & 64 == 0 || direct(m.tsp[1]))
+    }
+
+    /// Edge functions at a pixel center, in 1/256 pixel units.
+    #[inline(always)]
+    fn edges(&self, x: usize, y: usize) -> [f64; 3] {
+        let x = (x as f64 + 0.5) * 256.;
+        let y = (y as f64 + 0.5) * 256.;
+        self.coverage.each_ref().map(|c| c.x * x + c.y * y + c.bias)
+    }
+
+    /// Visit covered pixel centers in one 32x32 tile, in raster order.
+    #[inline(always)]
+    fn fragments(&self, [tx, ty]: [usize; 2], mut visit: impl FnMut(usize, usize, [f64; 3])) {
+        let [l, t, r, b] = self.bounds;
+        let x0 = tx.max(l);
+        let x1 = (tx + 32).min(r);
+        let y0 = ty.max(t);
+        let y1 = (ty + 32).min(b);
+        if x0 >= x1 {
+            return;
+        }
+        let step = self.coverage.each_ref().map(|c| c.x * 256.);
+        for y in y0..y1 {
+            let mut e = self.edges(x0, y);
+            let mut covered = false;
+            for x in x0..x1 {
+                if e[0] >= 0. && e[1] >= 0. && e[2] >= 0. {
+                    covered = true;
+                    visit(x, y, e);
+                } else if covered {
+                    break; // a triangle covers one run per row
+                }
+                for (e, step) in e.iter_mut().zip(step) {
+                    *e += step;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn weights(&self, x: usize, y: usize) -> [f32; 2] {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let [a, b, c] = self.points;
+        [edge(c, a, x, y) / self.area, edge(a, b, x, y) / self.area]
+    }
+
+    /// Barycentric weights and a usable reciprocal depth at a pixel center.
+    #[inline(always)]
+    fn depth(&self, x: usize, y: usize) -> Option<([f32; 2], f32)> {
+        let weights = self.weights(x, y);
+        let [a, b, c] = &self.t.v;
+        let z = a.z + (b.z - a.z) * weights[0] + (c.z - a.z) * weights[1];
+        (z.is_finite() && z > 0.).then_some((weights, z))
+    }
+
     fn covers(&self, x: f32, y: f32) -> bool {
         self.coverage
             .iter()
@@ -420,6 +480,148 @@ fn shadowed(volumes: &[&Primitive<'_>], list: u32, x: f32, y: f32, z: f32) -> bo
     shadow || parity
 }
 
+/// Per-tile constants of one draw, evaluated once for all its fragments.
+struct Setup<'a> {
+    prim: &'a Primitive<'a>,
+    adjacent: [Option<&'a Primitive<'a>>; 2],
+    volume_list: u32,
+    has_shadow: bool,
+    planes: Option<[TilePlane; 2]>,
+    colors: [Option<GouraudPlanes>; 2],
+    quad_margin: [f64; 3],
+}
+
+impl<'a> Setup<'a> {
+    fn new(
+        pass: &Pass,
+        prim: &'a Primitive<'a>,
+        volumes: &[&Primitive],
+        [tx, ty]: [usize; 2],
+        adjacent: [Option<&'a Primitive<'a>>; 2],
+    ) -> Self {
+        let m = prim.t.m;
+        Self {
+            prim,
+            adjacent,
+            volume_list: if m.list == 2 && !pass.shared { 3 } else { 1 },
+            has_shadow: m.pcw & 128 != 0 && !volumes.is_empty(),
+            planes: prim.nearest_planes(tx, ty),
+            colors: [
+                prim.gouraud_planes(tx, ty, 0),
+                if m.pcw & 64 != 0 {
+                    prim.gouraud_planes(tx, ty, 1)
+                } else {
+                    None
+                },
+            ],
+            quad_margin: prim
+                .coverage
+                .each_ref()
+                .map(|c| (c.x * 256.).abs() + (c.y * 256.).abs() + 1.),
+        }
+    }
+
+    /// The whole 2x2 quad around a pixel with these edge values is covered.
+    #[inline(always)]
+    fn interior(&self, edges: [f64; 3]) -> bool {
+        edges
+            .iter()
+            .zip(self.quad_margin)
+            .all(|(e, margin)| *e >= margin)
+    }
+}
+
+/// Evaluate `shadowed` for a whole tile of known depths. Row masks hold the
+/// state of every pixel, so each volume only visits the pixels it covers.
+fn shadow_mask(
+    volumes: &[&Primitive<'_>],
+    list: u32,
+    [tx, ty]: [usize; 2],
+    heights: &[f32; 1024],
+) -> [u32; 32] {
+    let mut parity = [0u32; 32];
+    let mut shadow = [0u32; 32];
+    for vol in volumes.iter().filter(|p| p.t.m.list == list) {
+        let isp = vol.t.m.isp;
+        let mode = isp >> 29;
+        let set = isp & (1 << 26) == 0 && mode > 0;
+        vol.fragments([tx, ty], |x, y, _| {
+            let (x, y) = (x - tx, y - ty);
+            if vol
+                .depth(x + tx, y + ty)
+                .is_some_and(|(_, depth)| depth > heights[y * 32 + x])
+            {
+                let bit = 1 << x;
+                parity[y] = if set {
+                    parity[y] | bit
+                } else {
+                    parity[y] ^ bit
+                };
+            }
+        });
+        if mode == 1 || mode == 2 {
+            for (shadow, parity) in shadow.iter_mut().zip(&mut parity) {
+                if mode == 1 {
+                    *shadow |= *parity;
+                } else {
+                    *shadow &= !*parity;
+                }
+                *parity = 0;
+            }
+        }
+    }
+    std::array::from_fn(|i| shadow[i] | parity[i])
+}
+
+#[test]
+fn tile_shadows_match_the_per_pixel_parity_walk() {
+    let triangle = |i: u32, isp: u32, list: u32| {
+        let mut t = Triangle::default();
+        t.m.isp = isp;
+        t.m.list = list;
+        for (k, v) in t.v.iter_mut().enumerate() {
+            let n = (i * 3 + k as u32).wrapping_mul(0x9e37_79b9);
+            v.x = (n >> 8 & 127) as f32 * 0.75 + 20.;
+            v.y = (n >> 16 & 127) as f32 * 0.75 + 20.;
+            v.z = (n >> 24) as f32 / 255. + 0.01;
+        }
+        t
+    };
+    // Open, inclusive and exclusive groups, depth-write modes and both lists.
+    let isps = [
+        0,
+        1 << 26,
+        1 << 29,
+        3 << 29,
+        2 << 29,
+        4 << 29 | 1 << 26,
+        0,
+        1 << 29,
+    ];
+    let triangles: Vec<_> = (0..40)
+        .map(|i| triangle(i, isps[i as usize % 8], if i % 7 == 0 { 3 } else { 1 }))
+        .collect();
+    let prims: Vec<_> = triangles
+        .iter()
+        .filter_map(|t| Primitive::new(t, 0.))
+        .collect();
+    let volumes: Vec<_> = prims.iter().collect();
+    let heights = std::array::from_fn(|i| (i * 37 % 101) as f32 / 101.);
+    let mut lit = [0; 2];
+    for tile in [[32, 32], [64, 32], [32, 64]] {
+        for list in [1, 3] {
+            let rows = shadow_mask(&volumes, list, tile, &heights);
+            for (i, &z) in heights.iter().enumerate() {
+                let [x, y] = [tile[0] + i % 32, tile[1] + i / 32].map(|n| n as f32 + 0.5);
+                let expected = shadowed(&volumes, list, x, y, z);
+                assert_eq!(rows[i / 32] >> (i % 32) & 1 != 0, expected);
+                lit[usize::from(expected)] += 1;
+            }
+        }
+    }
+    assert!(lit.iter().all(|n| *n > 500), "{lit:?}");
+}
+
 struct Render<'a> {
     p: &'a Pvr,
     vram: &'a [u8],
@@ -545,6 +747,9 @@ impl Render<'_> {
     fn tile(&mut self, tx: usize, ty: usize, pass: &Pass, bin: &[&Primitive]) {
         let mid = bin.partition_point(|p| p.t.m.list & 1 == 0);
         let (draws, volumes) = bin.split_at(mid);
+        let solid = draws.iter().take_while(|p| p.replaces()).count();
+        let (solid, draws) = draws.split_at(solid);
+        self.solid(pass, solid, volumes, [tx, ty]);
         groups::visit(draws, [tx, ty], |draws| {
             for (k, prim) in draws.iter().enumerate() {
                 let adjacent = [k.wrapping_sub(1), k + 1].map(|n| {
@@ -561,140 +766,172 @@ impl Render<'_> {
             }
         });
     }
-    #[allow(clippy::too_many_lines, reason = "hot tile rasterizer inner loop")]
+
+    /// Resolve visibility for opaque draws before shading, as the hardware
+    /// does. A replacement fragment depends on nothing already in the tile,
+    /// so only the last one to pass the depth test is worth computing.
+    fn solid(
+        &mut self,
+        pass: &Pass,
+        draws: &[&Primitive],
+        volumes: &[&Primitive],
+        [tx, ty]: [usize; 2],
+    ) {
+        const NONE: u32 = u32::MAX;
+        let mut owner = [NONE; 1024];
+        let mut heights = [0.; 1024];
+        for (i, prim) in draws.iter().enumerate() {
+            let (mode, write) = depth_state(prim.t.m, pass.autosort);
+            prim.fragments([tx, ty], |x, y, _| {
+                let Some((_, z)) = prim.depth(x, y) else {
+                    return;
+                };
+                let depth = &mut self.depth[(y - ty) * self.row_stride + x - self.origin_x];
+                if depth_test(mode, z, *depth) {
+                    let cell = (y - ty) * 32 + x - tx;
+                    owner[cell] = i as u32;
+                    heights[cell] = z;
+                    if write {
+                        *depth = z;
+                    }
+                }
+            });
+        }
+        let shadows = (!volumes.is_empty() && draws.iter().any(|p| p.t.m.pcw & 128 != 0))
+            .then(|| shadow_mask(volumes, 1, [tx, ty], &heights));
+        let mut setups: Vec<Option<Setup>> = Vec::new();
+        setups.resize_with(draws.len(), || None);
+        for (cell, (&i, z)) in owner.iter().zip(heights).enumerate() {
+            if i == NONE {
+                continue;
+            }
+            let prim = draws[i as usize];
+            let setup = setups[i as usize]
+                .get_or_insert_with(|| Setup::new(pass, prim, volumes, [tx, ty], [None; 2]));
+            let (x, y) = (tx + cell % 32, ty + cell / 32);
+            let interior = setup.interior(prim.edges(x, y));
+            let shadow = prim.t.m.pcw & 128 != 0
+                && shadows.is_some_and(|rows| rows[cell / 32] >> (cell % 32) & 1 != 0);
+            let weights = prim.weights(x, y);
+            let Some((src, tsp)) = self.fragment(setup, x, y, weights, z, interior, shadow) else {
+                continue;
+            };
+            let pixel = (y - ty) * self.row_stride + x - self.origin_x;
+            self.pixels[pixel] = blend_fast(src, 0, tsp);
+        }
+    }
+
     fn draw(
         &mut self,
         pass: &Pass,
         prim: &Primitive,
         volumes: &[&Primitive],
-        [tx, ty]: [usize; 2],
+        tile: [usize; 2],
         adjacent: [Option<&Primitive>; 2],
     ) {
-        let m = prim.t.m;
-        let (mode, write) = depth_state(m, pass.autosort);
-        let volume_list = if m.list == 2 && !pass.shared { 3 } else { 1 };
-        let [l, t, r, b] = prim.bounds;
-        let x0 = tx.max(l);
-        let x1 = (tx + 32).min(r);
-        let y0 = ty.max(t);
-        let y1 = (ty + 32).min(b);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let planes = prim.nearest_planes(tx, ty);
-        let colors = [
-            prim.gouraud_planes(tx, ty, 0),
-            if m.pcw & 64 != 0 {
-                prim.gouraud_planes(tx, ty, 1)
-            } else {
-                None
-            },
-        ];
-        let [c0, c1, c2] = &prim.coverage;
-        let dx0 = c0.x * 256.;
-        let dx1 = c1.x * 256.;
-        let dx2 = c2.x * 256.;
-        let qm0 = dx0.abs() + (c0.y * 256.).abs() + 1.;
-        let qm1 = dx1.abs() + (c1.y * 256.).abs() + 1.;
-        let qm2 = dx2.abs() + (c2.y * 256.).abs() + 1.;
-        let x0_256 = (x0 as f64 + 0.5) * 256.;
-        let [pa, pb, pc] = prim.points;
-        let [va, vb, vc] = &prim.t.v;
-        let inv_area_denom = prim.area;
-        let has_shadow = m.pcw & 128 != 0 && !volumes.is_empty();
-        for y in y0..y1 {
-            let sy = y as f32 + 0.5;
-            let y_256 = f64::from(sy) * 256.;
-            let mut e0 = c0.x * x0_256 + c0.y * y_256 + c0.bias;
-            let mut e1 = c1.x * x0_256 + c1.y * y_256 + c1.bias;
-            let mut e2 = c2.x * x0_256 + c2.y * y_256 + c2.bias;
-            let row_base = (y - ty) * self.row_stride;
-            for x in x0..x1 {
-                let ce0 = e0;
-                let ce1 = e1;
-                let ce2 = e2;
-                e0 += dx0;
-                e1 += dx1;
-                e2 += dx2;
-                if ce0 < 0. || ce1 < 0. || ce2 < 0. {
-                    continue;
-                }
-                let sx = x as f32 + 0.5;
-                let weights = [
-                    edge(pc, pa, sx, sy) / inv_area_denom,
-                    edge(pa, pb, sx, sy) / inv_area_denom,
-                ];
-                let z = va.z + (vb.z - va.z) * weights[0] + (vc.z - va.z) * weights[1];
-                if !z.is_finite() || z <= 0. {
-                    continue;
-                }
-                let pixel = row_base + (x - self.origin_x);
-                if !depth_test(mode, z, self.depth[pixel]) {
-                    continue;
-                }
-                let shadow = has_shadow && shadowed(volumes, volume_list, sx, sy, z);
-                let second = usize::from(shadow && m.pcw & 64 != 0);
-                let mut attr = prim.interpolate(second, weights, z);
-                if second == 0
-                    && let Some(planes) = &planes
-                {
-                    for (uv, plane) in attr.uv.iter_mut().zip(planes) {
-                        if plane.dx != 0. || plane.dy != 0. {
-                            *uv = plane.at(x, y, z.recip());
-                        }
-                    }
-                }
-                let tsp = m.tsp[second];
-                // Fragment varyings are rounded independently of the ISP
-                // depth comparison. Keep the original Z for depth writes.
-                let mut fragment_z = z;
-                if let Some(planes) = &colors[second] {
-                    let depth = planes.depth.at(x, y, 1.);
-                    if depth > 0. && depth.is_finite() {
-                        fragment_z = depth;
-                        attr.color = planes.color.each_ref().map(|p| p.at(x, y, 1.));
-                    }
-                }
-                #[cfg(feature = "profile")]
-                {
-                    self.work[0] += 1;
-                    self.work[1] += u64::from(m.pcw & 8 != 0);
-                }
-                let interior_quad = ce0 >= qm0 && ce1 >= qm1 && ce2 >= qm2;
-                let mut src = self.shade(
-                    prim,
-                    second,
-                    attr,
-                    fragment_z,
-                    [x, y],
-                    adjacent,
-                    interior_quad,
+        let (mode, write) = depth_state(prim.t.m, pass.autosort);
+        let setup = Setup::new(pass, prim, volumes, tile, adjacent);
+        prim.fragments(tile, |x, y, edges| {
+            let Some((weights, z)) = prim.depth(x, y) else {
+                return;
+            };
+            let pixel = (y - tile[1]) * self.row_stride + x - self.origin_x;
+            if !depth_test(mode, z, self.depth[pixel]) {
+                return;
+            }
+            let interior = setup.interior(edges);
+            let shadow = setup.has_shadow
+                && shadowed(
+                    volumes,
+                    setup.volume_list,
+                    x as f32 + 0.5,
+                    y as f32 + 0.5,
+                    z,
                 );
-                if m.list == 4 {
-                    if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
-                        continue;
-                    }
-                    src[3] = 1.;
-                }
-                if shadow && second == 0 {
-                    for c in &mut src[..3] {
-                        *c *= (self.p.read(0x74) & 255) as f32 / 256.;
-                    }
-                }
-                if tsp & 1 << 25 != 0 {
-                    src = F32x4::unpack_argb8(self.secondary[pixel]).to_array();
-                }
-                let dest = if tsp & 1 << 24 != 0 {
-                    &mut self.secondary[pixel]
-                } else {
-                    &mut self.pixels[pixel]
-                };
-                *dest = blend_fast(src, *dest, tsp);
-                if write {
-                    self.depth[pixel] = z;
+            let Some((mut src, tsp)) = self.fragment(&setup, x, y, weights, z, interior, shadow)
+            else {
+                return;
+            };
+            if tsp & 1 << 25 != 0 {
+                src = F32x4::unpack_argb8(self.secondary[pixel]).to_array();
+            }
+            let dest = if tsp & 1 << 24 != 0 {
+                &mut self.secondary[pixel]
+            } else {
+                &mut self.pixels[pixel]
+            };
+            *dest = blend_fast(src, *dest, tsp);
+            if write {
+                self.depth[pixel] = z;
+            }
+        });
+    }
+
+    /// Color and blend state of one visible fragment, unless alpha rejects it.
+    #[inline(always)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "hot pixel shader avoids extra struct packing"
+    )]
+    fn fragment(
+        &mut self,
+        setup: &Setup,
+        x: usize,
+        y: usize,
+        weights: [f32; 2],
+        z: f32,
+        interior_quad: bool,
+        shadow: bool,
+    ) -> Option<(Color, u32)> {
+        let prim = setup.prim;
+        let m = prim.t.m;
+        let second = usize::from(shadow && m.pcw & 64 != 0);
+        let mut attr = prim.interpolate(second, weights, z);
+        if second == 0
+            && let Some(planes) = &setup.planes
+        {
+            for (uv, plane) in attr.uv.iter_mut().zip(planes) {
+                if plane.dx != 0. || plane.dy != 0. {
+                    *uv = plane.at(x, y, z.recip());
                 }
             }
         }
+        // Fragment varyings are rounded independently of the ISP
+        // depth comparison. Keep the original Z for depth writes.
+        let mut fragment_z = z;
+        if let Some(planes) = &setup.colors[second] {
+            let depth = planes.depth.at(x, y, 1.);
+            if depth > 0. && depth.is_finite() {
+                fragment_z = depth;
+                attr.color = planes.color.each_ref().map(|p| p.at(x, y, 1.));
+            }
+        }
+        #[cfg(feature = "profile")]
+        {
+            self.work[0] += 1;
+            self.work[1] += u64::from(m.pcw & 8 != 0);
+        }
+        let mut src = self.shade(
+            prim,
+            second,
+            attr,
+            fragment_z,
+            [x, y],
+            setup.adjacent,
+            interior_quad,
+        );
+        if m.list == 4 {
+            if (src[3] * 255.).round() < (self.p.read(0x11c) & 255) as f32 {
+                return None;
+            }
+            src[3] = 1.;
+        }
+        if shadow && second == 0 {
+            for c in &mut src[..3] {
+                *c *= (self.p.read(0x74) & 255) as f32 / 256.;
+            }
+        }
+        Some((src, m.tsp[second]))
     }
     #[allow(
         clippy::too_many_arguments,

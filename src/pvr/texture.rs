@@ -160,89 +160,42 @@ fn read_u16_8m(vram16: &[[u8; 2]; 0x40_0000], idx: usize) -> u32 {
     u16::from_le_bytes(vram16[idx & 0x3f_ffff]) as u32
 }
 
+/// Channel masks of a direct 16-bit format, and the powers of two that shift
+/// the fields down. Scaling is exact, so it can follow the filter. Formats
+/// without alpha read a constant one from bit 16.
 #[inline(always)]
-fn fetch4_uncompressed<const PACKED: bool>(
-    vram16: &[[u8; 2]; 0x40_0000],
-    fmt: u32,
-    base16: usize,
-    i00: usize,
-    i10: usize,
-    i01: usize,
-    i11: usize,
-) -> (F32x4, F32x4, F32x4, F32x4) {
-    let b00 = read_u16_8m(vram16, base16 + i00);
-    let b10 = read_u16_8m(vram16, base16 + i10);
-    let b01 = read_u16_8m(vram16, base16 + i01);
-    let b11 = read_u16_8m(vram16, base16 + i11);
+fn packed_fields(fmt: u32) -> ([u32; 4], [f32; 4]) {
+    const fn shift(n: u32) -> f32 {
+        1. / (1u32 << n) as f32
+    }
     match fmt {
         1 => (
-            expand_rgb565::<PACKED>(b00),
-            expand_rgb565::<PACKED>(b10),
-            expand_rgb565::<PACKED>(b01),
-            expand_rgb565::<PACKED>(b11),
+            [0xf800, 0x07e0, 0x001f, 0x1_0000],
+            [shift(11), shift(5), 1., shift(16)],
         ),
         2 | 4 => (
-            expand_argb4444::<PACKED>(b00),
-            expand_argb4444::<PACKED>(b10),
-            expand_argb4444::<PACKED>(b01),
-            expand_argb4444::<PACKED>(b11),
+            [0x0f00, 0x00f0, 0x000f, 0xf000],
+            [shift(8), shift(4), 1., shift(12)],
         ),
         _ => (
-            expand_argb1555::<PACKED>(b00),
-            expand_argb1555::<PACKED>(b10),
-            expand_argb1555::<PACKED>(b01),
-            expand_argb1555::<PACKED>(b11),
+            [0x7c00, 0x03e0, 0x001f, 0x8000],
+            [shift(10), shift(5), 1., shift(15)],
         ),
     }
 }
 
-#[inline(always)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "hot 4-tap VQ bilinear texel fetch"
-)]
-fn fetch4_vq16<const PACKED: bool>(
-    vram: &[u8; 0x80_0000],
-    vram16: &[[u8; 2]; 0x40_0000],
-    fmt: u32,
-    base: usize,
-    start: usize,
-    i00: usize,
-    i10: usize,
-    i01: usize,
-    i11: usize,
-) -> (F32x4, F32x4, F32x4, F32x4) {
-    let base16 = base >> 1;
-    let idx_base = base + 2048 + (start >> 2);
-    let slot_override = start == 3;
-    let fetch = |idx: usize| -> u32 {
-        let code = vram[(idx_base + (idx >> 2)) & 0x7f_ffff] as usize;
-        let slot = if slot_override { 3 } else { idx & 3 };
-        read_u16_8m(vram16, base16 + (code << 2) + slot)
-    };
-    let b00 = fetch(i00);
-    let b10 = fetch(i10);
-    let b01 = fetch(i01);
-    let b11 = fetch(i11);
-    match fmt {
-        1 => (
-            expand_rgb565::<PACKED>(b00),
-            expand_rgb565::<PACKED>(b10),
-            expand_rgb565::<PACKED>(b01),
-            expand_rgb565::<PACKED>(b11),
-        ),
-        2 | 4 => (
-            expand_argb4444::<PACKED>(b00),
-            expand_argb4444::<PACKED>(b10),
-            expand_argb4444::<PACKED>(b01),
-            expand_argb4444::<PACKED>(b11),
-        ),
-        _ => (
-            expand_argb1555::<PACKED>(b00),
-            expand_argb1555::<PACKED>(b10),
-            expand_argb1555::<PACKED>(b01),
-            expand_argb1555::<PACKED>(b11),
-        ),
+#[test]
+fn packed_fields_match_scalar_expansion() {
+    for fmt in [0, 1, 2, 4, 7] {
+        let (masks, scale) = packed_fields(fmt);
+        for bits in 0..=0xffff {
+            assert_eq!(
+                F32x4::fields(bits | 0x1_0000, masks)
+                    .mul(F32x4::from_array(scale))
+                    .to_array(),
+                expand::<true>(fmt, bits).to_array()
+            );
+        }
     }
 }
 
@@ -338,24 +291,36 @@ impl Pvr {
             )
         };
 
-        let (c00, c10, c01, c11) = if let Ok(vram_arr) = <&[u8; 0x80_0000]>::try_from(vram)
+        let index = [i00, i10, i01, i11];
+        if let Ok(vram_arr) = <&[u8; 0x80_0000]>::try_from(vram)
             && !matches!(fmt, 3 | 5 | 6)
         {
             let vram16: &[[u8; 2]; 0x40_0000] = vram_arr.as_chunks::<2>().0.try_into().unwrap();
-            if !vq {
-                let base16 = (base >> 1) + start;
-                fetch4_uncompressed::<PACKED>(vram16, fmt, base16, i00, i10, i01, i11)
+            let base16 = base >> 1;
+            let bits = if !vq {
+                index.map(|i| read_u16_8m(vram16, base16 + start + i))
             } else {
-                fetch4_vq16::<PACKED>(vram_arr, vram16, fmt, base, start, i00, i10, i01, i11)
+                let codes = base + 2048 + (start >> 2);
+                index.map(|i| {
+                    let code = vram_arr[(codes + (i >> 2)) & 0x7f_ffff] as usize;
+                    let slot = if start == 3 { 3 } else { i & 3 };
+                    read_u16_8m(vram16, base16 + (code << 2) + slot)
+                })
+            };
+            if PACKED {
+                let (masks, scale) = packed_fields(fmt);
+                let [c00, c10, c01, c11] = bits.map(|bits| F32x4::fields(bits | 0x1_0000, masks));
+                return c00
+                    .lerp(c10, wx)
+                    .lerp(c01.lerp(c11, wx), wy)
+                    .mul(F32x4::from_array(scale))
+                    .to_array();
             }
-        } else {
-            (
-                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i00, start, planar),
-                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i10, start, planar),
-                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i01, start, planar),
-                self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i11, start, planar),
-            )
-        };
+            let [c00, c10, c01, c11] = bits.map(|bits| expand::<false>(fmt, bits));
+            return c00.lerp(c10, wx).lerp(c01.lerp(c11, wx), wy).to_array();
+        }
+        let [c00, c10, c01, c11] =
+            index.map(|i| self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i, start, planar));
         let row0 = c00.lerp(c10, wx);
         let row1 = c01.lerp(c11, wx);
         row0.lerp(row1, wy).to_array()
