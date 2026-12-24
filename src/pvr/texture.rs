@@ -137,16 +137,22 @@ fn twiddle_interleaves_all_ten_coordinate_bits() {
     assert_eq!(morton(512, 0, 512), 512 * 512);
 }
 
+/// The Mac sampler keeps the largest whole multiple of each channel's range
+/// that fits in 12 bits (31*132, 63*65, 255*16).
+#[inline(always)]
+fn channel_units(fmt: u32) -> Option<(Color, Color)> {
+    match fmt {
+        0 | 7 => Some(([132., 132., 132., 4080.], [4092., 4092., 4092., 4080.])),
+        1 => Some(([132., 65., 132., 4080.], [4092., 4095., 4092., 4080.])),
+        2 | 4 => Some(([272.; 4], [4080.; 4])),
+        _ => None,
+    }
+}
+
 #[inline(always)]
 pub(super) fn finish(tcw: u32, color: Color) -> Color {
-    let fmt = tcw >> 27 & 7;
-    // The Mac sampler keeps the largest whole multiple of each
-    // channel's range that fits in 12 bits (31*132, 63*65, 255*16).
-    let (units, scale) = match fmt {
-        0 | 7 => ([132., 132., 132., 4080.], [4092., 4092., 4092., 4080.]),
-        1 => ([132., 65., 132., 4080.], [4092., 4095., 4092., 4080.]),
-        2 | 4 => ([272.; 4], [4080.; 4]),
-        _ => return color,
+    let Some((units, scale)) = channel_units(tcw >> 27 & 7) else {
+        return color;
     };
     F32x4::from_array(color)
         .mul(F32x4::from_array(units))
@@ -291,36 +297,48 @@ impl Pvr {
             )
         };
 
-        let index = [i00, i10, i01, i11];
+        // Spell out the four taps: `array::map` is not reliably inlined, and
+        // passing them through memory costs more than the filter itself.
         if let Ok(vram_arr) = <&[u8; 0x80_0000]>::try_from(vram)
             && !matches!(fmt, 3 | 5 | 6)
         {
             let vram16: &[[u8; 2]; 0x40_0000] = vram_arr.as_chunks::<2>().0.try_into().unwrap();
             let base16 = base >> 1;
-            let bits = if !vq {
-                index.map(|i| read_u16_8m(vram16, base16 + start + i))
+            let (b00, b10, b01, b11) = if !vq {
+                let first = base16 + start;
+                (
+                    read_u16_8m(vram16, first + i00),
+                    read_u16_8m(vram16, first + i10),
+                    read_u16_8m(vram16, first + i01),
+                    read_u16_8m(vram16, first + i11),
+                )
             } else {
                 let codes = base + 2048 + (start >> 2);
-                index.map(|i| {
+                let fetch = |i: usize| {
                     let code = vram_arr[(codes + (i >> 2)) & 0x7f_ffff] as usize;
                     let slot = if start == 3 { 3 } else { i & 3 };
                     read_u16_8m(vram16, base16 + (code << 2) + slot)
-                })
+                };
+                (fetch(i00), fetch(i10), fetch(i01), fetch(i11))
             };
             if PACKED {
                 let (masks, scale) = packed_fields(fmt);
-                let [c00, c10, c01, c11] = bits.map(|bits| F32x4::fields(bits | 0x1_0000, masks));
+                let c00 = F32x4::fields(b00 | 0x1_0000, masks);
+                let c10 = F32x4::fields(b10 | 0x1_0000, masks);
+                let c01 = F32x4::fields(b01 | 0x1_0000, masks);
+                let c11 = F32x4::fields(b11 | 0x1_0000, masks);
                 return c00
                     .lerp(c10, wx)
                     .lerp(c01.lerp(c11, wx), wy)
                     .mul(F32x4::from_array(scale))
                     .to_array();
             }
-            let [c00, c10, c01, c11] = bits.map(|bits| expand::<false>(fmt, bits));
+            let (c00, c10) = (expand::<false>(fmt, b00), expand::<false>(fmt, b10));
+            let (c01, c11) = (expand::<false>(fmt, b01), expand::<false>(fmt, b11));
             return c00.lerp(c10, wx).lerp(c01.lerp(c11, wx), wy).to_array();
         }
-        let [c00, c10, c01, c11] =
-            index.map(|i| self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i, start, planar));
+        let texel = |i| self.texel_fast::<PACKED>(vram, tcw, fmt, base, vq, i, start, planar);
+        let (c00, c10, c01, c11) = (texel(i00), texel(i10), texel(i01), texel(i11));
         let row0 = c00.lerp(c10, wx);
         let row1 = c01.lerp(c11, wx);
         row0.lerp(row1, wy).to_array()
@@ -386,4 +404,250 @@ impl Pvr {
         }
         expand::<PACKED>(fmt, u16::from_le_bytes([read(p), read(p + 1)]) as u32)
     }
+}
+
+/// Texture state of one draw, decoded once for all its samples.
+pub(super) struct Sampler<'a> {
+    pvr: &'a Pvr,
+    vram: &'a [u8],
+    tsp: u32,
+    tcw: u32,
+    /// Present for the 16-bit formats that filter as raw bit fields.
+    direct: Option<Direct<'a>>,
+}
+
+struct Direct<'a> {
+    vram: &'a [u8; 0x80_0000],
+    texels: &'a [[u8; 2]; 0x40_0000],
+    masks: [u32; 4],
+    /// Final rounding of `finish`, including the shift down of each field.
+    units: F32x4,
+    range: F32x4,
+    base: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    vq: bool,
+    planar: bool,
+    mip: bool,
+    nearest: bool,
+    clamp: [bool; 2],
+    mirror: [bool; 2],
+}
+
+impl<'a> Sampler<'a> {
+    pub(super) fn new(pvr: &'a Pvr, vram: &'a [u8], tsp: u32, tcw: u32) -> Self {
+        Self {
+            pvr,
+            vram,
+            tsp,
+            tcw,
+            direct: Direct::new(pvr, vram, tsp, tcw),
+        }
+    }
+
+    /// Average two taps either side of `uv`, blending mip levels at each.
+    #[inline(always)]
+    pub(super) fn sample(&self, uv: [f32; 2], offset: [f32; 2], lod: f32) -> Color {
+        if let Some(direct) = &self.direct {
+            let color = taps(uv, offset, lod, |uv, lod| direct.texel(uv, lod));
+            return color
+                .mul(direct.units)
+                .round_away()
+                .div(direct.range)
+                .to_array();
+        }
+        self.sample_general(uv, offset, lod)
+    }
+
+    #[inline(never)]
+    fn sample_general(&self, uv: [f32; 2], offset: [f32; 2], lod: f32) -> Color {
+        let (tsp, tcw) = (self.tsp, self.tcw);
+        let color = taps(uv, offset, lod, |uv, lod| {
+            F32x4::from_array(self.pvr.sample_as::<true>(self.vram, tsp, tcw, uv, lod))
+        });
+        finish(tcw, color.to_array())
+    }
+}
+
+#[inline(always)]
+fn taps(uv: [f32; 2], offset: [f32; 2], lod: f32, texel: impl Fn([f32; 2], f32) -> F32x4) -> F32x4 {
+    let (low, mix) = (lod.floor(), lod.fract());
+    let tap = |uv| {
+        let a = texel(uv, low);
+        if mix == 0. {
+            a
+        } else {
+            a.lerp(texel(uv, lod.ceil()), mix)
+        }
+    };
+    if offset == [0.; 2] {
+        return tap(uv);
+    }
+    let a = tap([uv[0] + offset[0], uv[1] + offset[1]]);
+    let b = tap([uv[0] - offset[0], uv[1] - offset[1]]);
+    a.add(b).mul(F32x4::splat(0.5))
+}
+
+impl<'a> Direct<'a> {
+    fn new(pvr: &Pvr, vram: &'a [u8], tsp: u32, tcw: u32) -> Option<Self> {
+        let fmt = tcw >> 27 & 7;
+        if matches!(fmt, 3 | 5 | 6) {
+            return None;
+        }
+        let vram: &[u8; 0x80_0000] = vram.try_into().ok()?;
+        let planar = tcw & 1 << 26 != 0;
+        let mip = tcw >> 31 != 0 && !planar;
+        let width = 8 << (tsp >> 3 & 7);
+        let row = pvr.read(0xe4) as usize & 31;
+        let (masks, shift) = packed_fields(fmt);
+        let (units, range) = channel_units(fmt)?;
+        Some(Self {
+            vram,
+            texels: vram.as_chunks::<2>().0.try_into().unwrap(),
+            masks,
+            units: F32x4::from_array(units).mul(F32x4::from_array(shift)),
+            range: F32x4::from_array(range),
+            base: (tcw as usize & 0x1f_ffff) * 8,
+            width,
+            height: if mip { width } else { 8 << (tsp & 7) },
+            stride: if tcw & 1 << 25 != 0 && row != 0 {
+                row * 32
+            } else {
+                width
+            },
+            vq: tcw & 1 << 30 != 0,
+            planar,
+            mip,
+            nearest: tsp & 0x6000 == 0,
+            clamp: [tsp & 1 << 16 != 0, tsp & 1 << 15 != 0],
+            mirror: [tsp & 1 << 18 != 0, tsp & 1 << 17 != 0],
+        })
+    }
+
+    /// One filtered texel, each channel still scaled by its bit position.
+    #[inline(always)]
+    fn texel(&self, uv: [f32; 2], lod: f32) -> F32x4 {
+        let (width, height, start) = if self.mip {
+            let side = self.width >> (lod as u32).min(self.width.ilog2());
+            (side, side, 3 + (side * side - 1) / 3)
+        } else {
+            (self.width, self.height, 0)
+        };
+        let x = uv[0] * width as f32;
+        let y = uv[1] * height as f32;
+        let column = |x| wrap(x, width, self.clamp[0], self.mirror[0]);
+        let row = |y| wrap(y, height, self.clamp[1], self.mirror[1]);
+        let side = width.min(height);
+        if self.nearest {
+            let (x, y) = (column(x.floor() as i32), row(y.floor() as i32));
+            let i = if self.planar {
+                y * self.stride + x
+            } else {
+                morton(x, y, side)
+            };
+            return self.fetch(i, start);
+        }
+        // The Mac GL sampler snaps linear weights to 1/256 of a texel.
+        let fx = (x - 0.5).mul_add(256., 0.5).floor() * (1. / 256.);
+        let fy = (y - 0.5).mul_add(256., 0.5).floor() * (1. / 256.);
+        let (left, top) = (fx.floor(), fy.floor());
+        let (wx, wy) = (fx - left, fy - top);
+        let (left, top) = (left as i32, top as i32);
+        let (x0, x1) = (column(left), column(left.saturating_add(1)));
+        let (y0, y1) = (row(top), row(top.saturating_add(1)));
+        let [i00, i10, i01, i11] = if self.planar {
+            let (y0, y1) = (y0 * self.stride, y1 * self.stride);
+            [y0 + x0, y0 + x1, y1 + x0, y1 + x1]
+        } else {
+            // Both the interleaved bits and the square index combine by OR.
+            let part = |n: usize| ((n & !(side - 1)) * side, SPREAD[n & (side - 1)] as usize);
+            let ((bx0, sx0), (bx1, sx1)) = (part(x0), part(x1));
+            let ((by0, sy0), (by1, sy1)) = (part(y0), part(y1));
+            let (x0, x1) = (bx0 | sx0 << 1, bx1 | sx1 << 1);
+            let (y0, y1) = (by0 | sy0, by1 | sy1);
+            [x0 | y0, x1 | y0, x0 | y1, x1 | y1]
+        };
+        // A field has at most six significant bits and each weight eight, so
+        // every product and sum is exact whatever the order of evaluation.
+        let w11 = wx * wy;
+        let w10 = wx - w11;
+        let w01 = wy - w11;
+        let w00 = (1. - wx) - w01;
+        let near = self
+            .fetch(i00, start)
+            .mul(F32x4::splat(w00))
+            .add(self.fetch(i10, start).mul(F32x4::splat(w10)));
+        let far = self
+            .fetch(i01, start)
+            .mul(F32x4::splat(w01))
+            .add(self.fetch(i11, start).mul(F32x4::splat(w11)));
+        near.add(far)
+    }
+
+    #[inline(always)]
+    fn fetch(&self, i: usize, start: usize) -> F32x4 {
+        let at = if self.vq {
+            let code = self.vram[(self.base + 2048 + (start >> 2) + (i >> 2)) & 0x7f_ffff];
+            // The smallest level is stored in the last texel of its block.
+            let slot = if start == 3 { 3 } else { i & 3 };
+            (self.base >> 1) + (usize::from(code) << 2) + slot
+        } else {
+            (self.base >> 1) + start + i
+        };
+        // Bit 16 supplies constant alpha to the formats without it.
+        F32x4::fields(read_u16_8m(self.texels, at) | 0x1_0000, self.masks)
+    }
+}
+
+#[test]
+fn sampler_matches_the_general_path_for_every_direct_state() {
+    let mut seed = 1u32;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let mut pvr = Pvr::default();
+    let mut vram = vec![0; 0x80_0000];
+    for word in vram.as_chunks_mut::<4>().0 {
+        *word = random().to_le_bytes();
+    }
+    pvr.regs[0xe4 / 4] = 5;
+    let mut compared = 0;
+    for i in 0..60_000 {
+        let tsp = random() & 0x7_e03f;
+        let tcw = random();
+        let mut unit = |span: f32| (random() as f32 / u32::MAX as f32 - 0.5) * span;
+        let mut uv = [unit(6.), unit(6.)];
+        // Projection can overflow, and texel centers are filter ties.
+        match i % 16 {
+            0 => uv[i / 16 % 2] = [f32::NAN, f32::INFINITY, -f32::INFINITY, 1e30][i / 32 % 4],
+            1 => uv = uv.map(|n| (n * 16.).round() / 16.),
+            _ => {}
+        }
+        let offset = if i % 3 == 0 {
+            [0.; 2]
+        } else {
+            [unit(0.1), unit(0.1)]
+        };
+        let mip = tcw >> 31 != 0 && tcw & 1 << 26 == 0;
+        let lod = if mip {
+            [0., 1., unit(3.) + 1.5, unit(6.) + 3.][i % 4]
+        } else {
+            0.
+        };
+        let sampler = Sampler::new(&pvr, &vram, tsp, tcw);
+        if sampler.direct.is_some() {
+            let bits = |c: Color| c.map(|n| if n.is_nan() { u32::MAX } else { n.to_bits() });
+            assert_eq!(
+                bits(sampler.sample(uv, offset, lod)),
+                bits(sampler.sample_general(uv, offset, lod)),
+                "tsp={tsp:#x} tcw={tcw:#x} uv={uv:?} offset={offset:?} lod={lod}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 30_000);
 }
