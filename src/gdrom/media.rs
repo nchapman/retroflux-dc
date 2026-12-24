@@ -168,10 +168,12 @@ impl Cache {
 
     /// Wait for the requested hunk, leaving its bytes in `spare`.
     fn receive(&mut self) -> io::Result<()> {
-        let (result, data) = self
-            .replies
-            .recv()
-            .map_err(|_| invalid("disc reader stopped"))?;
+        let Ok((result, data)) = self.replies.recv() else {
+            if let Some(Err(panic)) = self.reader.take().map(thread::JoinHandle::join) {
+                std::panic::resume_unwind(panic);
+            }
+            return Err(invalid("disc reader stopped"));
+        };
         self.ahead = None;
         self.spare = data;
         result

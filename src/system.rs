@@ -119,6 +119,9 @@ impl Dreamcast {
     /// # Errors
     /// Reports an unhandled device or blocked CPU exception at its issuing PC,
     /// or an exhausted guest clock.
+    ///
+    /// # Panics
+    /// If a render finds no usable GPU, or loses one and cannot replace it.
     pub fn run_cycles(&mut self, cycles: u32) -> Result<(), String> {
         self.run_budget(cycles, false)
     }
@@ -129,6 +132,9 @@ impl Dreamcast {
     /// # Errors
     /// Reports CPU faults or a guest repeatedly restarting the video clock
     /// without completing a field within the audio staging window.
+    ///
+    /// # Panics
+    /// If a render finds no usable GPU, or loses one and cannot replace it.
     pub fn run_field(&mut self) -> Result<bool, String> {
         // No background work may outlive the public execution call,
         // even on a guest fault or an unwinding host callback.

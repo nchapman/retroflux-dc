@@ -1,9 +1,11 @@
 # Dreamcast PowerVR2 (CLX2)
 
 `src/pvr.rs` owns the register file, beam, render deadline and YUV converter.
-The TA and software renderer in `src/pvr/` run without a graphics context. This
-is a guest VRAM implementation, not a host GPU backend or a claim of gameplay
-parity. There is no frame generator or game-specific path.
+`src/pvr/gpu.rs` draws every render on the host GPU through Metal or Vulkan and
+reads the picture back, because the guest can use it as a texture and the SDK
+export sends software frames. There is no software renderer: loading a disc
+fails with an error when the host has no usable GPU. This is not a claim of
+gameplay parity, and there is no game-specific path.
 
 ## Board contract
 
@@ -67,28 +69,11 @@ A second LIST_INIT on an existing TA context rewinds its write cursor.
 As in `ta_ctx.h` ClearPartial/End, a render before new data arrives still
 uses the prior stream. The first new submission replaces that stream.
 
-Packed textures follow the pinned Mac renderer's `gltex.cpp` GL2 upload
-path. A GL 4.1 probe with an RGB565 texel (24,19,0) sampled into RGBA32F
-returned (0.774194,0.301587,0). At alpha 127/255 over (255,197,0), the
-RGBA8 result was (226,137,0); expanding to (198,77,0) before blending gave
-(227,137,0). The standalone TexConvFP32 probe below still checks bit
-replication, a distinct conversion from sampling packed GL textures.
-
-To check linear filtering, use a 2×1 black-to-white ramp with `GL_LINEAR`,
-sample at `(0.5 + i/256)/2` horizontally and read back RGBA32F. At i=1,
-RGB565 gave (16/4092, 16/4095, 16/4092), while RGBA4444 gave 1/255.
-At i=128, RGB565 green gave 2048/4095. RGBA4444 red endpoints 13 and 14
-at that midpoint gave 0.9f32, which converted to 229 in RGBA8, not 230.
-A 32×32 RGB565 ramp with texel channels `(13x+23y) mod 32`,
-`(9x+17y) mod 64`, `(7x+11y) mod 32` separated tap precision from
-output precision. At texel position (16.515625, 16.625), horizontal
-slope 1.5, the individual offsets ±0.1875 yielded red 720 and 621 in
-12-bit units. The pair returned 670 rather than 670.5. Round only after
-combining the samples. Interpolate in native channel units: for example,
-blue 7 → 6 at 224/256 is exactly 808.5 in sampler units and returns
-809/4092. Normalizing the endpoints first gave 808.49994 before rounding.
-These measurements constrain the sampler model, not every rounding step
-of a general two-dimensional filter or the precision of the blend unit.
+Packed textures follow the pinned Mac renderer's `gltex.cpp` GL2 upload path,
+where each channel is divided by its own maximum. A GL 4.1 probe with an RGB565
+texel (24,19,0) sampled into RGBA32F returned (0.774194,0.301587,0), and
+RGBA4444 red endpoints 13 and 14 at their midpoint gave 0.9f32. The TexConvFP32
+probe below checks bit replication instead, a distinct conversion.
 
 ## Submission to feedback
 
@@ -101,130 +86,54 @@ with their context address on the narrow bus. STARTRENDER follows region
 pointers, not simply the most recent FIFO, for up to ten linked passes. The
 background comes from PARAM_BASE and the ISP tag, not the video border color.
 
-During `run_field`, the software renderer can overlap one display render
-with SH-4 execution. STARTRENDER snapshots registers, VRAM and the parsed
-passes. A worker computes the full-color picture and resolved surface;
-only the stepping thread may swap the picture or write live VRAM. It joins
-before another STARTRENDER, display address changes, render completion,
-line zero or returning from the field (including faults). The render timer
-still controls VRAM visibility. No worker state crosses a checkpoint.
-Texture targets, hardware rendering and explicit cycle stepping stay synchronous.
+During `run_field`, one display render can overlap SH-4 execution. STARTRENDER
+latches registers, the parsed passes and the VRAM pages that changed since the
+last render. A worker draws, reads back and packs the picture; only the
+stepping thread may swap it or write live VRAM. Once the guest's render time is
+up the machine waits for the worker only when something touches the picture's
+memory, starts another render, changes the display address, or ends the field.
+The render timer still controls VRAM visibility. No worker state crosses a
+checkpoint. Texture targets and explicit cycle stepping stay synchronous.
 
-`raster.rs` bins a row of 32×32 tiles at once. It applies user clip, winding,
-top-left sample coverage, reciprocal depth and perspective interpolation. It
-orders opaque and punch-through before translucent geometry, with stable
-minimum-Z triangle sorting when enabled. Shadow receivers evaluate modifier
-triangles for intensity or a second material. The fragment path includes
-texture combine and offset, bump, alpha rejection, fog LUT/vertex fog, clamp,
-blend factors and secondary accumulation. `texture.rs` reads the wide bus for
-planar/stride, rectangular Morton and VQ textures including palettes, YUV422,
-mips and wrapping, mirroring, clamping and bilinear filtering.
+### Drawing
 
-Precision checks cover the Mac GL path in `rend/gles/{gles,gldraw}.cpp`:
+`gpu/scene.rs` turns the triangle lists into one vertex buffer and as few draws
+as possible. Each triangle carries a flat index to its material, so a draw ends
+only where blending, depth or another fixed-function state changes: typically
+about three draws per frame. It applies culling and minimum-Z sorting, keeps
+opaque and punch-through before translucent geometry, and draws a two-volume
+polygon once per side when the sides blend differently.
 
-- Evaluate UVs relative to the first vertex. A constant U=1 must stay on
-  column zero under nearest repeat. Summing three rounded barycentric weights
-  instead can yield 0.99999994 and select the opposite edge.
-- For triangle coverage, a Mac GL 4.1 probe drew a white triangle on
-  black in a 640×480 RGBA8 target. The vertical left edge at X=5.501
-  included pixel (5,5); X=5.503 excluded it. A horizontal edge showed the
-  same threshold. The observed edge transition is consistent with rounding
-  to 1/256 pixel, despite `GL_SUBPIXEL_BITS` reporting only four bits.
-  A separate RGBA32F readback on an eight-pixel strip with U=0..8
-  measured U=1 at X=6.5 for left edges 5.499 through 5.501, then
-  U=0.99609375 for left edges 5.502 through 5.505. Use the same snapped
-  positions for coverage, depth, color and texture interpolation.
-- For a varying nearest coordinate, a Mac GL 4.1 `textureProj` probe used
-  eight repeating columns numbered 0–7, Z=1.923077f32, U=0..1 over eight
-  pixels and GL_NEAREST. Starting at X=4.5 and 36.5 both returned 7,0..6;
-  X=19.5 returned 0..7. Float readback of the projected varying showed a
-  32-pixel period. The constant-depth model rounds the projected tile origin
-  to f32 and truncates the local plane evaluation toward zero. This models
-  the measured seam behavior, not a guarantee of all GPU rounding modes.
-- The Mac pilot bound linear RGB565 textures with 2× anisotropy. A
-  32×32 synthetic texture with black center and full red neighbors, read
-  back in RGBA32F, gave red 0, 0.0782, 0.1874 and 0.5 as the horizontal
-  footprint grew from 1 to 1.25, 1.5 and 2 texels per pixel. With both
-  screen derivatives parallel to U and each 1.5 texels long, the implicit
-  sampler reached 0.5 rather than 0.1874. The linear path
-  estimates the major axis from the two derivatives and their diagonals,
-  then averages two packed bilinear samples. Diagonal scale (11/16)
-  and the capped tap scale are approximations,
-  not a claim of exact GPU behavior. Sweeping the short component of a
-  single (3, y) gradient from 0 through 1.5 to 3 yielded effective major
-  lengths near 3, 3.27 and 4.25. Two linear segments approximate the
-  measured length within each octant. Sweeping the angle below two texels
-  gave normalized coefficients (1, 12/64) and (49/64, 42/64).
-- Varying the ramp center in 1/65536-texel increments resolves subtexel
-  changes in tap spacing. Slopes 1.125, 1.5, 1.75, 2.125 and 4.25 yielded
-  offsets 8.71875, 48.375, 84.4375, 129.625 and 129.625 in 1/256 texel
-  units. Below saturation the model uses quarter-interval linear estimates
-  of log2 and exp2. A sweep from one to two texels in 1/4096 steps
-  distinguishes separate quarter-interval origins and slopes for exp2
-  from shared endpoints. Round the resulting aspect increment to 12
-  fractional bits before reducing it to the tap scale. Above saturation the
-  measured reciprocal transitions follow 64 logarithmic steps per octave.
-  These are approximations, especially when both axes minify.
-- The projection in `rend/transform_matrix.cpp` maps the viewport to NDC.
-  Keep the f32 intermediate before converting back to window coordinates
-  and snapping. In a 640-wide viewport the float immediately below
-  31.951171875 maps back to the halfway point, rounding to 31.953125
-  instead of 31.94921875. The model uses the TA surface dimensions.
-- On a 32×32 RGBA4444 chain with red increasing by 3/15 per level, Mac
-  GL implicit texture projection returned effective levels 0.320 for
-  gradients (1.25,0)/(0,1.25) and (2.5,0)/(0,0), and 1.0 for (2,0)/(0,2).
-  The pilot used GL_LINEAR_MIPMAP_LINEAR with 2× anisotropy and zero
-  bias. Alternating black and white levels revealed blend weights of
-  82/256, 80/256 and 82/256 at horizontal slopes 1.25, 1.75 and 2 with
-  vertical slope fixed at 1.25. Estimate the log of the texel area and
-  the log of the major length separately before subtracting to obtain
-  the minor extent. Clamp it to at least half the major length and use
-  the unrounded aspect for tap separation. Moving only the fourth quad
-  corner vertically by ±0.125 texel at slopes 1.75 and 1.25 changed the
-  level weight from 80/256 to 98/256 and 62/256 respectively, as for a
-  ±0.0625 change in the vertical slope. Use half the absolute cross product
-  of the diagonals for the area. A capped horizontal sweep from 2 to 4
-  in 1/2048 steps matched all 4,096 weights when truncating the input
-  mantissa to 12 bits and using 13 fractional bits for the log table.
-  A second sweep with both axes varying distinguishes truncation of
-  each diagonal component before multiplication from truncation of
-  only the resulting area. Apply the bias from
-  `rend/TexCache.cpp` before interpolating two adjacent levels. As in
-  `rend/gles/gldraw.cpp`, punch-through and nearest filtering do not
-  blend mip levels.
-- The Mac GL fragment-depth shader can group blended strip triangles
-  into one derivative quad. A 5×5 square at (0.1, 0.1) sampled a black
-  RGB565 column surrounded by white. With U constant on the first triangle
-  and advanced by nine texels at the last vertex, pixel (2, 2) returned
-  0.503910 red with source-alpha blending. Replacement blending, duplicate
-  vertices with distinct indices, or separate draws returned zero. Moving
-  U by 5–12 texels reproduced the ramp from the projected diagonal.
-  Independent corners distinguish it from the sum of two edge gradients:
-  with the first three positions fixed at the black center and the fourth
-  shifted two texels, the sampler returned 33/256 to 8-bit precision.
-  Moving only the fourth corner did not change an axis-dominated sample.
-  Model this for fully covered quads spanning adjacent strip triangles in
-  both submission and tile draw order. Prepending an independent right
-  triangle with 1.5-pixel legs at (4, 1) suppressed sharing even at (2, 2);
-  at (7, 1) it did not. Track occupied samples per tile within compatible
-  draws (see `hw/pvr/ta_ctx.h` and `ta_util.cpp`) and start a new group
-  on overlap. This is not a general model of GPU
-  primitive grouping. Checkpoint v6 stores the strip connection on each
-  triangle and the parser's continuation flag between vertices. Earlier
-  checkpoint layouts are rejected; persistent A1 storage is unchanged.
-- The GL3 vertex shader projects Gouraud colors by reciprocal W. The fragment
-  shader divides by that depth and modulates with the texture. Diagnostic
-  shader readback showed the compiled product one float step above the raw
-  sample for white at Z=0.1 and the midpoint between 12/15 and 13/15. Keeping
-  the projected color through multiplication reproduces 213 instead of 212
-  in RGBA8. For varying depth, evaluate the four projected base channels
-  and depth on tile planes before division. Flat colors and replacement
-  texels are not projected.
+`gpu/pvr.wgsl` shades. Depth is reciprocal W scaled by a power of two in a
+32-bit float buffer. Colors and texture coordinates are multiplied by it and
+divided per pixel. Textures are decoded from a copy of guest VRAM in the shader,
+so **there is no texture cache to invalidate**; VQ, twiddled, planar, stride,
+palette, YUV422 and mipmapped textures share one path. Filtering is trilinear
+with up to two taps along the longer axis, as the reference recordings use.
+
+Shadow volumes are tested per fragment against a list of volume triangles for
+each 32×32 tile. A volume closes with the last triangle of a header whose
+instruction is inside or outside; faces of one that never closes count for
+nothing.
+
+`vram.rs` tracks changes in 4 KiB pages. A render uploads only the changed
+pages that its textures can read, and the rest stay marked until something
+does. The device is shared by every machine in the process and recreated if it
+is lost. No native handle enters a checkpoint, and restore starts a new copy.
+
+### Accuracy
+
+Pictures are not bit-exact with Flycast, and depend on the host GPU in the last
+bits. Over 984 sampled frames of the Crazy Taxi 2 recording on an Apple M4 Max,
+94.8% of pixels matched the pinned Mac Flycast exactly, 377 frames matched
+completely and 0.04% of pixels differed by more than 16 levels. The former
+software renderer differed by that much on 0.23%. The largest remaining
+differences are in filtered distant foliage.
 
 `framebuffer.rs` intersects region bounds with the framebuffer clip, scales
 display writes, packs guest formats and distinguishes the narrow framebuffer
-bus from bit-24 wide render-to-texture (RTT). Rasterization samples memory at
-STARTRENDER, then keeps a private latched target. A matched render takes
+bus from bit-24 wide render-to-texture (RTT). A render samples memory as of
+STARTRENDER and keeps a private target. A matched render takes
 `min(450000 + 100 * submitted_bytes, 1500000)` cycles; a missing context
 schedules a 4096-cycle completion without a write. The pending target becomes
 visible at completion before its interrupt is returned. A later render reads
@@ -252,16 +161,16 @@ The comparison exposed packed RGB888 row alignment and RGB555/565 low-bit
 expansion differences. The tests also exercise render timing, cloned and
 restored mid-transfer state, geometry, clipping, depth, modifiers, sorting,
 scaling, palette/stride/mips and RTT followed by textured draw and scanout.
+They draw on the GPU, so they need an adapter; Mesa's lavapipe is enough.
 
 ## Remaining limits
 
-- A software coverage and shading model, not bit-exact ISP precision, GPU
-  derivatives, stencil behavior or a pinned hardware renderer. Quad-based
-  LOD, two-pass filter weighting, ordered dithering and modifier inclusion /
-  exclusion are approximations. Complex overlapping or nested volumes and
-  per-pixel translucent ordering need image comparisons. The display scaler
-  caps generated rows at 512. Scanout does not model analog overscan, beam-
-  synchronous tearing, lightgun triggers or frontend presentation/repeats.
+- Coverage, derivatives and blending are the host GPU's, not the ISP's.
+  Quad-based LOD, two-tap filter weights, ordered dithering and modifier
+  inclusion / exclusion are approximations. Translucent polygons sort by
+  triangle, not per pixel. The display scaler caps generated rows at 512.
+  Scanout does not model analog overscan, beam-synchronous tearing, lightgun
+  triggers or frontend presentation/repeats.
 - Context markers are Flycast-style links, not a complete hardware ISP
   parameter/OPB memory dump. Malformed streams, overflow error IRQs, full
   FIFO/back-pressure timing, concurrent STARTRENDERs and bus contention are

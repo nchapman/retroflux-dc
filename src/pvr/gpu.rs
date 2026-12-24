@@ -47,6 +47,17 @@ impl Gpu {
         Ok(Self(gpu))
     }
 
+    /// A device that no other machine shares.
+    #[cfg(test)]
+    pub(super) fn private() -> Self {
+        Self(Arc::new(Mutex::new(Renderer::new().unwrap())))
+    }
+
+    #[cfg(test)]
+    pub(super) fn lose(&self) {
+        self.lock().device.destroy();
+    }
+
     fn lock(&self) -> MutexGuard<'_, Renderer> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -473,6 +484,9 @@ impl Renderer {
             }) {
                 pass.set_pipeline(&self.pipelines[state]);
                 pass.draw(range.clone(), 0..1);
+                if state.feeds_itself() {
+                    break;
+                }
             }
         }
         if fresh[0] {

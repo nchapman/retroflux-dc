@@ -20,7 +20,7 @@ clean working tree for a revision suitable for sharing.
 ```sh
 mise run profile -- "$DISC" "$RFR" target/drive-profile
 mise run lab -- profile explain --input target/drive-profile/capture.json \
-    --case ntsc/replay --first 4501 --frames 420 --counter dc.pvr.pixels
+    --case ntsc/replay --first 4501 --frames 420 --counter dc.pvr.triangles
 ```
 
 Open `index.html` locally. The example checks the disc identity, controller
@@ -184,10 +184,9 @@ no-content step. Console steps don't enter either bucket.
   Count bytes when copied, not at interrupt delivery. Exclude rejected bytes,
   descriptors, Maple requests, PIO and BIOS copies. Each transfer counts once,
   not once per endpoint.
-- `dc.pvr.triangles`, `dc.pvr.pixels` and `dc.pvr.samples` describe software
-  rasterization: prepared triangles, fragments reaching shading, and the
-  textured subset. These aren't unique displayed pixels or individual filter
-  taps. Hardware passes bypass these counts.
+- `dc.pvr.triangles`, `dc.pvr.draws` and `dc.pvr.volumes` describe what a
+  render gives the GPU: triangles after culling and sorting, draw calls, and
+  shadow volume triangles. They say nothing about pixels or GPU time.
 
 ## Adding hooks
 
