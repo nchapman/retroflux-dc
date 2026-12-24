@@ -101,9 +101,10 @@ impl Pvr {
         Ok(())
     }
 
-    /// Keep drawing on the device that a machine being replaced used.
+    /// Keep drawing on the device that a machine being replaced used, unless
+    /// drawing on it panicked.
     pub(crate) fn inherit_gpu(&mut self, old: &Self) {
-        self.gpu.clone_from(&old.gpu);
+        self.gpu = old.gpu.clone().filter(gpu::Gpu::is_usable);
     }
 
     fn gpu(&mut self) -> &gpu::Gpu {

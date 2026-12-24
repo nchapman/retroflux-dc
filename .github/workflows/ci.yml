@@ -12,6 +12,9 @@ jobs:
     name: ROM-free Linux checks
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # Runners have no GPU, so draw with Mesa's software Vulkan driver.
+      RETROFLUX_DC_SOFTWARE_GPU: 1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

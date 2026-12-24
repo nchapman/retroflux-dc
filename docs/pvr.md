@@ -4,8 +4,9 @@
 `src/pvr/gpu.rs` draws every render on the host GPU through Metal or Vulkan and
 reads the picture back, because the guest can use it as a texture and the SDK
 export sends software frames. There is no software renderer: loading a disc
-fails with an error when the host has no usable GPU. This is not a claim of
-gameplay parity, and there is no game-specific path.
+fails with an error when the host has no usable GPU. A Vulkan driver that draws
+on the CPU does not count unless `RETROFLUX_DC_SOFTWARE_GPU` is set, as in CI.
+This is not a claim of gameplay parity, and there is no game-specific path.
 
 ## Board contract
 
@@ -125,10 +126,17 @@ is lost. No native handle enters a checkpoint, and restore starts a new copy.
 
 Pictures are not bit-exact with Flycast, and depend on the host GPU in the last
 bits. Over 984 sampled frames of the Crazy Taxi 2 recording on an Apple M4 Max,
-94.8% of pixels matched the pinned Mac Flycast exactly, 377 frames matched
+97.8% of pixels matched the pinned Mac Flycast exactly, 377 frames matched
 completely and 0.04% of pixels differed by more than 16 levels. The former
 software renderer differed by that much on 0.23%. The largest remaining
-differences are in filtered distant foliage.
+differences are in filtered distant foliage. One title cannot show everything:
+table fog was inverted until a review caught it.
+
+Two known choices follow Flycast's GL renderer and may differ from hardware.
+Shadow darkens a pixel after fog, not before, and translucent triangles are
+sorted whole, by their farthest vertex, not per pixel. One departs from it: a
+user clip that excludes its rectangle applies to shadow volumes as it does to
+polygons, where Flycast leaves such volumes unclipped.
 
 `framebuffer.rs` intersects region bounds with the framebuffer clip, scales
 display writes, packs guest formats and distinguishes the narrow framebuffer

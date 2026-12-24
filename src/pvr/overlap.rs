@@ -63,8 +63,7 @@ impl Queue {
 fn failed_render_does_not_leave_an_unrestorable_timer() {
     let mut p = Pvr::default();
     p.begin_field();
-    p.remaining = Some(1_500_000);
-    p.queue.active = Some(thread::spawn(|| panic!("render failed")));
+    p.break_render();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         p.end_field(&mut Vram::default())
     }));
@@ -76,6 +75,12 @@ fn failed_render_does_not_leave_an_unrestorable_timer() {
 
 #[cfg(test)]
 impl Pvr {
+    /// Have the worker fail as it does when the GPU cannot be recovered.
+    pub(crate) fn break_render(&mut self) {
+        self.remaining = Some(1_500_000);
+        self.queue.active = Some(thread::spawn(|| panic!("render failed")));
+    }
+
     /// Keep the worker busy well past the guest's render time.
     pub(crate) fn slow_render(&mut self) {
         let render = self.queue.active.take().expect("render in flight");
