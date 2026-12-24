@@ -95,10 +95,8 @@ pub fn compare(root: &Path) -> Result<()> {
     let path = root.join("tile.chd");
     fs::write(&path, disc())?;
     let mut direct = Dreamcast::from_chd(&path)?;
-    direct.enable_hardware()?;
     for _ in 0..2 {
         direct.run_cycles(3_333_333)?;
-        assert_eq!(direct.hardware_draws(), 1);
         let (w, h, pixels) = direct.scanout();
         assert_eq!((w, h), (64, 32));
         assert_eq!(pixels[0], 0xff000000);
@@ -109,7 +107,7 @@ pub fn compare(root: &Path) -> Result<()> {
         assert_eq!(image[31 * 64 + 63], 0xffe6e373);
         direct.reset();
     }
-    let mut pair = start(&path, root, true)?;
+    let mut pair = start(&path, root)?;
     let initial = pair.checkpoint()?;
     for i in 0..3 {
         if i == 1 {
@@ -129,7 +127,7 @@ pub fn compare(root: &Path) -> Result<()> {
     }
     pair.close(LibretroSession::close)?;
     println!(
-        "SH-4 SQ texture: SDK software/export compute matched video, repeats, VRAM and state across reset and restore"
+        "SH-4 SQ texture: SDK and export matched video, repeats, VRAM and state across reset and restore"
     );
     Ok(())
 }

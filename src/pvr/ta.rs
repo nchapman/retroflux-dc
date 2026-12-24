@@ -26,13 +26,6 @@ pub(super) fn unpack(c: u32) -> Color {
         U8_TO_F32[a as usize],
     ]
 }
-#[cfg(any(test, feature = "hardware"))]
-pub(super) fn pack(c: Color) -> u32 {
-    // Preserve which side of a half-byte the shader float landed on.
-    // A second f32 rounding here would turn e.g. 0.9f32 into exactly 229.5.
-    let [r, g, b, a] = c.map(|v| (f64::from(v.clamp(0., 1.)) * 255.).round() as u8);
-    u32::from_be_bytes([a, r, g, b])
-}
 fn saturate(bits: u32) -> u32 {
     let f = f32::from_bits(bits & 0xffff0000);
     if f.is_nan() {
@@ -93,6 +86,7 @@ pub(super) struct Material {
 }
 #[derive(Clone, Default)]
 pub(super) struct Triangle {
+    /// Follows the previous triangle of the same strip or volume header.
     pub continues_strip: bool,
     pub m: Material,
     pub v: [Vertex; 3],
@@ -388,12 +382,12 @@ impl Parser {
         }
         v
     }
-    fn quad(&self, w: &Packet, m: Material, pass: &mut Pass) {
+    fn quad(&mut self, w: &Packet, m: Material, pass: &mut Pass) {
         let mut v = [1, 4, 7, 10].map(|i| Vertex::new(&w[i..]));
         if m.list & 1 != 0 {
             pass.triangles.push(Triangle {
                 m,
-                continues_strip: false,
+                continues_strip: std::mem::replace(&mut self.continues_strip, true),
                 v: [v[0], v[1], v[2]],
             });
             return;

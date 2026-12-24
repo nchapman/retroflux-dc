@@ -29,23 +29,11 @@ fn main() -> Result<(), String> {
             );
             println!("execution pc={:08x} ticks={}", dc.pc(), dc.ticks());
             if let Some(frames) = std::env::args().nth(2) {
-                #[cfg(feature = "hardware")]
-                dc.enable_hardware()?;
                 let mut nonzero = 0;
                 for frame in 0..frames.parse::<u32>().map_err(|e| e.to_string())? {
                     dc.run_cycles(3_333_333)?;
-                    #[cfg(feature = "hardware")]
-                    {
-                        copy.run_cycles(3_333_333)?;
-                        copy.drain_audio().for_each(drop);
-                        if dc.vram() != copy.vram() || dc.scanout() != copy.scanout() {
-                            return Err(format!("compute/software mismatch at interval {frame}"));
-                        }
-                    }
                     nonzero += dc.drain_audio().filter(|s| *s != [0, 0]).count();
                     if frame % 60 == 0 {
-                        #[cfg(feature = "hardware")]
-                        println!("compute draws={}", dc.hardware_draws());
                         let (w, h, pixels) = dc.scanout();
                         let varied = pixels
                             .first()

@@ -80,6 +80,7 @@ impl Board {
     }
 
     /// Whether the CPU may now pass deadlines the devices have yet to reach.
+    #[cfg(not(feature = "profile"))]
     pub(crate) fn set_ahead(&mut self, ahead: bool) {
         self.ahead = ahead;
     }

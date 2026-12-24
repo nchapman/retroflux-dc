@@ -72,8 +72,8 @@ counters! {
     AicaAdpcmDecodes => "dc.aica.adpcm_decodes",
     AicaDspSteps => "dc.aica.dsp_steps",
     PvrTriangles => "dc.pvr.triangles",
-    PvrPixels => "dc.pvr.pixels",
-    PvrSamples => "dc.pvr.samples",
+    PvrDraws => "dc.pvr.draws",
+    PvrVolumes => "dc.pvr.volumes",
 }
 
 const N: usize = NAMES.len();
