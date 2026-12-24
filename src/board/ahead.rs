@@ -24,6 +24,17 @@ pub(super) fn needs_clock(phys: u32, value: Option<u32>) -> bool {
     }
 }
 
+/// Where the deadlines are that the CPU may pass.
+#[derive(Clone, Default)]
+pub(super) struct Timer {
+    past: i64,
+    slice: u32,
+    /// The cycles of the slices that the CPU has passed, while known.
+    passed: Option<u32>,
+    /// The CPU has stopped to find that out.
+    asked: bool,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Update the devices at every slice instead, for comparison.
@@ -75,10 +86,55 @@ impl Board {
         self.clock_bios(cycles)
     }
 
-    /// Whether the CPU may now pass deadlines the devices have yet to reach.
+    /// Whether the CPU may now pass deadlines the devices have yet to reach,
+    /// which are `slice` cycles apart. It is `past` the first of them, or
+    /// that far short of it if negative.
     #[cfg(not(feature = "profile"))]
-    pub(crate) fn set_ahead(&mut self, ahead: bool) {
+    pub(crate) fn set_ahead(&mut self, ahead: bool, past: i64, slice: u32) {
         self.ahead = ahead;
+        self.timer = Timer {
+            past,
+            slice,
+            passed: None,
+            asked: false,
+        };
+    }
+
+    /// Whether the CPU has stopped only to ask how far it has got. If so, it
+    /// has issued `elapsed` cycles since `set_ahead`. Timers read the same
+    /// until the next deadline, so returns when that is.
+    pub(crate) fn asks_time(&mut self, elapsed: u32) -> Option<u32> {
+        if !std::mem::take(&mut self.timer.asked) {
+            return None;
+        }
+        let Timer { past, slice, .. } = self.timer;
+        // An instruction that starts at a deadline comes after it.
+        let passed = (past + i64::from(elapsed)).div_euclid(slice.into()) + 1;
+        self.timer.passed = Some(passed.max(0) as u32 * slice);
+        let next = passed.max(0) * i64::from(slice) - past;
+        Some(u32::try_from(next).unwrap_or(u32::MAX))
+    }
+
+    /// The CPU has got to the deadline `asks_time` told.
+    pub(crate) fn forget_time(&mut self) {
+        self.timer.passed = None;
+    }
+
+    /// Whether the CPU has stopped at a timer read.
+    #[inline(always)]
+    pub(crate) fn asked_time(&self) -> bool {
+        self.timer.asked
+    }
+
+    /// Read a timer counter as it will be once the devices have caught up.
+    /// Only its caller knows how far the CPU has got, so stop to ask, but
+    /// stay ahead: no other device has to act.
+    pub(super) fn count_ahead(&mut self, addr: u32) -> Result<u32, Fault> {
+        let Some(passed) = self.timer.passed else {
+            self.timer.asked = true;
+            return Err(Fault::Clock);
+        };
+        Ok(self.chip.count_after(addr, passed))
     }
 
     #[inline(always)]

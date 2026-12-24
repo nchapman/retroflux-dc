@@ -188,6 +188,72 @@ fn arithmetic_matches_in_every_mode_and_at_every_edge() {
 }
 
 #[test]
+fn divisions_end_as_their_steps_do() {
+    let mut random = generator();
+    let mut board = Board::default();
+    let mut arena = arena();
+    let mut at_once = 0;
+    // Divisors and remainders near zero, each other and the sign bit.
+    let mut edge = |near: u32| {
+        let base = [
+            0,
+            1 << 31,
+            near,
+            near.wrapping_neg(),
+            random(),
+            random() >> 20,
+        ];
+        base[random() as usize % 6]
+            .wrapping_add(random() % 5)
+            .wrapping_sub(2)
+    };
+    for i in 0..400_000u32 {
+        let count = 2 + i % 31;
+        let mut cpu = Cpu::default();
+        let bits = edge(0);
+        cpu.set_sr(0x4000_0000 | bits & 1 | ((i / 31) & 3) << 8);
+        cpu.r[3] = edge(0);
+        cpu.r[2] = edge(cpu.r[3]);
+        // As DIV0U or a sign extension would leave it, for a real division.
+        if i % 3 == 0 {
+            cpu.r[2] = 0u32.wrapping_sub(cpu.sr >> 8 & 1);
+        }
+        cpu.r[1] = edge(cpu.r[3]);
+        for pair in arena[AT..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(count as usize)
+        {
+            pair[0].handler = op_rotcl::<Dispatch>;
+            pair[0].data = pack(1, 2, 0, 0);
+            pair[1].handler = op_div1::<Dispatch>;
+            pair[1].data = pack(2, 3, 0, 0);
+        }
+        let end = AT + 2 * count as usize;
+        arena[end] = LINK;
+        assert_eq!(division_steps(&arena[AT..=end]), count as usize);
+        arena[AT].data |= pack(0, 0, 0, count);
+        let mut run = |handler: Handler| {
+            arena[AT].handler = handler;
+            let mut cpu = cpu.clone();
+            let left = next(&mut cpu, &mut board, &arena, AT, 100);
+            (left, cpu)
+        };
+        let stepped = run(op_rotcl::<Dispatch>);
+        assert_eq!(run(op_divide), stepped, "{count} steps of {cpu:x?}");
+        let state = Division {
+            low: cpu.r[1],
+            high: cpu.r[2],
+            q: cpu.sr & 0x100 != 0,
+            t: cpu.sr & 1 != 0,
+        };
+        at_once += u32::from(state.steps(cpu.r[3], cpu.sr & 0x200 != 0, count).is_some());
+    }
+    assert!((100_000..350_000).contains(&at_once), "{at_once}");
+}
+
+#[test]
 fn branches_know_what_their_slots_may_change() {
     let mut random = generator();
     let mut board = Board::default();
@@ -228,6 +294,8 @@ fn shortcuts_past_denormal_numbers_hold_at_their_limits() {
             for (i, &a) in edges.iter().enumerate() {
                 for &b in &edges {
                     (cpu.fr[1], cpu.fr[2]) = (a, b);
+                    pair.check(0xf16d, &cpu); // FSQRT
+                    pair.check(0xf17d, &cpu); // FSRRA
                     // FADD, FSUB, FMUL, FDIV, FCMP/EQ and FCMP/GT.
                     for op in [0xf120, 0xf121, 0xf122, 0xf123, 0xf124, 0xf125] {
                         pair.check(op, &cpu);

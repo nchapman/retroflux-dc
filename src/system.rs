@@ -3,12 +3,49 @@ mod state;
 #[cfg(test)]
 mod tests;
 use crate::board::Board;
-use crate::sh4::{Bus, Cpu};
+use crate::sh4::{Bus, Cpu, Deadlines};
 
 // Flycast 6c97987, core/hw/sh4/sh4_sched.h and interpr/sh4_interpreter.cpp.
 // Interrupts are sampled after the instruction crossing this boundary.
 const SLICE: u64 = 448;
 const ENTRY: u32 = 0x8c01_0000;
+
+/// When to look for a loop to pass over: less and less often where there has
+/// been none. This only saves time, as it makes no difference to the guest.
+#[derive(Clone)]
+struct Probes(Box<[Probe; 1024]>);
+
+#[derive(Clone, Copy, Default)]
+struct Probe {
+    /// How many more times not to look.
+    wait: u8,
+    misses: u8,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self(Box::new([Probe::default(); 1024]))
+    }
+}
+
+impl Probes {
+    fn at(&mut self, pc: u32) -> &mut Probe {
+        &mut self.0[(pc >> 1 ^ pc >> 11) as usize % 1024]
+    }
+
+    fn due(&mut self, pc: u32) -> bool {
+        let probe = self.at(pc);
+        let due = probe.wait == 0;
+        probe.wait = probe.wait.saturating_sub(1);
+        due
+    }
+
+    fn note(&mut self, pc: u32, found: bool) {
+        let probe = self.at(pc);
+        probe.misses = if found { 0 } else { (probe.misses + 1).min(6) };
+        probe.wait = (1 << probe.misses) - 1;
+    }
+}
 
 /// A running Dreamcast. Cloning captures a private in-memory checkpoint,
 /// including RAM, inactive register banks and partial scheduling budgets.
@@ -26,9 +63,7 @@ pub struct Dreamcast {
         allow(dead_code, reason = "profile builds step via step_decoded")
     )]
     blocks: crate::sh4::BlockCache,
-    // Checks for an idle loop to pass over, and how many in a row found none.
-    poll_wait: u8,
-    poll_misses: u8,
+    probes: Probes,
     /// A panic interrupted execution, so devices may be half way through
     /// something. Only a reset is safe.
     failed: bool,
@@ -84,8 +119,7 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
-            poll_wait: 0,
-            poll_misses: 0,
+            probes: Probes::default(),
             failed: false,
         }
     }
@@ -116,8 +150,7 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
-            poll_wait: 0,
-            poll_misses: 0,
+            probes: Probes::default(),
             failed: false,
         })
     }
@@ -203,9 +236,10 @@ impl Dreamcast {
             let mut budget = horizon.saturating_sub(self.ticks) as u32;
             #[cfg(not(feature = "profile"))]
             if !self.cpu.sleeping && budget > 0 {
-                self.board.set_ahead(quiet > 0);
+                let past = self.ticks as i64 - self.next_slice as i64;
+                self.board.set_ahead(quiet > 0, past, SLICE as u32);
                 let run = self.blocks.run(&mut self.cpu, &mut self.board, budget);
-                self.board.set_ahead(false);
+                self.board.set_ahead(false, 0, 0);
                 match run {
                     Ok(cost) => elapsed = cost,
                     Err((fault, consumed)) => {
@@ -254,7 +288,7 @@ impl Dreamcast {
                     return Ok(());
                 }
                 quiet = self.board.quiet_slices(SLICE as u32);
-                // No proof survives a device update or an interrupt. Recheck
+                // Devices and interrupts may have changed anything. Look again
                 // from the new CPU state for this stretch alone.
                 let left = self
                     .next_slice
@@ -262,22 +296,15 @@ impl Dreamcast {
                     .min(self.requested)
                     .saturating_sub(self.ticks);
                 if left >= SLICE / 2 {
-                    // Try less often while the CPU has work to do.
-                    if self.poll_wait > 0 {
-                        self.poll_wait -= 1;
-                    } else {
-                        let skipped = self.board.fold_poll(&mut self.cpu, left);
-                        self.ticks += skipped;
-                        self.poll_misses = if skipped == 0 {
-                            (self.poll_misses + 1).min(4)
-                        } else {
-                            0
-                        };
-                        self.poll_wait = (1 << self.poll_misses) - 1;
+                    let pc = self.cpu.pc;
+                    if self.probes.due(pc) {
+                        let start = self.ticks;
+                        if self.pass_loop(left, stop_at_field)? {
+                            return Ok(());
+                        }
+                        let skipped = self.ticks - start;
+                        self.probes.note(pc, skipped > 0);
                         if skipped > 0 {
-                            if self.hold(stop_at_field)? {
-                                return Ok(());
-                            }
                             quiet = self.board.quiet_slices(SLICE as u32);
                         }
                     }
@@ -306,35 +333,47 @@ impl Dreamcast {
         Ok(stop_at_field && field_end)
     }
 
-    /// Carry the idle loop the CPU is in over as many deadlines as leave it
-    /// unaffected: it takes no interrupt and what it reads stays the same.
+    /// If the CPU is in a loop that only waits or counts, carry it over as
+    /// many deadlines as leave it unaffected: it takes no interrupt and what
+    /// it reads stays the same. Then pass over whole laps before the next,
+    /// or, where deadlines are not to be passed, in the `left` cycles there.
     /// Returns whether the request ended with the field.
-    fn hold(&mut self, stop_at_field: bool) -> Result<bool, String> {
-        #[cfg(test)]
-        if crate::board::ahead::LOCKSTEP.get() {
-            return Ok(false);
-        }
-        if cfg!(feature = "profile") {
-            return Ok(false);
-        }
-        let Some(lap) = self.board.trace_lap(&self.cpu) else {
+    fn pass_loop(&mut self, left: u64, stop_at_field: bool) -> Result<bool, String> {
+        let deadlines = Deadlines {
+            next: self.next_slice as i64 - self.ticks as i64,
+            every: SLICE as u32,
+        };
+        let Some(lap) = self.board.lap(&self.cpu, deadlines) else {
             return Ok(false);
         };
+        let held = !cfg!(feature = "profile");
+        #[cfg(test)]
+        let held = held && !crate::board::ahead::LOCKSTEP.get();
+        if !held {
+            self.ticks += self.board.turn(&mut self.cpu, &lap, 0, left);
+            return Ok(false);
+        }
         let start = self.ticks;
         loop {
             let quiet = self.board.quiet_slices(SLICE as u32);
             let deadline = self.next_slice + u64::from(quiet) * SLICE;
-            if deadline > self.requested {
+            let next = (deadline <= self.requested)
+                .then(|| lap.after(deadline - start))
+                .flatten();
+            let Some((elapsed, cpu, place)) = next else {
+                let since = self.ticks - start;
+                let budget = deadline.min(self.requested).saturating_sub(start);
+                self.ticks += self.board.turn(&mut self.cpu, &lap, since, budget);
                 return Ok(false);
-            }
-            let (elapsed, cpu) = lap.after(deadline - start);
+            };
             self.ticks = start + elapsed;
-            self.cpu.clone_from(cpu);
+            self.cpu.clone_from(&cpu);
+            self.board.leave(&lap, place);
             self.catch_up(quiet)?;
             if self.cross_deadline(stop_at_field)? {
                 return Ok(true);
             }
-            if self.cpu != *cpu || !self.board.repeats(&lap) {
+            if self.cpu != cpu || !self.board.undisturbed(&lap, place) {
                 return Ok(false);
             }
             #[cfg(test)]

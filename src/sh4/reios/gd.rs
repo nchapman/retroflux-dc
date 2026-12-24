@@ -12,6 +12,7 @@ enum State {
     Failed = ERROR,
 }
 
+const READ_DMA: u32 = 0x11;
 const PIO_CHUNK: u32 = 0x10c;
 const DMA_CHUNK: u32 = 0x106;
 
@@ -74,8 +75,55 @@ fn words(bus: &mut impl Bus, addr: u32, values: &[u32]) -> Result<(), Fault> {
     Ok(())
 }
 
+/// All that a call does if it leaves the server as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub r0: Option<u32>,
+    /// Where to store the result of the command, and what that is.
+    pub result: Option<(u32, [u32; 4])>,
+}
+
 impl Server {
+    /// The answer to a poll, or to running the server when there is nothing
+    /// to run. `None` for calls that change or observe anything else.
+    pub(super) fn answer(&self, cpu: &Cpu) -> Option<Answer> {
+        let r0 = match (cpu.r[6], cpu.r[7]) {
+            (0, 1) => match self.state {
+                State::Idle | State::Busy => self.state as u32,
+                _ if self.id != cpu.r[4] => 0,
+                State::More if self.stream.left != 0 => self.more(),
+                _ => return None,
+            },
+            (0, 2) => {
+                let runs = match self.state {
+                    State::Busy => self.command != READ_DMA || self.deadline == 0,
+                    State::More => self.command == PIO_CHUNK,
+                    _ => false,
+                };
+                return (!runs).then(Answer::default);
+            }
+            _ => return None,
+        };
+        Some(Answer {
+            r0: Some(r0),
+            result: Some((cpu.r[5], self.result)),
+        })
+    }
+
+    /// The status of a command that has more to transfer.
+    fn more(&self) -> u32 {
+        if self.command == PIO_CHUNK { 1 } else { 3 }
+    }
+
     pub(super) fn call(&mut self, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
+        if let Some(answer) = self.answer(cpu) {
+            if let Some((addr, result)) = answer.result {
+                // Some commands are polled with an unmapped result pointer.
+                let _ = words(bus, addr, &result);
+            }
+            cpu.r[0] = answer.r0.unwrap_or(cpu.r[0]);
+            return Ok(());
+        }
         let (a, b, op) = (cpu.r[4], cpu.r[5], cpu.r[7]);
         if cpu.r[6] != 0 {
             if op == 0 {
@@ -86,15 +134,10 @@ impl Server {
         match op {
             0 => cpu.r[0] = self.enqueue(a, b, bus),
             1 => {
-                // Some commands are polled with an unmapped result pointer.
                 let _ = words(bus, b, &self.result);
-                cpu.r[0] = self.poll(a);
+                cpu.r[0] = self.finish();
             }
-            2 if self.state == State::Busy
-                || (self.state == State::More && self.command == PIO_CHUNK) =>
-            {
-                self.execute(cpu, bus)?
-            }
+            2 => self.execute(cpu, bus)?,
             3 => {
                 *self = Self {
                     mode: self.mode,
@@ -191,23 +234,16 @@ impl Server {
         self.id
     }
 
-    fn poll(&mut self, id: u32) -> u32 {
-        match self.state {
-            State::Idle | State::Busy => self.state as u32,
-            _ if self.id != id => 0,
-            State::More => {
-                if self.stream.left == 0 {
-                    self.state = State::Complete;
-                    self.result[3] = 0;
-                }
-                if self.command == PIO_CHUNK { 1 } else { 3 }
-            }
-            done => {
-                self.id = ERROR;
-                self.state = State::Idle;
-                done as u32
-            }
+    /// The status of a command whose transfer or whole work is over, told
+    /// once to its owner.
+    fn finish(&mut self) -> u32 {
+        if self.state == State::More {
+            self.state = State::Complete;
+            self.result[3] = 0;
+            return self.more();
         }
+        self.id = ERROR;
+        std::mem::replace(&mut self.state, State::Idle) as u32
     }
 
     fn execute(&mut self, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
@@ -221,10 +257,7 @@ impl Server {
                 self.result[2] = size;
                 bus.drive().hle_audio(self.command, self.args);
             }
-            0x11 => {
-                if self.deadline != 0 {
-                    return Ok(());
-                }
+            READ_DMA => {
                 b.checked_mul(2048).ok_or(Fault::Read)?;
                 self.current = fad;
                 bus.drive().hle_audio(self.command, self.args);

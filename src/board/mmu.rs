@@ -2,7 +2,7 @@
 use super::Fault;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
     Fetch,
