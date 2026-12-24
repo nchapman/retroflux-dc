@@ -226,6 +226,7 @@ impl Aica {
                     0x2890 | 0x2894 | 0x2898 if (new ^ old) & 0x700 != 0 => {
                         self.remaining[(index - TIMER) / 2] = period(new);
                     }
+                    0x3000..0x3400 if new != old => self.effects.forget_program(),
                     0x3400..0x3c00 => self.effects.program_write(old, new),
                     _ => (),
                 }
@@ -365,6 +366,9 @@ fn period(value: u16) -> u8 {
 }
 
 fn route(mix: &mut [i32; 2], sample: i16, control: u16) {
+    if sample == 0 {
+        return;
+    }
     let loud = (i64::from(sample) * gain(send(control >> 8))) >> 15;
     let quiet = (loud * gain(send(!control))) >> 15;
     let side = usize::from(control & 16 == 0);

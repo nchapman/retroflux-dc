@@ -1,7 +1,8 @@
 //! AICA memory transfers. Reference and notices: docs/arm7.md.
 use super::{Arm7, Bus};
 
-fn read_word(bus: &mut impl Bus, addr: u32) -> u32 {
+#[inline(always)]
+pub(super) fn read_word(bus: &mut impl Bus, addr: u32) -> u32 {
     if addr & 0x80_0000 == 0 {
         bus.read32(addr & !3).rotate_right(8 * (addr & 3))
     } else {
@@ -9,7 +10,8 @@ fn read_word(bus: &mut impl Bus, addr: u32) -> u32 {
     }
 }
 
-fn write_word(bus: &mut impl Bus, addr: u32, value: u32) {
+#[inline(always)]
+pub(super) fn write_word(bus: &mut impl Bus, addr: u32, value: u32) {
     bus.write32(
         if addr & 0x80_0000 == 0 {
             addr & !3
