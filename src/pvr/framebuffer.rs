@@ -595,10 +595,12 @@ impl Surface {
         self,
         vram: &mut [u8],
         packed: Option<PackedCommit>,
+        spare: Option<Vec<[u8; 4]>>,
     ) -> Option<Vec<[u8; 4]>> {
         // Not packed ahead if it was rendered in another field or on this
         // thread. Doing it now still beats going pixel by pixel.
-        let Some(packed) = packed.or_else(|| self.prepare_commit(Vec::new()).0) else {
+        let Some(packed) = packed.or_else(|| self.prepare_commit(spare.unwrap_or_default()).0)
+        else {
             self.commit(vram);
             return None;
         };
@@ -781,7 +783,7 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 let (start, len) = surface.extent();
                 surface.clone().commit(&mut expected);
                 buf = surface
-                    .commit_with_packed(&mut actual, packed)
+                    .commit_with_packed(&mut actual, packed, None)
                     .expect("packed buffer recycled");
                 let mut untouched = expected.clone();
                 for i in start..start + len {

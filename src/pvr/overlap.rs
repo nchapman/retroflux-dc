@@ -29,14 +29,14 @@ struct Output {
 type Job = Box<dyn FnOnce() -> Output + Send>;
 
 /// Metal leaves objects to the caller's autorelease pool, which a thread
-/// without one empties only when it exits.
+/// without one empties only when it exits. Hosts may not have one either.
 #[cfg(target_vendor = "apple")]
-fn run(job: Job) -> Output {
-    objc2::rc::autoreleasepool(|_| job())
+fn pooled<T>(work: impl FnOnce() -> T) -> T {
+    objc2::rc::autoreleasepool(|_| work())
 }
 #[cfg(not(target_vendor = "apple"))]
-fn run(job: Job) -> Output {
-    job()
+fn pooled<T>(work: impl FnOnce() -> T) -> T {
+    work()
 }
 
 /// A thread that outlives its renders, since starting one takes a noticeable
@@ -56,7 +56,7 @@ impl Worker {
             .spawn(move || {
                 // A panic ends the thread, and `finish` finds out why.
                 while let Ok(job) = theirs.recv() {
-                    if done.send(run(job)).is_err() {
+                    if done.send(pooled(job)).is_err() {
                         break;
                     }
                 }
@@ -352,7 +352,12 @@ impl Pvr {
         if let Some(surface) = self.pending.take() {
             let (start, len) = surface.extent();
             let vram = vram.written(start, len);
-            if let Some(buf) = surface.commit_with_packed(vram, packed) {
+            let spare = if packed.is_none() {
+                self.queue.packed_buf.take()
+            } else {
+                None
+            };
+            if let Some(buf) = surface.commit_with_packed(vram, packed, spare) {
                 self.queue.recycle_packed_buf(buf);
             }
         }
@@ -421,7 +426,7 @@ impl Pvr {
     pub(super) fn render_now(&mut self, vram: &mut Vram, passes: &[Pass]) -> Surface {
         let mut mirror = self.queue.mirror.take().unwrap_or_default();
         mirror.update(vram);
-        let surface = self.render(&mut mirror, passes);
+        let surface = pooled(|| self.render(&mut mirror, passes));
         self.queue.mirror = Some(mirror);
         surface
     }
