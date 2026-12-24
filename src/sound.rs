@@ -6,11 +6,14 @@
 mod deferred;
 #[cfg(test)]
 mod tests;
+mod wave;
 
 use crate::aica::Aica;
 use crate::arm7::{Arm7, Bus};
 use crate::snapshot::{invalid, record};
 pub(crate) use deferred::Deferred;
+use wave::Wave;
+pub(crate) use wave::WaveRam;
 
 // Flycast schedules a fixed AICA_TICK, not a fractional 200 MHz / 44.1 kHz.
 const SAMPLE_CLOCKS: u32 = 4535;
@@ -19,7 +22,7 @@ const WAVE_SIZE: usize = 2 << 20;
 
 #[derive(Clone)]
 pub(crate) struct Sound {
-    pub(crate) wave: Box<[u8]>,
+    pub(crate) wave: Wave,
     aica: Aica,
     arm: Arm7,
     phase: u32,
@@ -36,7 +39,7 @@ record!(Sound { wave, aica, arm, phase, overshoot }
 impl Default for Sound {
     fn default() -> Self {
         Self {
-            wave: vec![0; WAVE_SIZE].into_boxed_slice(),
+            wave: Wave::new(WAVE_SIZE),
             aica: Aica::default(),
             arm: Arm7::default(),
             phase: 0,
@@ -45,7 +48,35 @@ impl Default for Sound {
     }
 }
 
+/// The sound hardware at some tick, to return to. Wave RAM and queued audio
+/// are described by how much was added to them since.
+#[derive(Default)]
+struct Mark {
+    aica: Aica,
+    arm: Arm7,
+    overshoot: u32,
+    queued: usize,
+    stores: usize,
+}
+
 impl Sound {
+    /// Only while the wave journal is on.
+    fn mark(&self, mark: &mut Mark) {
+        mark.aica.copy_state(&self.aica);
+        mark.arm.copy_state(&self.arm);
+        mark.overshoot = self.overshoot;
+        mark.queued = self.aica.queued();
+        mark.stores = self.wave.stores();
+    }
+
+    fn rewind(&mut self, mark: &Mark) {
+        self.aica.copy_state(&mark.aica);
+        self.arm.copy_state(&mark.arm);
+        self.overshoot = mark.overshoot;
+        self.aica.keep_queued(mark.queued);
+        self.wave.undo(mark.stores);
+    }
+
     pub(crate) fn read(&mut self, addr: u32, size: usize) -> u32 {
         self.aica.read(addr, size)
     }
@@ -152,7 +183,7 @@ impl Sound {
 }
 
 struct ArmBus<'a> {
-    wave: &'a mut [u8],
+    wave: &'a mut Wave,
     aica: &'a mut Aica,
     signalled: bool,
 }
@@ -189,7 +220,7 @@ impl Bus for ArmBus<'_> {
 
     fn write8(&mut self, addr: u32, value: u8) {
         if addr & 0x80_0000 == 0 {
-            self.wave[addr as usize & (WAVE_SIZE - 1)] = value;
+            self.wave.store(addr as usize & (WAVE_SIZE - 1), [value]);
         } else {
             self.write_reg(addr, 1, value.into());
         }
@@ -198,7 +229,7 @@ impl Bus for ArmBus<'_> {
     fn write32(&mut self, addr: u32, value: u32) {
         if addr & 0x80_0000 == 0 {
             let offset = addr as usize & (WAVE_SIZE - 4);
-            self.wave[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            self.wave.store(offset, value.to_le_bytes());
         } else {
             self.write_reg(addr, 4, value);
         }

@@ -55,7 +55,7 @@ const LINEAR: [i32; 64] = [
     84541, 108696, 126812, 138340, 179029, 214330, 249466, 281804, 353894, 422706, 490885,
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(super) struct Envelope {
     pub(super) stage: Stage,
     attenuation: i32,
@@ -116,7 +116,7 @@ impl Envelope {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Filter {
     stage: Stage,
     cutoff: i32,

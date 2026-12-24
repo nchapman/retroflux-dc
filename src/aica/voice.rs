@@ -56,7 +56,7 @@ impl Predictor {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Voice {
     active: bool,
     looped: bool,
@@ -287,7 +287,7 @@ fn random(seed: u32) -> u32 {
     seed.wrapping_mul(1103515245).wrapping_add(12345)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct Lfo {
     phase: u8,
     left: u16,

@@ -398,7 +398,7 @@ fn gated_dma_wraps_and_does_not_recurse_into_execute() {
 #[test]
 #[should_panic(expected = "AICA wave RAM")]
 fn malformed_wave_size_is_rejected_at_the_device_boundary() {
-    Aica::default().advance(1, &mut [0; 5]);
+    Aica::default().advance(1, &mut vec![0; 5]);
 }
 
 fn snapshot(chip: &Aica) -> Vec<u8> {

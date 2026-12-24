@@ -73,6 +73,29 @@ impl Default for Arm7 {
 }
 
 impl Arm7 {
+    /// Copy everything but decoded instructions, which always check memory.
+    pub(crate) fn copy_state(&mut self, from: &Self) {
+        let Self {
+            r,
+            pc,
+            cpsr,
+            bank,
+            stacks,
+            saved,
+            other_high,
+            halted,
+            decoded: _,
+        } = from;
+        self.r = *r;
+        self.pc = *pc;
+        self.cpsr = *cpsr;
+        self.bank = *bank;
+        self.stacks = *stacks;
+        self.saved = *saved;
+        self.other_high = *other_high;
+        self.halted = *halted;
+    }
+
     fn status_bank(value: u32) -> Option<usize> {
         Some(match value & MODE {
             USER | SYSTEM => 0,

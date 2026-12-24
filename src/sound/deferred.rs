@@ -1,28 +1,78 @@
-//! Let the sound hardware lag behind the SH-4 on a worker thread. Within a
-//! field the two meet only at bus accesses and the external interrupt line,
-//! so the CPU thread waits for the backlog exactly when either is observed.
-//! The guest sees the same order of events whatever the host timing.
-use super::{SAMPLE_CLOCKS, Sound};
+//! Run the sound hardware on a worker thread. Within a field the CPU meets it
+//! only at bus accesses, the external interrupt line and CD audio. All are
+//! rare, so while the drive is silent the worker runs ahead of the CPU's clock
+//! as if there were none, and is taken back to the exact tick of one. While CD
+//! audio plays it follows the clock in batches instead. The guest sees the
+//! same order of events whatever the host timing.
+use super::{Mark, SAMPLE_CLOCKS, Sound};
 use crate::snapshot::Field;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-// Ticks per hand-off. A register read can wait for at most one batch.
+// Ticks per hand-off when following. A register read can wait for one batch.
 const BATCH: usize = 4;
 // Sleeping and waking cost more than a batch, so poll for a while first.
 const SPINS: usize = 4000;
+// Ticks between marks. Going back repeats half as many on average.
+const STRIDE: u32 = 32;
+const SILENCE: [i16; 2] = [0; 2];
 
+/// Run the `inputs`, then up to `Shared::limit` silent ticks ahead.
 struct Job {
     sound: Box<Sound>,
     inputs: Vec<[i16; 2]>,
+    /// Silent ticks run so far, and the state before every `STRIDE`th.
+    ran: u32,
+    marks: Vec<Mark>,
 }
 
 impl Job {
-    fn run(&mut self) {
+    fn follow(&mut self) {
         for input in self.inputs.drain(..) {
             self.sound.tick::<true>(input);
         }
+    }
+
+    fn run(&mut self, shared: &Shared) {
+        self.follow();
+        if shared.limit.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.sound.wave.journal(true);
+        let line = self.sound.irq();
+        shared.publish(0, line, false);
+        while self.ran < shared.limit.load(Ordering::Relaxed) {
+            if self.ran.is_multiple_of(STRIDE) {
+                let index = (self.ran / STRIDE) as usize;
+                if index == self.marks.len() {
+                    self.marks.push(Mark::default());
+                }
+                self.sound.mark(&mut self.marks[index]);
+            }
+            self.sound.tick::<true>(SILENCE);
+            self.ran += 1;
+            let now = self.sound.irq();
+            shared.publish(self.ran, now, now != line);
+            if now != line {
+                // One change is all that `progress` can describe.
+                break;
+            }
+        }
+    }
+
+    /// Bring the state to exactly `ticks` silent ticks after the inputs.
+    fn settle(&mut self, ticks: u32) {
+        self.follow();
+        if self.ran > ticks {
+            self.ran = ticks / STRIDE * STRIDE;
+            self.sound.rewind(&self.marks[(ticks / STRIDE) as usize]);
+        }
+        self.sound.wave.journal(false);
+        for _ in self.ran..ticks {
+            self.sound.tick::<true>(SILENCE);
+        }
+        self.ran = 0;
     }
 }
 
@@ -48,7 +98,17 @@ struct Shared {
     posted: AtomicBool,
     /// The worker has the job.
     running: AtomicBool,
+    /// How many ticks ahead the job may run. The CPU thread lowers it to
+    /// have the job back.
+    limit: AtomicU32,
+    /// Ticks run ahead and the interrupt line there, once the job has begun
+    /// to. See `publish`.
+    progress: AtomicU32,
 }
+
+const STARTED: u32 = 1 << 31;
+const LINE: u32 = 1 << 30;
+const CHANGED: u32 = 1 << 29;
 
 struct Worker {
     shared: Arc<Shared>,
@@ -61,6 +121,21 @@ impl Shared {
         self.slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `line` holds after `ran` ticks. If `changed`, it did not before.
+    fn publish(&self, ran: u32, line: bool, changed: bool) {
+        let flag = |yes, bit| if yes { bit } else { 0 };
+        let flags = STARTED | flag(line, LINE) | flag(changed, CHANGED);
+        self.progress.store(flags | ran, Ordering::Release);
+    }
+
+    /// The interrupt line after `ticks` ticks, if the job got that far.
+    fn line(&self, ticks: u32) -> Option<bool> {
+        let progress = self.progress.load(Ordering::Acquire);
+        let ran = progress & !(STARTED | LINE | CHANGED);
+        (progress & STARTED != 0 && ran >= ticks)
+            .then_some((progress & LINE != 0) != (progress & CHANGED != 0 && ran > ticks))
     }
 
     fn post(&self, slot: &mut Slot, message: Slot) {
@@ -104,7 +179,7 @@ fn serve(shared: &Shared) {
         if close.0.posted.load(Ordering::Acquire) {
             match close.0.take() {
                 Slot::Ready(mut job) => {
-                    job.run();
+                    job.run(close.0);
                     close.0.finish(Slot::Done(job));
                 }
                 Slot::Closed => return,
@@ -129,6 +204,8 @@ impl Worker {
             slot: Mutex::new(Slot::Idle),
             posted: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            limit: AtomicU32::new(0),
+            progress: AtomicU32::new(0),
         });
         let theirs = Arc::clone(&shared);
         let thread = thread::Builder::new()
@@ -140,7 +217,10 @@ impl Worker {
         })
     }
 
-    fn submit(&self, job: Job) {
+    fn submit(&self, job: Job, limit: u32) {
+        // Published by the lock that hands over the job.
+        self.shared.limit.store(limit, Ordering::Relaxed);
+        self.shared.progress.store(0, Ordering::Relaxed);
         self.shared.post(&mut self.shared.lock(), Slot::Ready(job));
         if let Some(thread) = &self.thread {
             thread.thread().unpark();
@@ -186,6 +266,16 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Ahead {
+    /// Ticks by the CPU's clock since the job was handed over.
+    elapsed: u32,
+    /// How many ticks the job may run.
+    limit: u32,
+    /// The interrupt line at the start.
+    line: bool,
+}
+
 pub(crate) struct Deferred {
     // Absent only while the worker owns it.
     sound: Option<Box<Sound>>,
@@ -193,7 +283,13 @@ pub(crate) struct Deferred {
     phase: u32,
     // CD audio for each tick not yet handed over. The drive stays here.
     pending: Vec<[i16; 2]>,
+    /// Describes a job that may run ahead. None for one that follows.
+    ahead: Option<Ahead>,
+    /// Ticks until the field is expected to end.
+    left: u32,
+    // Allocations to use again.
     spare: Vec<[i16; 2]>,
+    marks: Vec<Mark>,
     enabled: bool,
     worker: Option<Worker>,
 }
@@ -230,7 +326,10 @@ impl Deferred {
             phase: sound.phase,
             sound: Some(sound),
             pending: Vec::new(),
+            ahead: None,
+            left: 0,
             spare: Vec::new(),
+            marks: Vec::new(),
             enabled: false,
             worker: None,
         }
@@ -242,7 +341,9 @@ impl Deferred {
         self.sound.as_ref().expect("sound worker outside a field")
     }
 
-    pub(crate) fn begin_field(&mut self) {
+    /// `cycles` is when the field should end. A wrong guess costs only time.
+    pub(crate) fn begin_field(&mut self, cycles: u32) {
+        self.left = (self.phase + cycles) / SAMPLE_CLOCKS;
         // Work counters belong to the stepping thread.
         self.enabled = !cfg!(feature = "profile");
     }
@@ -276,23 +377,41 @@ impl Deferred {
         sound
     }
 
+    /// The external interrupt line now.
+    pub(crate) fn irq(&mut self) -> bool {
+        if let (Some(ahead), Some(worker)) = (self.ahead, &self.worker) {
+            if ahead.elapsed == 0 {
+                return ahead.line;
+            }
+            let mut polls = 0;
+            loop {
+                if let Some(line) = worker.shared.line(ahead.elapsed) {
+                    return line;
+                }
+                if !worker.shared.running.load(Ordering::Acquire) {
+                    // Not started, or stopped short.
+                    break;
+                }
+                pause(&mut polls);
+            }
+        }
+        self.settle().irq()
+    }
+
     #[inline(never)]
     fn catch_up(&mut self) -> Result<(), Failed> {
         if self.sound.is_none() {
             let worker = self.worker.as_ref().expect("sound worker");
+            let elapsed = self.ahead.take().map_or(0, |ahead| ahead.elapsed);
+            worker.shared.limit.store(elapsed, Ordering::Relaxed);
             let mut polls = 0;
             let mut job = loop {
                 if let Some(job) = worker.reclaim()? {
                     break job;
                 }
-                polls += 1;
-                if polls < SPINS {
-                    std::hint::spin_loop();
-                } else {
-                    thread::yield_now();
-                }
+                pause(&mut polls);
             };
-            job.run();
+            job.settle(elapsed);
             self.accept(job);
         }
         let sound = self.sound.as_mut().expect("returned sound");
@@ -305,6 +424,7 @@ impl Deferred {
     fn accept(&mut self, job: Job) {
         self.sound = Some(job.sound);
         self.spare = job.inputs;
+        self.marks = job.marks;
     }
 
     pub(crate) fn cycles_to_sample(&self) -> u32 {
@@ -326,13 +446,29 @@ impl Deferred {
         }
         while self.phase >= SAMPLE_CLOCKS {
             self.phase -= SAMPLE_CLOCKS;
-            self.pending.push(external());
+            self.left = self.left.saturating_sub(1);
+            let input = external();
+            match &mut self.ahead {
+                Some(ahead) if input == SILENCE && ahead.elapsed < ahead.limit => {
+                    ahead.elapsed += 1;
+                }
+                Some(_) => {
+                    self.settle();
+                    self.pending.push(input);
+                }
+                None => self.pending.push(input),
+            }
         }
         if !self.enabled {
             self.settle();
-        } else if self.pending.len() >= BATCH {
+        } else if self.pending.len() >= BATCH || self.can_lead() {
             self.hand_off();
         }
+    }
+
+    /// Whether the worker could run ahead if given the backlog now.
+    fn can_lead(&self) -> bool {
+        self.left > 0 && !self.pending.is_empty() && self.pending.iter().all(|i| *i == SILENCE)
     }
 
     fn hand_off(&mut self) {
@@ -344,11 +480,12 @@ impl Deferred {
             if !job.inputs.is_empty() {
                 // Not started yet. Grow the job instead of waiting for it.
                 job.inputs.append(&mut self.pending);
-                worker.submit(job);
+                worker.submit(job, 0);
                 return;
             }
             self.accept(job);
         }
+        let lead = self.can_lead();
         if self.worker.is_none() {
             self.worker = Worker::spawn().ok();
         }
@@ -357,10 +494,38 @@ impl Deferred {
             self.settle();
             return;
         };
-        worker.submit(Job {
-            sound: self.sound.take().expect("sound at home"),
-            inputs: std::mem::replace(&mut self.pending, std::mem::take(&mut self.spare)),
+        let mut sound = self.sound.take().expect("sound at home");
+        let mut limit = 0;
+        if lead {
+            // Finish the backlog here. Then the interrupt line is known, and
+            // polling it does not take the job back before it has started.
+            for input in self.pending.drain(..) {
+                sound.tick::<true>(input);
+            }
+            // Marks cannot bring back audio that the queue had to drop.
+            limit = self.left.min(sound.aica.queue_room() as u32);
+        }
+        self.ahead = (limit > 0).then(|| Ahead {
+            elapsed: 0,
+            limit,
+            line: sound.irq(),
         });
+        let job = Job {
+            sound,
+            inputs: std::mem::replace(&mut self.pending, std::mem::take(&mut self.spare)),
+            ran: 0,
+            marks: std::mem::take(&mut self.marks),
+        };
+        worker.submit(job, limit);
+    }
+}
+
+fn pause(polls: &mut usize) {
+    *polls += 1;
+    if *polls < SPINS {
+        std::hint::spin_loop();
+    } else {
+        thread::yield_now();
     }
 }
 
@@ -395,7 +560,7 @@ mod tests {
         direct.write(0x2c00, 4, 0);
         lagging.settle().write(0x2c00, 4, 0);
         for field in 0..6 {
-            lagging.begin_field();
+            lagging.begin_field(4000 * 448);
             let mut cd = (0..).map(|i: i16| [i, -i]);
             let mut other = cd.clone();
             for slice in 0..4000 {
@@ -418,6 +583,127 @@ mod tests {
         assert!(lagging.worker.is_some() || cfg!(feature = "profile"));
     }
 
+    /// Counts at 0x100 and raises the main CPU's interrupt now and then.
+    fn signalling() -> Sound {
+        // LDR R1,[PC,#24]; MOV R0,#0; MOV R2,#32; loop: ADD R0,R0,#1;
+        // STR R0,[R2,#0xe0]; ANDS R3,R0,#0xff0; STREQ R2,[R1]; B loop
+        let program = [
+            0xe59f_1018_u32,
+            0xe3a0_0000,
+            0xe3a0_2020,
+            0xe280_0001,
+            0xe582_00e0,
+            0xe210_3eff,
+            0x0581_2000,
+            0xeaff_fffa,
+            0x0080_28b8,
+        ];
+        let mut sound = Sound::default();
+        for (dst, op) in sound.wave.as_chunks_mut::<4>().0.iter_mut().zip(program) {
+            *dst = op.to_le_bytes();
+        }
+        // A looping voice through an effect that writes a delay line.
+        sound.wave[0x1000..0x1100].fill(0x35);
+        for (reg, value) in [
+            (0x28b4, 32),
+            (0x2890, 0x700),
+            (0x2800, 15),
+            (0x2804, 8),
+            (4, 0x1000),
+            (12, 0x70),
+            (0x18, 0x123),
+            (0x20, 0xf3),
+            (0x24, 0xf0f),
+            (0x28, 0x60),
+            (0x3000, 0x4000),
+            (0x3404, 0xa180),
+            (0x3408, 2),
+            (0x3418, 0x5500),
+            (0x2014, 0xf0f),
+            (0, 0xc200),
+            (0x2c00, 0),
+        ] {
+            sound.write(reg, 4, value);
+        }
+        sound
+    }
+
+    /// Let a job that may run ahead go as far as it can.
+    fn wait_for_worker(lagging: &Deferred) {
+        if let (Some(_), Some(worker)) = (lagging.ahead, &lagging.worker) {
+            while matches!(*worker.shared.lock(), Slot::Ready(_) | Slot::Running) {
+                thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn running_ahead_is_never_seen_by_any_access() {
+        let mut direct = signalling();
+        let mut lagging = Deferred::new(Box::new(direct.clone()));
+        let mut seed = 1_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let (mut rises, mut rewinds) = (0, 0);
+        for field in 0..40 {
+            // Expect the end too early, too late or not at all.
+            let slices = 7000 + random() % 1000;
+            lagging.begin_field([slices * 448, 0, 20_000 * 448, 90 * 448][field % 4]);
+            let mut line = direct.irq();
+            for slice in 0..slices {
+                let due = direct.cycles_to_sample() < 448;
+                // A little CD audio in some fields.
+                let loud = field % 5 == 4 && slice / 1500 % 2 == 1;
+                let cd = if loud { [slice as i16, 7] } else { SILENCE };
+                direct.advance_scheduled(448, due, || cd);
+                lagging.advance_scheduled(448, due, || cd);
+                if field % 2 == 0 || random() % 64 == 0 {
+                    assert_eq!(lagging.irq(), direct.irq(), "field {field} slice {slice}");
+                    rises += u32::from(direct.irq() && !line);
+                    line = direct.irq();
+                }
+                if random() % 256 == 0 {
+                    wait_for_worker(&lagging);
+                }
+                let action = random() % 4000;
+                if action < 7 && slice % 4 != 0 {
+                    wait_for_worker(&lagging);
+                    rewinds += u32::from(lagging.ahead.is_some_and(|ahead| {
+                        let shared = &lagging.worker.as_ref().unwrap().shared;
+                        shared.line(ahead.elapsed + 1).is_some()
+                    }));
+                }
+                match action {
+                    0..4 => {
+                        direct.write(0x28bc, 4, 32);
+                        lagging.settle().write(0x28bc, 4, 32);
+                    }
+                    4 => {
+                        let at = 0x1000 + random() as usize % 0x100;
+                        direct.wave[at] = slice as u8;
+                        lagging.settle().wave[at] = slice as u8;
+                    }
+                    5 => assert_eq!(lagging.settle().wave[..], direct.wave[..]),
+                    6 => assert_eq!(lagging.settle().read(0x2814, 4), direct.read(0x2814, 4)),
+                    _ => (),
+                }
+            }
+            lagging.end_field();
+            assert!(bytes(&lagging) == bytes(&direct), "field {field}");
+            if field % 3 != 0 {
+                let audio: Vec<_> = direct.drain_audio().collect();
+                assert!(audio.iter().any(|frame| *frame != SILENCE));
+                assert!(lagging.settle().drain_audio().eq(audio));
+            }
+        }
+        assert!(rises > 50, "{rises}");
+        assert!(rewinds > 50 || cfg!(feature = "profile"), "{rewinds}");
+    }
+
     #[test]
     fn unwinding_from_another_panic_brings_the_sound_state_home() {
         struct Leave<'a>(&'a mut Deferred);
@@ -434,7 +720,7 @@ mod tests {
             }
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let field = Leave(&mut lagging);
-                field.0.begin_field();
+                field.0.begin_field(1000 * SAMPLE_CLOCKS);
                 for _ in 0..ticks {
                     field.0.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
                 }
@@ -449,7 +735,7 @@ mod tests {
     fn dropping_a_busy_machine_joins_its_worker() {
         for ticks in [16, 17, 200] {
             let mut lagging = Deferred::default();
-            lagging.begin_field();
+            lagging.begin_field(4000 * 448);
             for _ in 0..ticks {
                 lagging.advance_scheduled(SAMPLE_CLOCKS, true, || [0; 2]);
             }
