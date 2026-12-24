@@ -323,137 +323,47 @@ fn pack_16_dither_4444(c: u32, d: u32) -> u16 {
         | ((b + d).min(255) >> 4)) as u16
 }
 
+/// Pack rows of an even number of pixels, two to a word. Dithering adds up to
+/// 15 shifted right by `dither` to each channel, in blue, green, red, alpha
+/// order, before `f` drops the low bits.
 #[inline(always)]
-fn pack_pairs_nodither(
+fn pack_pairs(
     pixels: &[u32],
     width: usize,
     clip: [usize; 4],
     words: &mut [[u8; 4]],
+    dither: Option<[u32; 4]>,
     f: impl Fn(u32) -> u16,
 ) {
+    // Wide enough for the compiler to use vectors throughout.
+    const LANES: usize = 16;
     let [left, top, x_end, bottom] = clip;
-    let row_words = (x_end - left) >> 1;
-    for (dst_row, y) in words.chunks_exact_mut(row_words).zip(top..bottom) {
-        let src = &pixels[y * width + left..y * width + x_end];
-        for (dst, &[c0, c1]) in dst_row.iter_mut().zip(src.as_chunks::<2>().0) {
-            let p0 = u32::from(f(c0));
-            let p1 = u32::from(f(c1));
-            *dst = (p0 | (p1 << 16)).to_le_bytes();
-        }
-    }
-}
-
-#[inline(always)]
-fn pack_pairs_dither(
-    pixels: &[u32],
-    width: usize,
-    clip: [usize; 4],
-    words: &mut [[u8; 4]],
-    f: impl Fn(u32, u32) -> u16,
-) {
-    let [left, top, x_end, bottom] = clip;
-    let row_words = (x_end - left) >> 1;
-    let x_phase = left & 3;
-    for (dst_row, y) in words.chunks_exact_mut(row_words).zip(top..bottom) {
-        let src = &pixels[y * width + left..y * width + x_end];
-        let brow = BAYER[y & 3];
-        let d0 = brow[x_phase];
-        let d1 = brow[(x_phase + 1) & 3];
-        let d2 = brow[(x_phase + 2) & 3];
-        let d3 = brow[(x_phase + 3) & 3];
-        let (src_chunks, src_rem) = src.as_chunks::<4>();
-        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<2>();
-        for (dst, q) in dst_chunks.iter_mut().zip(src_chunks) {
-            let w0 = u32::from(f(q[0], d0)) | (u32::from(f(q[1], d1)) << 16);
-            let w1 = u32::from(f(q[2], d2)) | (u32::from(f(q[3], d3)) << 16);
-            dst[0] = w0.to_le_bytes();
-            dst[1] = w1.to_le_bytes();
-        }
-        if let ([dst], [p0, p1]) = (dst_rem, src_rem) {
-            let w0 = u32::from(f(*p0, d0)) | (u32::from(f(*p1, d1)) << 16);
-            *dst = w0.to_le_bytes();
-        }
-    }
-}
-
-fn commit_narrow_565_aligned(
-    pixels: &[u32],
-    width: usize,
-    clip: [usize; 4],
-    base: usize,
-    pitch: usize,
-    dither: bool,
-    vram8: &mut [u8; 0x80_0000],
-) {
-    let [left, top, x_end, bottom] = clip;
-    let v32 = vram8.as_chunks_mut::<4>().0;
-    let v64 = v32.as_chunks_mut::<2>().0;
-    let row_words = (x_end - left) >> 1;
-    let row_bytes = row_words * 4;
-    if !dither {
-        for y in top..bottom {
-            let src = &pixels[y * width + left..y * width + x_end];
-            let row_addr = base + y * pitch + left * 2;
-            let off = row_addr & 0x3ffffc;
-            if off + row_bytes <= 0x400000 {
-                let bank = (row_addr >> 22) & 1;
-                let start = off >> 2;
-                for (dst, &[c0, c1]) in v64[start..start + row_words]
-                    .iter_mut()
-                    .zip(src.as_chunks::<2>().0)
-                {
-                    let w = u32::from(pack_16_nodither_565(c0))
-                        | (u32::from(pack_16_nodither_565(c1)) << 16);
-                    dst[bank] = w.to_le_bytes();
-                }
-            } else {
-                for (j, &[c0, c1]) in src.as_chunks::<2>().0.iter().enumerate() {
-                    let addr = row_addr + j * 4;
-                    let w = u32::from(pack_16_nodither_565(c0))
-                        | (u32::from(pack_16_nodither_565(c1)) << 16);
-                    v64[(addr & 0x3ffffc) >> 2][(addr >> 22) & 1] = w.to_le_bytes();
-                }
+    for (to, y) in words.chunks_exact_mut((x_end - left) / 2).zip(top..bottom) {
+        let from = &pixels[y * width + left..y * width + x_end];
+        let added: [u8; LANES * 4] = std::array::from_fn(|i| {
+            let threshold = BAYER[y & 3][(left + i / 4) & 3];
+            dither.map_or(0, |shift| (threshold >> shift[i % 4]) as u8)
+        });
+        let pack = |from: [u32; LANES]| -> [[u8; 4]; LANES / 2] {
+            let mut channels: [u8; LANES * 4] = bytemuck::cast(from.map(u32::to_le));
+            for (channel, &d) in channels.iter_mut().zip(&added) {
+                *channel = channel.saturating_add(d);
             }
+            let from: [u32; LANES] = bytemuck::cast(channels);
+            let mut to = [0_u16; LANES];
+            for (to, c) in to.iter_mut().zip(from) {
+                *to = f(u32::from_le(c)).to_le();
+            }
+            bytemuck::cast(to)
+        };
+        let (from, from_rest) = from.as_chunks::<LANES>();
+        let (to, to_rest) = to.as_chunks_mut::<{ LANES / 2 }>();
+        for (to, &from) in to.iter_mut().zip(from) {
+            *to = pack(from);
         }
-        return;
-    }
-    let x_phase = left & 3;
-    for y in top..bottom {
-        let src = &pixels[y * width + left..y * width + x_end];
-        let row_addr = base + y * pitch + left * 2;
-        let brow = BAYER[y & 3];
-        let d0 = brow[x_phase];
-        let d1 = brow[(x_phase + 1) & 3];
-        let d2 = brow[(x_phase + 2) & 3];
-        let d3 = brow[(x_phase + 3) & 3];
-        let off = row_addr & 0x3ffffc;
-        if off + row_bytes <= 0x400000 {
-            let bank = (row_addr >> 22) & 1;
-            let start = off >> 2;
-            let (dst_chunks, dst_rem) = v64[start..start + row_words].as_chunks_mut::<2>();
-            let (src_chunks, src_rem) = src.as_chunks::<4>();
-            for (dst, q) in dst_chunks.iter_mut().zip(src_chunks) {
-                let w0 = u32::from(pack_16_dither_565(q[0], d0))
-                    | (u32::from(pack_16_dither_565(q[1], d1)) << 16);
-                let w1 = u32::from(pack_16_dither_565(q[2], d2))
-                    | (u32::from(pack_16_dither_565(q[3], d3)) << 16);
-                dst[0][bank] = w0.to_le_bytes();
-                dst[1][bank] = w1.to_le_bytes();
-            }
-            if let ([dst], [p0, p1]) = (dst_rem, src_rem) {
-                let w0 = u32::from(pack_16_dither_565(*p0, d0))
-                    | (u32::from(pack_16_dither_565(*p1, d1)) << 16);
-                dst[bank] = w0.to_le_bytes();
-            }
-        } else {
-            for (j, &[c0, c1]) in src.as_chunks::<2>().0.iter().enumerate() {
-                let x = left + j * 2;
-                let w = u32::from(pack_16_dither_565(c0, brow[x & 3]))
-                    | (u32::from(pack_16_dither_565(c1, brow[(x + 1) & 3])) << 16);
-                let addr = row_addr + j * 4;
-                v64[(addr & 0x3ffffc) >> 2][(addr >> 22) & 1] = w.to_le_bytes();
-            }
-        }
+        let mut last = [0; LANES];
+        last[..from_rest.len()].copy_from_slice(from_rest);
+        to_rest.copy_from_slice(&pack(last)[..to_rest.len()]);
     }
 }
 
@@ -630,55 +540,25 @@ impl Surface {
         let high0 = self.control & 0x8000;
         let thresh3 = (self.control >> 16) & 255;
         if bpp == 2 {
-            match (dither, format) {
-                (false, 1) => pack_pairs_nodither(
-                    &self.pixels,
-                    self.width,
-                    clip,
-                    &mut words,
-                    pack_16_nodither_565,
-                ),
-                (false, 0) => {
-                    pack_pairs_nodither(&self.pixels, self.width, clip, &mut words, |c| {
-                        pack_16_nodither_1555(c, high0)
-                    })
-                }
-                (false, 3) => {
-                    pack_pairs_nodither(&self.pixels, self.width, clip, &mut words, |c| {
-                        pack_16_nodither_1555_thresh(c, thresh3)
-                    })
-                }
-                (false, _) => pack_pairs_nodither(
-                    &self.pixels,
-                    self.width,
-                    clip,
-                    &mut words,
-                    pack_16_nodither_4444,
-                ),
-                (true, 1) => pack_pairs_dither(
-                    &self.pixels,
-                    self.width,
-                    clip,
-                    &mut words,
-                    pack_16_dither_565,
-                ),
-                (true, 0) => {
-                    pack_pairs_dither(&self.pixels, self.width, clip, &mut words, |c, d| {
-                        pack_16_dither_1555(c, d, high0)
-                    })
-                }
-                (true, 3) => {
-                    pack_pairs_dither(&self.pixels, self.width, clip, &mut words, |c, d| {
-                        pack_16_dither_1555_thresh(c, d, thresh3)
-                    })
-                }
-                (true, _) => pack_pairs_dither(
-                    &self.pixels,
-                    self.width,
-                    clip,
-                    &mut words,
-                    pack_16_dither_4444,
-                ),
+            // Alpha that only picks one bit is not dithered.
+            const NONE: u32 = u32::BITS - 1;
+            let shift = match format {
+                0 | 3 => [1, 1, 1, NONE],
+                1 => [1, 2, 1, NONE],
+                _ => [0; 4],
+            };
+            let shift = dither.then_some(shift);
+            // One loop for each, so that none decides anything per pixel.
+            macro_rules! pack {
+                ($f:expr) => {
+                    pack_pairs(&self.pixels, self.width, clip, &mut words, shift, $f)
+                };
+            }
+            match format {
+                0 => pack!(|c| pack_16_nodither_1555(c, high0)),
+                1 => pack!(pack_16_nodither_565),
+                3 => pack!(|c| pack_16_nodither_1555_thresh(c, thresh3)),
+                _ => pack!(pack_16_nodither_4444),
             }
         } else {
             let alpha_mask = (self.control << 16) & 0xff00_0000;
@@ -755,24 +635,6 @@ impl Surface {
             if bpp == 2 && (self.base & 1) == 0 && (pitch & 1) == 0 {
                 let high0 = self.control & 0x8000;
                 let thresh3 = (self.control >> 16) & 255;
-                if !wide
-                    && format == 1
-                    && (self.base & 3) == 0
-                    && (pitch & 3) == 0
-                    && (left & 1) == 0
-                    && (x_end & 1) == 0
-                {
-                    commit_narrow_565_aligned(
-                        &self.pixels,
-                        self.width,
-                        [left, top, x_end, bottom],
-                        self.base,
-                        pitch,
-                        dither,
-                        vram8,
-                    );
-                    return;
-                }
                 let v16: &mut [[u8; 2]; 0x40_0000] =
                     vram8.as_chunks_mut::<2>().0.try_into().unwrap();
                 if !dither {
