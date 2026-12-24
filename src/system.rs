@@ -1,5 +1,7 @@
 //! Dreamcast board execution, independent of host clocks and presentation.
 mod state;
+#[cfg(test)]
+mod tests;
 use crate::board::Board;
 use crate::sh4::{Bus, Cpu};
 

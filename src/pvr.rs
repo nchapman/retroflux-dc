@@ -105,7 +105,12 @@ impl Pvr {
         // Observe STARTRENDER in order with another submission, a swap or
         // a change to the watched display address.
         if matches!(addr, 0x14 | 0x50 | 0x54 | 0x60) {
+            self.land(vram);
             self.finish_render();
+        }
+        // These read or write the region array in VRAM.
+        if matches!(addr, 0x144 | 0x160) {
+            self.land(vram);
         }
         let changed = self.read(addr) ^ value;
         match addr {
@@ -265,14 +270,7 @@ impl Pvr {
         if let Some(timer) = &mut self.remaining {
             *timer = timer.saturating_sub(cycles);
             if dispatch && *timer == 0 {
-                self.finish_render();
-                self.remaining = None;
-                let packed = self.queue.take_packed_commit();
-                if let Some(surface) = self.pending.take()
-                    && let Some(buf) = surface.commit_with_packed(vram, packed)
-                {
-                    self.queue.recycle_packed_buf(buf);
-                }
+                self.complete_render(vram);
                 irq |= 7;
             }
         }
@@ -313,6 +311,7 @@ impl Pvr {
                     status &= !0x2000;
                 }
                 if self.line == 0 {
+                    self.land(vram);
                     self.finish_render();
                     if !self.display.rendered && self.display.dirty && self.read(0x44) & 1 != 0 {
                         self.display.queued = None;
@@ -355,6 +354,7 @@ impl Pvr {
         if addr & 0x800000 == 0 {
             return self.ta.feed(data);
         }
+        self.land(vram);
         let config = self.read(0x14c);
         if !self.yuv_ready || config & (1 << 24) != 0 {
             return 0;

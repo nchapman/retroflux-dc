@@ -4,11 +4,12 @@
 //! The guest sees the same order of events whatever the host timing.
 use super::{SAMPLE_CLOCKS, Sound};
 use crate::snapshot::Field;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 // Ticks per hand-off. A register read can wait for at most one batch.
-const BATCH: usize = 16;
+const BATCH: usize = 4;
 // Sleeping and waking cost more than a batch, so poll for a while first.
 const SPINS: usize = 4000;
 
@@ -39,45 +40,79 @@ enum Slot {
 #[derive(Debug)]
 struct Failed;
 
+/// Each side polls its flag, not the lock the other needs. Both flags change
+/// only under the lock, which alone decides what happens.
+struct Shared {
+    slot: Mutex<Slot>,
+    /// The slot may hold something for the worker.
+    posted: AtomicBool,
+    /// The worker has the job.
+    running: AtomicBool,
+}
+
 struct Worker {
-    slot: Arc<Mutex<Slot>>,
+    shared: Arc<Shared>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
-fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
-    // Jobs run outside the lock, so a panic cannot leave a slot half written.
-    slot.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Slot> {
+        // Jobs run outside the lock, so a panic cannot leave a slot half written.
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
-fn serve(slot: &Mutex<Slot>) {
-    // Leave `Closed` behind on any exit, including a panic in the job.
-    struct Close<'a>(&'a Mutex<Slot>);
-    impl Drop for Close<'_> {
-        fn drop(&mut self) {
-            *lock(self.0) = Slot::Closed;
+    fn post(&self, slot: &mut Slot, message: Slot) {
+        *slot = message;
+        self.posted.store(true, Ordering::Release);
+    }
+
+    fn take(&self) -> Slot {
+        let mut slot = self.lock();
+        self.posted.store(false, Ordering::Relaxed);
+        if matches!(*slot, Slot::Ready(_)) {
+            self.running.store(true, Ordering::Relaxed);
+            return std::mem::replace(&mut *slot, Slot::Running);
+        }
+        // Reclaimed before it started, or closed.
+        if matches!(*slot, Slot::Closed) {
+            Slot::Closed
+        } else {
+            Slot::Idle
         }
     }
-    let close = Close(slot);
+
+    fn finish(&self, result: Slot) {
+        let mut slot = self.lock();
+        *slot = result;
+        self.running.store(false, Ordering::Release);
+    }
+}
+
+fn serve(shared: &Shared) {
+    // Leave `Closed` behind on any exit, including a panic in the job.
+    struct Close<'a>(&'a Shared);
+    impl Drop for Close<'_> {
+        fn drop(&mut self) {
+            self.0.finish(Slot::Closed);
+        }
+    }
+    let close = Close(shared);
     let mut idle = 0;
     loop {
-        let mut current = lock(close.0);
-        if matches!(*current, Slot::Closed) {
-            return;
-        }
-        if matches!(*current, Slot::Ready(_)) {
-            let Slot::Ready(mut job) = std::mem::replace(&mut *current, Slot::Running) else {
-                unreachable!("checked above")
-            };
-            drop(current);
-            job.run();
-            *lock(close.0) = Slot::Done(job);
+        if close.0.posted.load(Ordering::Acquire) {
+            match close.0.take() {
+                Slot::Ready(mut job) => {
+                    job.run();
+                    close.0.finish(Slot::Done(job));
+                }
+                Slot::Closed => return,
+                _ => (),
+            }
             idle = 0;
-            continue;
-        }
-        drop(current);
-        idle += 1;
-        if idle < SPINS {
+        } else if idle < SPINS {
+            idle += 1;
             std::hint::spin_loop();
         } else {
             // A token from `unpark` makes this return at once, so a job
@@ -90,19 +125,23 @@ fn serve(slot: &Mutex<Slot>) {
 
 impl Worker {
     fn spawn() -> std::io::Result<Self> {
-        let slot = Arc::new(Mutex::new(Slot::Idle));
-        let shared = Arc::clone(&slot);
+        let shared = Arc::new(Shared {
+            slot: Mutex::new(Slot::Idle),
+            posted: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+        });
+        let theirs = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("dc-sound".into())
-            .spawn(move || serve(&shared))?;
+            .spawn(move || serve(&theirs))?;
         Ok(Self {
-            slot,
+            shared,
             thread: Some(thread),
         })
     }
 
     fn submit(&self, job: Job) {
-        *lock(&self.slot) = Slot::Ready(job);
+        self.shared.post(&mut self.shared.lock(), Slot::Ready(job));
         if let Some(thread) = &self.thread {
             thread.thread().unpark();
         }
@@ -110,7 +149,10 @@ impl Worker {
 
     /// Take the job back unless it is running right now.
     fn reclaim(&self) -> Result<Option<Job>, Failed> {
-        let mut slot = lock(&self.slot);
+        if self.shared.running.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut slot = self.shared.lock();
         match std::mem::replace(&mut *slot, Slot::Idle) {
             Slot::Ready(job) | Slot::Done(job) => Ok(Some(job)),
             Slot::Running => {
@@ -131,9 +173,9 @@ impl Drop for Worker {
         if let Some(thread) = self.thread.take() {
             // A running job overwrites this with `Done`; close again then.
             while !thread.is_finished() {
-                let mut slot = lock(&self.slot);
+                let mut slot = self.shared.lock();
                 if !matches!(*slot, Slot::Running) {
-                    *slot = Slot::Closed;
+                    self.shared.post(&mut slot, Slot::Closed);
                 }
                 drop(slot);
                 thread.thread().unpark();
@@ -411,7 +453,7 @@ mod tests {
             for _ in 0..ticks {
                 lagging.advance_scheduled(SAMPLE_CLOCKS, true, || [0; 2]);
             }
-            let slot = lagging.worker.as_ref().map(|w| Arc::downgrade(&w.slot));
+            let slot = lagging.worker.as_ref().map(|w| Arc::downgrade(&w.shared));
             drop(lagging);
             assert!(slot.is_none_or(|slot| slot.upgrade().is_none()));
         }

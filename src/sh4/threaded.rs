@@ -85,6 +85,8 @@ fn next(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32)
 /// What a handler goes on to: an indirect jump to whatever the arena holds
 /// next, or in fused code the body of an op known when Rust compiled it.
 trait Follow {
+    /// How many ops of the arena it reads beyond the jump.
+    const OPS: usize = 0;
     fn go(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32) -> i32;
 }
 
@@ -254,10 +256,35 @@ impl BlockCache {
         self.suspended = None;
     }
 
+    /// Run for `budget` cycles, or while the CPU is ahead of the devices,
+    /// until something needs their clock. Returns the cycles issued.
+    pub(crate) fn run(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        budget: u32,
+    ) -> Result<u32, (Fault, u32)> {
+        // Optimized handlers jump to one another. Without that each op takes
+        // a stack frame, so return after about as many as one slice holds.
+        let most = if cfg!(debug_assertions) { 448 } else { budget };
+        let ahead = board.is_ahead();
+        let mut elapsed = 0;
+        loop {
+            let part = most.min(budget - elapsed);
+            let cost = self
+                .run_part(cpu, board, part)
+                .map_err(|(fault, consumed)| (fault, elapsed + consumed))?;
+            elapsed += cost;
+            if cost < part || elapsed >= budget || cpu.sleeping || board.is_ahead() != ahead {
+                return Ok(elapsed);
+            }
+        }
+    }
+
     /// Run threaded basic blocks until `budget` cycles are exhausted or a slow-path
     /// condition requires `step_decoded`. Returns cycles consumed, or `(fault, consumed)`
     /// on a fatal fault so the caller can publish elapsed cycles before reporting it.
-    pub(crate) fn run(
+    fn run_part(
         &mut self,
         cpu: &mut Cpu,
         board: &mut Board,

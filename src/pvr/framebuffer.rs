@@ -495,6 +495,20 @@ impl Surface {
             control: p.read(0x48),
         }
     }
+    /// The narrow-bus range, as a start and length in whole longwords, that
+    /// holds every pixel the current registers let a render write.
+    pub(super) fn footprint(p: &Pvr) -> (u32, u32) {
+        let bpp = [2, 2, 2, 2, 3, 4, 4, 0][(p.read(0x48) & 7) as usize];
+        let pitch = match (p.read(0x4c) & 511) * 8 {
+            0 => ((p.read(0x13c) & 63) + 1) * 32 * bpp,
+            stride => stride,
+        };
+        // Writeback stops at line 512 whatever the scaler does.
+        let rows = (((p.read(0x6c) >> 16) & 1023) + 1).min(512);
+        let base = p.read(0x60) & 0x7f_ffff;
+        let start = base & !3;
+        (start, (base + rows * pitch).next_multiple_of(4) - start)
+    }
     // The display scaler runs after tiling and before clipped writeback.
     // Render-to-texture bypasses it. Keep rows padded to the TA grid so
     // that pending renders retain a single in-memory layout.

@@ -1,0 +1,180 @@
+use super::{Dreamcast, ENTRY};
+use crate::board::ahead::{LOCKSTEP, PASSED};
+
+const TABLE: u32 = ENTRY + 0x800;
+const VECTORS: u32 = ENTRY + 0x1000;
+const LOG: u32 = 0x8c10_0000;
+const HANDLED: usize = 0x0f_0000;
+const RAM: u32 = 0x8c0f_8000;
+
+#[derive(Clone, Copy)]
+enum Loop {
+    Short,
+    ReadInSlot,
+    Critical,
+}
+
+/// Store the setup values, then log `polled` between short delay loops. The
+/// interrupt handler logs how far the program had got and acknowledges.
+fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
+    // MOV.L @(1,PC),R14; BRA over the literal; NOP; NOP
+    let mut code = vec![0xde01u16, 0xa003, 9, 9, TABLE as u16, (TABLE >> 16) as u16];
+    let mut table = Vec::new();
+    for &(addr, value, size) in setup {
+        // MOV.L @R14+,R1; MOV.L @R14+,R2; MOV.x R2,@R1
+        code.extend([0x61e6, 0x62e6, 0x2120 | size.trailing_zeros() as u16]);
+        table.extend([addr, value]);
+    }
+    // R8 to R11 and R14 are ISTNRM, the polled address, the log, the handler's
+    // count and TCR0; R6 and R7 are SR with interrupts blocked and open. SR
+    // selects the bank of the last two, so load it before them.
+    code.extend([0x68e6, 0x69e6, 0x6ae6, 0x62e6, 0x422e, 0x62e6, 0x420e]);
+    code.extend([0xeb00, 0x66e6, 0x67e6, 0x6ee6]);
+    table.extend([0xa05f_6900, polled, LOG, VECTORS, 0x7000_0000]);
+    table.extend([0x7000_0000, 0x6000_0000, 0xffd8_0010]);
+    // MOV #125,R12; SHLL2 R12; DT R12; BF: longer than a slice. Without the
+    // shift, a fraction of one.
+    let long = [0xec7du16, 0x4c08, 0x4c10, 0x8bfd];
+    let short = [0xec7du16, 9, 0x4c10, 0x8bfd];
+    code.push(0x470e);
+    match shape {
+        // MOV.L @R9,R13; MOV.L R13,@R10; BRA loop; ADD #4,R10
+        Loop::Short => {
+            code.extend(short);
+            code.extend([0x6d92, 0x2ad2, 0xaff8, 0x7a04]);
+        }
+        // MOV.L R13,@R10; ADD #4,R10; BRA loop; MOV.L @R9,R13
+        Loop::ReadInSlot => {
+            code.extend(long);
+            code.extend([0x2ad2, 0x7a04, 0xaff8, 0x6d92]);
+        }
+        // LDC R6,SR; delay; LDC R7,SR; delay; then as `Short`
+        Loop::Critical => {
+            code.push(0x460e);
+            code.extend(long);
+            code.push(0x470e);
+            code.extend(long);
+            code.extend([0x6d92, 0x2ad2, 0xaff2, 0x7a04]);
+        }
+    }
+    // ADD #1,R11; MOV.L R10,@R10; ADD #4,R10; MOV #-1,R15; MOV.L R15,@R8;
+    // MOV #32,R15; MOV.W R15,@R14; MOV.L @(1,PC),R1; MOV.L R11,@R1; RTE; NOP
+    let handler = [
+        0x7b01u16,
+        0x2aa2,
+        0x7a04,
+        0xefff,
+        0x28f2,
+        0xef20,
+        0x2ef1,
+        0xd102,
+        0x21b2,
+        0x002b,
+        9,
+        9,
+        HANDLED as u16,
+        0x8c00 | (HANDLED >> 16) as u16,
+    ];
+    let mut bytes = vec![0; 0x1700];
+    let mut put = |at: u32, words: &[u16]| {
+        for (i, word) in words.iter().enumerate() {
+            let at = (at - ENTRY) as usize + i * 2;
+            bytes[at..at + 2].copy_from_slice(&word.to_le_bytes());
+        }
+    };
+    assert!(code.len() * 2 <= (TABLE - ENTRY) as usize);
+    put(ENTRY, &code);
+    let table: Vec<_> = table
+        .iter()
+        .flat_map(|&v| [v as u16, (v >> 16) as u16])
+        .collect();
+    put(TABLE, &table);
+    put(VECTORS + 0x600, &handler);
+    bytes
+}
+
+/// Run the same uneven requests with and without running ahead.
+fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) {
+    PASSED.set(0);
+    for shape in [Loop::Short, Loop::ReadInSlot, Loop::Critical] {
+        let bytes = program(setup, polled, shape);
+        let mut ahead = Dreamcast::from_program(&bytes).unwrap();
+        let mut lockstep = ahead.clone();
+        for (i, cycles) in [1_009u32, 40_507, 448, 1_300_003, 700_001]
+            .into_iter()
+            .enumerate()
+        {
+            ahead.run_cycles(cycles).unwrap();
+            LOCKSTEP.set(true);
+            let result = lockstep.run_cycles(cycles);
+            LOCKSTEP.set(false);
+            result.unwrap();
+            assert_eq!(ahead.ticks(), lockstep.ticks(), "{name} {i}");
+            assert!(ahead.ram() == lockstep.ram(), "{name} {i}: RAM");
+            assert!(ahead.vram() == lockstep.vram(), "{name} {i}: VRAM");
+        }
+        assert!(
+            ahead.save_state().unwrap() == lockstep.save_state().unwrap(),
+            "{name}: state"
+        );
+        assert!(
+            ahead.ram()[0x10_0000..0x10_0800].iter().any(|&b| b != 0),
+            "{name}: nothing logged"
+        );
+        let handled = ahead.ram()[HANDLED..HANDLED + 4] != [0; 4];
+        assert_eq!(handled, handles, "{name}: interrupts");
+    }
+    assert!(
+        cfg!(feature = "profile") || PASSED.get() > 100,
+        "{name}: never ahead"
+    );
+}
+
+const TIMER: [(u32, u32, usize); 5] = [
+    (0xffd0_0004, 0x1000, 2),
+    (0xffd8_0008, 1_777, 4),
+    (0xffd8_000c, 1_777, 4),
+    (0xffd8_0010, 0x20, 2),
+    (0xffd8_0004, 1, 1),
+];
+// RAM is outside the devices' clock, so what it holds is of no matter here.
+const PROGRAM: u32 = ENTRY;
+
+#[test]
+fn running_ahead_keeps_timer_interrupts_on_their_instruction() {
+    compare("timer", &TIMER, PROGRAM, true);
+}
+
+#[test]
+fn running_ahead_stops_for_every_read_of_a_running_clock() {
+    compare("timer count", &TIMER, 0xffd8_000c, true);
+    compare("scanline", &[], 0xa05f_810c, false);
+    compare("AICA interrupts", &[], 0xa070_28b8, false);
+}
+
+#[test]
+fn running_ahead_keeps_device_interrupts_on_their_instruction() {
+    // Vertical blank and scanline, then a timed render.
+    let video = [(0xa05f_6930, 0x3f, 4), (0xa05f_8014, 1, 4)];
+    compare("video", &video, PROGRAM, true);
+    // One controller request, with its reply address and frame.
+    let maple = [
+        (0xa05f_6930, 1 << 12, 4),
+        (RAM, 0x8000_0000, 4),
+        (RAM + 4, 0x0c0f_9000, 4),
+        (RAM + 8, 0x2001, 4),
+        (0xa05f_6c04, RAM & 0x1fff_ffff, 4),
+        (0xa05f_6c14, 1, 4),
+        (0xa05f_6c18, 1, 4),
+    ];
+    compare("maple", &maple, PROGRAM, true);
+    let sound_dma = [
+        (0xa05f_6930, 1 << 15, 4),
+        (0xa05f_7800, 0x0080_0000, 4),
+        (0xa05f_7804, 0x0c01_0000, 4),
+        (0xa05f_7808, 0x8000_4000, 4),
+        (0xa05f_7814, 1, 4),
+        (0xa05f_7818, 1, 4),
+    ];
+    compare("sound DMA", &sound_dma, PROGRAM, true);
+}

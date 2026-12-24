@@ -181,6 +181,44 @@ fn gd_chd_distinguishes_physical_padding_pregaps_and_stored_frames() {
     assert!(d.read_sector(45155, &mut data).is_err());
 }
 #[test]
+fn an_unreadable_chd_hunk_fails_only_its_own_sectors() {
+    let image = Image::new();
+    let path = image.0.join("damaged.chd");
+    let mut raw = v5(
+        b"CHGD",
+        &[
+            "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PAD:0 PREGAP:0 PGTYPE:NONE PGSUB:NONE POSTGAP:0",
+            "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:4 PAD:0 PREGAP:0 PGTYPE:NONE PGSUB:NONE POSTGAP:0",
+            "TRACK:3 TYPE:MODE1 SUBTYPE:NONE FRAMES:8 PAD:0 PREGAP:44992 PGTYPE:NONE PGSUB:NONE POSTGAP:0",
+        ],
+    );
+    // The last hunk lies outside the file.
+    raw[124 + 3 * 4..124 + 4 * 4].copy_from_slice(&1000u32.to_be_bytes());
+    fs::write(&path, raw).unwrap();
+    let d = Drive::open(&path).unwrap();
+    let base = d.tracks()[2].start_fad;
+    let mut data = [0; 2048];
+    // Sequential reads up to it, twice into it, then back and elsewhere.
+    for (addr, first) in [
+        (base, Some(9)),
+        (base + 3, Some(12)),
+        (base + 4, None),
+        (base + 4, None),
+        (base + 3, Some(12)),
+        (150, Some(1)),
+        (base + 7, None),
+        (base, Some(9)),
+        // The bad hunk is read ahead here, then not wanted.
+        (150, Some(1)),
+    ] {
+        let result = d.read_sector(addr, &mut data);
+        assert_eq!(result.is_ok(), first.is_some(), "sector {addr}");
+        if let Some(first) = first {
+            assert_eq!(data[0], first, "sector {addr}");
+        }
+    }
+}
+#[test]
 fn mil_cd_last_track_and_mode_two() {
     let image = Image::new();
     let path = image.0.join("mil.chd");

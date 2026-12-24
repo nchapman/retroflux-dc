@@ -7,7 +7,7 @@
 //! flashrom/flashrom.{h,cpp}, including corresponding register declarations.
 //! storeq.cpp and flashrom.{h,cpp} carry Flycast GPL-2.0-or-later notices.
 
-mod ahead;
+pub(crate) mod ahead;
 mod cache;
 #[cfg(test)]
 mod differential;
@@ -127,7 +127,8 @@ impl Board {
                 }
             }
         }
-        Sound(self).0.pvr.end_field();
+        let board = Sound(self);
+        board.0.pvr.end_field(&mut board.0.vram);
     }
 
     pub(super) fn update_sound_irq(&mut self) {
@@ -217,7 +218,11 @@ impl Board {
         let off = addr as usize;
         match addr >> 24 {
             0x0c..=0x0f => get(&self.ram, off & 0xff_ffff, size),
-            0x04..=0x07 | 0x11 | 0x13 => get(&self.vram, self.video_offset(addr).0, size),
+            0x04..=0x07 | 0x11 | 0x13 => {
+                let index = self.video_offset(addr).0;
+                self.pvr.land_at(index, &mut self.vram);
+                get(&self.vram, index, size)
+            }
             0x00 | 0x02 => match addr & 0xff_ffff {
                 0..=0x1f_ffff if addr < 0x20_0000 => get(&self.boot, off, size),
                 0x20_0000..=0x21_ffff if addr < 0x22_0000 => self.flash.read(off & 0x1ffff, size),
@@ -266,6 +271,7 @@ impl Board {
             }
             0x04..=0x07 | 0x11 | 0x13 => {
                 let (index, banked) = self.video_offset(addr);
+                self.pvr.land_at(index, &mut self.vram);
                 if !banked || size > 1 {
                     if banked {
                         self.pvr.framebuffer_write(addr);

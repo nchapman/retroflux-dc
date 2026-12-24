@@ -23,6 +23,11 @@ struct Output {
 pub(super) struct Queue {
     enabled: bool,
     active: Option<thread::JoinHandle<Output>>,
+    // The guest has been told the render is done, but its pixels have yet to
+    // reach VRAM.
+    landing: bool,
+    // Where they go, in the narrow bus's address space: start and length.
+    target: (u32, u32),
     vram_buf: Option<Vec<u8>>,
     regs_buf: Option<Box<[u32]>>,
     packed_buf: Option<Vec<[u8; 4]>>,
@@ -59,11 +64,27 @@ fn failed_render_does_not_leave_an_unrestorable_timer() {
     p.begin_field();
     p.remaining = Some(1_500_000);
     p.queue.active = Some(thread::spawn(|| panic!("render failed")));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.end_field()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.end_field(&mut [])));
     assert!(result.is_err());
     assert!(p.queue.active.is_none());
     assert!(!p.queue.enabled);
     assert_eq!(p.remaining, None);
+}
+
+#[cfg(test)]
+impl Pvr {
+    /// Keep the worker busy well past the guest's render time.
+    pub(crate) fn slow_render(&mut self) {
+        let render = self.queue.active.take().expect("render in flight");
+        self.queue.active = Some(thread::spawn(|| {
+            thread::sleep(std::time::Duration::from_millis(20));
+            render.join().unwrap()
+        }));
+    }
+
+    pub(crate) fn is_landing(&self) -> bool {
+        self.queue.landing
+    }
 }
 
 impl Clone for Queue {
@@ -92,13 +113,66 @@ impl Pvr {
         self.queue.enabled = true;
     }
 
-    pub(crate) fn end_field(&mut self) {
+    pub(crate) fn end_field(&mut self, vram: &mut [u8]) {
         self.queue.enabled = false;
+        self.land(vram);
         self.finish_render();
         // Snapshots can be restored between fields; drop transient pre-packed
         // data so a restored `pending` surface cannot reuse stale words.
         if let Some(packed) = self.queue.packed_commit.take() {
             self.queue.recycle_packed_buf(packed.into_buf());
+        }
+    }
+
+    /// The guest's render time is up. Wait for the pixels only once something
+    /// can see them.
+    pub(super) fn complete_render(&mut self, vram: &mut [u8]) {
+        self.remaining = None;
+        self.queue.landing = true;
+        if self
+            .queue
+            .active
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+        {
+            self.land(vram);
+        }
+    }
+
+    /// Put a completed render's pixels in VRAM before anything uses it.
+    #[inline(always)]
+    pub(crate) fn land(&mut self, vram: &mut [u8]) {
+        if self.queue.landing {
+            self.commit_render(vram);
+        }
+    }
+
+    /// Like `land`, for an access to one longword of VRAM. One outside the
+    /// picture gives the same result before and after, so it need not wait.
+    #[inline(always)]
+    pub(crate) fn land_at(&mut self, index: usize, vram: &mut [u8]) {
+        if self.queue.landing && self.lands_on(index) {
+            self.commit_render(vram);
+        }
+    }
+
+    fn lands_on(&self, index: usize) -> bool {
+        // Consecutive longwords alternate between the banks that the narrow
+        // bus selects with bit 22.
+        let narrow = (index >> 1 & 0x3f_fffc) | (index & 4) << 20;
+        let (start, len) = self.queue.target;
+        (narrow as u32).wrapping_sub(start) & 0x7f_ffff < len
+    }
+
+    #[inline(never)]
+    fn commit_render(&mut self, vram: &mut [u8]) {
+        self.queue.landing = false;
+        self.finish_render();
+        let packed = self.queue.take_packed_commit();
+        if let Some(surface) = self.pending.take()
+            && let Some(buf) = surface.commit_with_packed(vram, packed)
+        {
+            self.queue.recycle_packed_buf(buf);
         }
     }
 
@@ -130,6 +204,7 @@ impl Pvr {
         let mut bytes = self.queue.vram_buf.take().unwrap_or_default();
         bytes.resize(vram.len(), 0);
         bytes.copy_from_slice(vram);
+        self.queue.target = Surface::footprint(self);
         let packed_buf = self.queue.packed_buf.take().unwrap_or_default();
         let passes = Arc::new(passes);
         let submitted = Arc::clone(&passes);
