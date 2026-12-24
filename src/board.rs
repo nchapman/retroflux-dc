@@ -221,7 +221,7 @@ impl Board {
             0x0c..=0x0f => {
                 let ram_off = off & 0xff_ffff;
                 put(&mut self.ram, ram_off, size, value);
-                if self.is_code_line(ram_off) {
+                if self.is_code_word(ram_off) {
                     self.fetch_line.invalidate();
                 }
             }

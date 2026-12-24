@@ -121,7 +121,8 @@ pub(super) struct FetchLine {
     pub(crate) global_epoch: u32,
     pub(crate) icache_epoch: [u32; 256],
     pub(crate) fast_ocache: u8,
-    pub(crate) code_lines: Box<[u64; 8192]>,
+    // One bit per aligned longword, grouped by the operand writeback unit.
+    code_words: Box<[u8]>,
 }
 
 impl Default for FetchLine {
@@ -132,7 +133,7 @@ impl Default for FetchLine {
             global_epoch: 1,
             icache_epoch: [1; 256],
             fast_ocache: 0,
-            code_lines: Box::new([0; 8192]),
+            code_words: vec![0; 0x100_0000 / 32].into_boxed_slice(),
         }
     }
 }
@@ -153,7 +154,7 @@ impl FetchLine {
     pub(super) fn invalidate(&mut self) {
         self.base = u32::MAX;
         self.global_epoch = self.global_epoch.wrapping_add(1).max(1);
-        self.code_lines.fill(0);
+        self.code_words.fill(0);
     }
 
     #[inline(always)]
@@ -169,15 +170,14 @@ impl FetchLine {
 
 impl Board {
     #[inline(always)]
-    pub(crate) fn mark_code_page(&mut self, phys: u32) {
-        let line = (phys as usize & 0xff_ffff) >> 5;
-        self.fetch_line.code_lines[line >> 6] |= 1u64 << (line & 63);
+    pub(crate) fn mark_code_word(&mut self, addr: u32) {
+        let offset = addr as usize & 0xff_ffff;
+        self.fetch_line.code_words[offset >> 5] |= 1 << ((offset >> 2) & 7);
     }
 
     #[inline(always)]
-    pub(crate) fn is_code_line(&self, ram_off: usize) -> bool {
-        let line = ram_off >> 5;
-        (self.fetch_line.code_lines[line >> 6] & (1u64 << (line & 63))) != 0
+    pub(super) fn is_code_word(&self, offset: usize) -> bool {
+        self.fetch_line.code_words[offset >> 5] & (1 << ((offset >> 2) & 7)) != 0
     }
 
     /// Resolve `addr` to a RAM physical address when MMU is off and `addr` is in
@@ -211,10 +211,10 @@ impl Board {
             let bytes = self.fill(line, phys);
             let off = ((addr & 31) as usize) >> 1;
             let word = u16::from_le_bytes(bytes.as_chunks::<2>().0[off]);
-            self.mark_code_page(phys);
+            self.mark_code_word(phys);
             return Some(word);
         }
-        self.mark_code_page(phys);
+        self.mark_code_word(phys);
         Some(self.ram_opcode(phys))
     }
 
@@ -286,6 +286,24 @@ impl Board {
         let base = (tag & TAG) | ((index as u32 & 31) << 5);
         self.caches.tags[index] &= !DIRTY;
         let data = self.caches.data[index];
+        if matches!(base >> 24, 0x0c..=0x0f) {
+            // A dirty operand line can contain unchanged instructions alongside
+            // modified data. Only changed code words invalidate decoded blocks.
+            let offset = base as usize & 0xff_ffe0;
+            let mut mask = self.fetch_line.code_words[offset >> 5];
+            let ram = &mut self.ram[offset..offset + 32];
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize * 4;
+                if ram[i..i + 4] != data[i..i + 4] {
+                    self.fetch_line.invalidate();
+                    break;
+                }
+                mask &= mask - 1;
+            }
+            ram.copy_from_slice(&data);
+            return;
+        }
+        // Device writes must still be issued in order.
         for (i, bytes) in data.as_chunks::<4>().0.iter().enumerate() {
             self.store(base + i as u32 * 4, 4, u32::from_le_bytes(*bytes));
         }

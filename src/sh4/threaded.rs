@@ -305,7 +305,6 @@ impl BlockCache {
         }
         let icache_on = board.icache_enabled() && (start_pc >> 29) != 5;
         let mut last_ic_base: u32 = u32::MAX;
-        let mut fetch_word = |addr: u32| -> Option<u16> { board.fetch_ram_word(addr) };
 
         if self.arena_len + MAX_BLOCK_OPS + 24 > ARENA_CAP {
             self.clear();
@@ -339,7 +338,7 @@ impl BlockCache {
                 );
                 break;
             }
-            let Some(op) = fetch_word(pc) else {
+            let Some(op) = board.fetch_ram_word(pc) else {
                 // If we haven't hit MAX_LINES yet, this is an uncached line: let step_decoded fill it once!
                 if raw_len == 0 {
                     return false;
@@ -377,7 +376,7 @@ impl BlockCache {
             if cls == Class::Control {
                 // Unconditional direct delayed branch: BRA / BSR
                 if op >> 13 == 5 {
-                    let Some(slot_op) = fetch_word(pc.wrapping_add(2)) else {
+                    let Some(slot_op) = board.fetch_ram_word(pc.wrapping_add(2)) else {
                         if raw_len == 0 {
                             return false;
                         }
@@ -527,7 +526,7 @@ impl BlockCache {
 
                 // Conditional delayed branch: BT/S (0x8dxx) / BF/S (0x8fxx)
                 if op & 0xfd00 == 0x8d00 {
-                    let Some(slot_op) = fetch_word(pc.wrapping_add(2)) else {
+                    let Some(slot_op) = board.fetch_ram_word(pc.wrapping_add(2)) else {
                         if raw_len == 0 {
                             return false;
                         }
@@ -629,7 +628,7 @@ impl BlockCache {
 
                 // RTS (0x000b), JMP @Rn (0x4n2b), JSR @Rn (0x4n0b), BRAF Rn (0x0n23), BSRF Rn (0x0n03)
                 if op == 0x000b || (op & 0xf0df) == 0x400b || (op & 0xf0df) == 0x0003 {
-                    let Some(slot_op) = fetch_word(pc.wrapping_add(2)) else {
+                    let Some(slot_op) = board.fetch_ram_word(pc.wrapping_add(2)) else {
                         if raw_len == 0 {
                             return false;
                         }
@@ -858,7 +857,7 @@ impl BlockCache {
 }
 
 fn fold_trampoline(
-    board: &Board,
+    board: &mut Board,
     timing: &mut Timing,
     pc: u32,
     mut addr: u32,
@@ -873,9 +872,12 @@ fn fold_trampoline(
         let Some(branch) = board.peek_code(addr) else {
             break;
         };
+        // Even a rejected fold depends on the opcode that stopped it.
+        board.mark_code_word(addr);
         if branch >> 12 != 10 || branch == 0xaffe {
             break;
         }
+        board.mark_code_word(addr + 2);
         let Some(slot @ (0 | 9)) = board.peek_code(addr + 2) else {
             break;
         };
@@ -887,6 +889,26 @@ fn fold_trampoline(
         addr = addr.wrapping_add_signed(4 + displacement);
     }
     (addr, cycles, folded)
+}
+
+#[test]
+fn folded_exit_tracks_the_slot_and_the_first_non_branch_across_ram_mirrors() {
+    let mut board = Board::default();
+    let pc = 0x8c01_0000;
+    let alias = 0xad01_0000;
+    // BRA at +2 targets +10; its delay slot occupies a different longword.
+    board.write16(alias + 2, 0xa002).unwrap();
+    board.write16(alias + 4, 9).unwrap();
+    for changed in [4, 10] {
+        let (_, _, folded) = fold_trampoline(&mut board, &mut Timing::default(), pc, pc + 2, true);
+        assert!(folded);
+        let epoch = board.global_code_epoch();
+        board.write16(alias + 16, 1).unwrap();
+        assert_eq!(board.global_code_epoch(), epoch);
+        board.write16(alias + changed, 0xe001).unwrap();
+        assert_ne!(board.global_code_epoch(), epoch);
+        board.write16(alias + changed, 9).unwrap();
+    }
 }
 
 fn is_illegal_slot(op: u16) -> bool {

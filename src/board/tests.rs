@@ -431,6 +431,25 @@ fn consecutive_fetches_recheck_alignment_privilege_and_translation() {
 }
 
 #[test]
+fn writeback_keeps_decoded_code_until_instruction_bytes_change() {
+    let mut b = Board::default();
+    b.write32(0xac00_0000, 0x0009).unwrap();
+    b.write32(CCN + 0x1c, 0x105).unwrap();
+    assert_eq!(b.fetch_ram_word(RAM), Some(9));
+    let epoch = b.global_code_epoch();
+    // Flush a whole operand line containing both code and changing data.
+    b.write32(RAM + 24, 0x1234).unwrap();
+    b.cache(0x01b3, RAM).unwrap();
+    assert_eq!(b.read32(0xac00_0018).unwrap(), 0x1234);
+    assert_eq!(b.global_code_epoch(), epoch);
+    b.write16(RAM, 0xe011).unwrap();
+    b.cache(0x01b3, RAM).unwrap();
+    assert_ne!(b.global_code_epoch(), epoch);
+    assert_eq!(b.read16(0xac00_0000).unwrap(), 0xe011);
+    assert_eq!(b.fetch(RAM).unwrap(), 9);
+}
+
+#[test]
 fn writeback_invalidation_and_split_instruction_cache() {
     let mut b = Board::default();
     let uncached = 0xac00_0000;
