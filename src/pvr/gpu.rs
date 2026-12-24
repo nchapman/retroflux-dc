@@ -30,6 +30,8 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Fog table, then palette.
 const TABLES: usize = 128 + 1024;
 const GLOBALS: usize = 24;
+/// How long to wait for the GPU before calling it stuck.
+pub(super) const PATIENT: Duration = Duration::from_secs(10);
 
 /// One device serves every machine in the process, and goes with the last one.
 #[derive(Clone)]
@@ -108,7 +110,14 @@ impl Gpu {
     }
 
     fn lock(&self) -> MutexGuard<'_, Renderer> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(|poisoned| {
+            // Another machine panicked while drawing, perhaps half way
+            // through an update. Start over.
+            let mut renderer = poisoned.into_inner();
+            *renderer = Renderer::new().unwrap_or_else(|e| panic!("GPU not recovered: {e}"));
+            self.0.clear_poison();
+            renderer
+        })
     }
 
     /// Draw every pass into `target`, whose size is already set.
@@ -624,12 +633,11 @@ impl Renderer {
             .map_async(wgpu::MapMode::Read, .., move |result| {
                 let _ = tx.send(result);
             });
-        let timeout = Duration::from_secs(10);
         self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: Some(timeout),
+            timeout: Some(PATIENT),
         })?;
-        rx.recv_timeout(timeout)??;
+        rx.recv_timeout(PATIENT)??;
         {
             let bytes = target.readback.get_mapped_range(..)?;
             let rows = pixels.chunks_exact_mut(target.size[0]);

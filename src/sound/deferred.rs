@@ -10,6 +10,8 @@
 //! its lead is kept. The state at the end is worked out if anything asks.
 use super::{Mark, SAMPLE_CLOCKS, Sound};
 use crate::snapshot::Field;
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -337,23 +339,31 @@ impl Worker {
     }
 }
 
+impl Worker {
+    /// End the thread, whatever it is doing, and return its panic if any.
+    fn close(&mut self) -> thread::Result<()> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+        self.shared.limit.store(0, Ordering::Relaxed);
+        // A running job overwrites this with `Done`; close again then.
+        while !thread.is_finished() {
+            let mut slot = self.shared.lock();
+            if !matches!(*slot, Slot::Running) {
+                self.shared.post(&mut slot, Slot::Closed);
+            }
+            drop(slot);
+            thread.thread().unpark();
+            thread::yield_now();
+        }
+        thread.join()
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         // An export may be unloaded as soon as the machine is destroyed.
-        if let Some(thread) = self.thread.take() {
-            self.shared.limit.store(0, Ordering::Relaxed);
-            // A running job overwrites this with `Done`; close again then.
-            while !thread.is_finished() {
-                let mut slot = self.shared.lock();
-                if !matches!(*slot, Slot::Running) {
-                    self.shared.post(&mut slot, Slot::Closed);
-                }
-                drop(slot);
-                thread.thread().unpark();
-                thread::yield_now();
-            }
-            let _ = thread.join();
-        }
+        let _ = self.close();
     }
 }
 
@@ -494,12 +504,38 @@ impl Deferred {
     /// is lost, which is only possible while unwinding.
     pub(crate) fn end_field(&mut self) -> bool {
         self.enabled = false;
-        if let Err(failure) = self.stop() {
-            // A second panic would abort instead of reporting the first.
-            assert!(thread::panicking(), "sound worker: {failure:?}");
-            return false;
+        // Finishing the work here may panic as well as the worker.
+        let panic = match catch_unwind(AssertUnwindSafe(|| self.stop())) {
+            Ok(Ok(())) => return true,
+            Ok(Err(Failed)) => self.replace_lost(),
+            Err(panic) => {
+                self.replace_lost();
+                panic
+            }
+        };
+        // A second panic would abort instead of reporting the first.
+        if !thread::panicking() {
+            resume_unwind(panic);
         }
-        true
+        false
+    }
+
+    /// A panic took the sound state along. Put another in its place, for a
+    /// machine that only waits to be reset, and return the worker's panic.
+    #[cold]
+    fn replace_lost(&mut self) -> Box<dyn Any + Send> {
+        let worker = self.worker.take();
+        *self = Self::default();
+        match worker.map(|mut worker| worker.close()) {
+            Some(Err(panic)) => panic,
+            _ => Box::new("sound worker stopped"),
+        }
+    }
+
+    /// Panic as the worker did.
+    #[cold]
+    fn pass_on(&mut self) -> ! {
+        resume_unwind(self.replace_lost())
     }
 
     /// Leave nothing running. Keep a job that got past now.
@@ -542,8 +578,8 @@ impl Deferred {
     /// Finish every elapsed tick before the caller observes sound state.
     #[inline]
     pub(crate) fn settle(&mut self) -> &mut Sound {
-        if self.sound.is_none() || !self.pending.is_empty() {
-            self.catch_up().expect("sound worker");
+        if (self.sound.is_none() || !self.pending.is_empty()) && self.catch_up().is_err() {
+            self.pass_on();
         }
         let sound = self.sound.as_mut().expect("settled sound");
         sound.phase = self.phase;
@@ -562,6 +598,10 @@ impl Deferred {
                     return line;
                 }
                 if !worker.shared.running.load(Ordering::Acquire) {
+                    // It may have got there and stopped since the look above.
+                    if let Some(line) = worker.shared.line(ahead.elapsed) {
+                        return line;
+                    }
                     // Not started, or stopped short.
                     break;
                 }
@@ -669,13 +709,15 @@ impl Deferred {
     fn hand_off(&mut self) {
         if self.sound.is_none() {
             let worker = self.worker.as_ref().expect("sound worker");
-            let Some(mut job) = worker.reclaim().expect("sound worker") else {
-                return;
+            let mut job = match worker.reclaim() {
+                Ok(Some(job)) => job,
+                Ok(None) => return,
+                Err(Failed) => self.pass_on(),
             };
             if !job.inputs.is_empty() {
                 // Not started yet. Grow the job instead of waiting for it.
                 job.inputs.append(&mut self.pending);
-                worker.submit(job, 0);
+                self.worker.as_ref().expect("sound worker").submit(job, 0);
                 return;
             }
             self.accept(job);
@@ -734,6 +776,25 @@ fn pause(polls: &mut usize) {
         std::hint::spin_loop();
     } else {
         thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+impl Deferred {
+    /// Begin a field and have the worker panic during it.
+    pub(crate) fn break_worker(&mut self) {
+        self.begin_field(1000 * SAMPLE_CLOCKS);
+        self.settle().wave = super::Wave::new(0);
+        // CD audio is left to the worker.
+        for _ in 0..BATCH {
+            self.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
+        }
+        // Otherwise the CPU thread might take the job back and panic itself.
+        if let Some(thread) = self.worker.as_ref().and_then(|w| w.thread.as_ref()) {
+            while !thread.is_finished() {
+                thread::yield_now();
+            }
+        }
     }
 }
 
@@ -1075,7 +1136,7 @@ mod tests {
             for _ in 0..ticks {
                 direct.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
             }
-            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let unwound = catch_unwind(AssertUnwindSafe(|| {
                 let field = Leave(&mut lagging);
                 field.0.begin_field(1000 * SAMPLE_CLOCKS);
                 for _ in 0..ticks {
@@ -1092,16 +1153,14 @@ mod tests {
     #[cfg(not(feature = "profile"))]
     fn a_panic_on_the_worker_surfaces_when_the_field_ends() {
         let mut lagging = Deferred::default();
-        lagging.begin_field(1000 * SAMPLE_CLOCKS);
-        lagging.settle().wave = super::super::Wave::new(0);
-        // CD audio is left to the worker.
-        for _ in 0..BATCH {
-            lagging.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
-        }
-        let end = std::panic::AssertUnwindSafe(|| lagging.end_field());
-        assert!(std::panic::catch_unwind(end).is_err());
-        // While unwinding, that would abort.
-        assert!(lagging.sound.is_none());
+        lagging.break_worker();
+        let end = AssertUnwindSafe(|| lagging.end_field());
+        let panic = catch_unwind(end).unwrap_err();
+        let message = panic.downcast_ref::<&str>().unwrap();
+        assert!(message.contains("wave RAM"), "{message}");
+        // The machine is unusable, but asking it for anything does not panic.
+        assert!(lagging.end_field());
+        assert_eq!(lagging.clone().drain_audio().count(), 0);
     }
 
     #[test]
@@ -1115,6 +1174,41 @@ mod tests {
             let slot = lagging.worker.as_ref().map(|w| Arc::downgrade(&w.shared));
             drop(lagging);
             assert!(slot.is_none_or(|slot| slot.upgrade().is_none()));
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "profile"))]
+    fn a_panic_on_the_worker_surfaces_at_the_next_access() {
+        let mut lagging = Deferred::default();
+        lagging.break_worker();
+        let access = AssertUnwindSafe(|| lagging.settle().irq());
+        let panic = catch_unwind(access).unwrap_err();
+        assert!(panic.is::<&str>());
+        assert!(lagging.end_field());
+    }
+
+    #[test]
+    #[cfg(not(feature = "profile"))]
+    fn a_panic_on_the_cpu_thread_ends_the_idle_worker() {
+        for mid_field in [false, true] {
+            let mut lagging = Deferred::default();
+            lagging.begin_field(1000 * SAMPLE_CLOCKS);
+            for _ in 0..BATCH {
+                lagging.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
+            }
+            lagging.settle().wave = super::super::Wave::new(0);
+            assert!(lagging.worker.is_some());
+            // Too little to hand over.
+            lagging.advance_scheduled(SAMPLE_CLOCKS, true, || [3; 2]);
+            if mid_field {
+                // As when a job that was taken back panics.
+                lagging.sound = None;
+            }
+            let end = AssertUnwindSafe(|| lagging.end_field());
+            assert!(catch_unwind(end).is_err());
+            assert!(lagging.worker.is_none());
+            assert!(lagging.end_field());
         }
     }
 

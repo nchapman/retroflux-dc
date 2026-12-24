@@ -35,7 +35,7 @@ features and `verify_block_crc`. It is not a port of bundled libchdr.
 - `Clone` checkpoints the packet and PIO cursor, read-ahead, DMA registers
   and remaining cycles, INTRQ, sense, mode, spin-up and CD-DA transport. Clone
   RAM and the board clock with the drive. Clones share read-only file handles
-  and a synchronized one-hunk cache, not guest-visible cursors. Keep files
+  and a synchronized hunk cache that reads eight ahead during a field, not guest-visible cursors. Keep files
   immutable while mounted. This is not a portable byte save-state format.
 - `disc_type()` returns Flycast type codes. `tracks()` exposes numbered tracks
   with inclusive `start_fad`, `end_fad`, `ctrl`, `sector_size` and `is_data()`.

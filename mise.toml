@@ -49,7 +49,12 @@ run = "sh tools/lab.sh --local retroflux.local.toml verify"
 
 [tasks.test]
 depends = ["lock"]
-run = "cargo test --locked --workspace --all-features"
+# Work counters keep the block interpreter and the sound worker out, so test
+# without them what ships as well.
+run = [
+  "cargo test --locked --workspace --all-features",
+  "cargo test --locked --workspace",
+]
 
 [tasks.audit]
 depends = ["lock"]

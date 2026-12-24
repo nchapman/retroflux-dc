@@ -149,6 +149,16 @@ impl Drive {
         }
         *self = fresh;
     }
+    pub(crate) fn begin_field(&self) {
+        if let Some(disc) = &self.disc {
+            disc.begin_field();
+        }
+    }
+    pub(crate) fn end_field(&self) {
+        if let Some(disc) = &self.disc {
+            disc.end_field();
+        }
+    }
     fn media(&self) -> Option<&Disc> {
         self.disc.as_deref().filter(|_| self.spin_up == 0)
     }
