@@ -1,0 +1,263 @@
+//! Decoded instructions against `Cpu::execute`, one at a time.
+use super::*;
+
+const DATA: u32 = 0x8c02_0000;
+const PC: u32 = 0x8c01_0000;
+const AT: usize = ARENA_START;
+
+fn generator() -> impl FnMut() -> u32 {
+    let mut seed = 1u64;
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u32
+    }
+}
+
+/// Mostly small numbers and addresses in `DATA`, not all of them aligned.
+fn operand(random: &mut impl FnMut() -> u32) -> u32 {
+    match random() % 16 {
+        0 => random(),
+        1..=5 => random() % 64,
+        6 => DATA + random() % 512,
+        _ => DATA + 256 + random() % 32 * 8,
+    }
+}
+
+/// Numbers near every edge: zeros, denormals, the limits of the format, NaN,
+/// and few enough significant bits that sums and quotients can be exact.
+fn float(random: &mut impl FnMut() -> u32) -> u32 {
+    let sign = random() & 1 << 31;
+    let fraction = match random() % 4 {
+        0 => 0,
+        1 => 0x7f_ffff,
+        2 => random() & 0x70_0000,
+        _ => random() & 0x7f_ffff,
+    };
+    let exponent = match random() % 16 {
+        0 => 0,
+        1 => 255,
+        2 => random() % 4,
+        3 => 251 + random() % 4,
+        4 => random() & 255,
+        5 => 64 + random() % 3,
+        _ => 115 + random() % 24,
+    };
+    sign | exponent << 23 | fraction
+}
+
+fn state(random: &mut impl FnMut() -> u32, fpscr: u32) -> Cpu {
+    let mut cpu = Cpu {
+        pc: PC,
+        r: std::array::from_fn(|_| operand(random)),
+        bank: std::array::from_fn(|_| random()),
+        fr: std::array::from_fn(|_| float(random)),
+        xf: std::array::from_fn(|_| float(random)),
+        pr: random(),
+        mach: random(),
+        macl: random(),
+        fpul: random(),
+        gbr: DATA + 256 + random() % 8 * 4,
+        vbr: random(),
+        ssr: random(),
+        spc: random(),
+        sgr: random(),
+        dbr: random(),
+        fpscr,
+        ..Cpu::default()
+    };
+    cpu.set_sr(0x4000_0000 | random() & 0x303);
+    cpu
+}
+
+fn arena() -> Box<Arena> {
+    vec![LINK; ARENA_CAP].try_into().ok().unwrap()
+}
+
+struct Pair {
+    arena: Box<Arena>,
+    decoded: Board,
+    executed: Board,
+}
+
+impl Pair {
+    fn new() -> Self {
+        let mut boards = [Board::default(), Board::default()];
+        for board in &mut boards {
+            board.refresh_direct_ram();
+            for i in 0..256 {
+                let word = (i * 0x0101_0101u32).rotate_left(i % 31) ^ 0x3f80_0000;
+                board.write32(DATA + 4 * i, word).unwrap();
+            }
+        }
+        let [decoded, executed] = boards;
+        Self {
+            arena: arena(),
+            decoded,
+            executed,
+        }
+    }
+
+    /// Run `op` both ways. Returns whether it completed.
+    fn check(&mut self, op: u16, cpu: &Cpu) -> bool {
+        let mut mode = Mode::new(cpu.fpscr & FPSCR_KEY_MASK);
+        let Some(decoded) = decode(&mut self.decoded, op, PC, 7, &mut mode) else {
+            assert!(!timing::defined(op), "{op:04x} is left out");
+            return false;
+        };
+        self.arena[AT] = decoded.unwrap_or(LINK);
+        self.arena[AT + 1] = LINK;
+        let mut fast = cpu.clone();
+        fast.scratch_epoch = self.decoded.global_code_epoch();
+        let left = next(&mut fast, &mut self.decoded, &self.arena, AT, 100);
+        // Handlers run with the PC of their block, `execute` past the fetch.
+        let mut slow = cpu.clone();
+        slow.pc = PC + 2;
+        let result = slow.execute(&mut self.executed, op);
+        slow.pc = PC;
+        let fault = fast.fault.take().map(|(fault, aux, ..)| (fault, aux));
+        (fast.scratch_epoch, slow.scratch_epoch) = (0, 0);
+        let about = || format!("{op:04x} with FPSCR {:x}: {cpu:x?}", cpu.fpscr);
+        match result {
+            Ok(_) => assert_eq!((left, fault), (100, None), "{}", about()),
+            Err(f) => assert_eq!(
+                (left, fault),
+                (FAULT_SENTINEL, Some((Some(f), 7))),
+                "{}",
+                about()
+            ),
+        }
+        assert_eq!(fast, slow, "{}", about());
+        assert_eq!(mode.pairs, fast.fpscr & SZ != 0, "{op:04x}");
+        result.is_ok()
+    }
+
+    fn assert_same_memory(&self) {
+        assert!(self.decoded.ram() == self.executed.ram());
+    }
+}
+
+fn modes() -> impl Iterator<Item = u32> {
+    // Rounding, then DN, PR and SZ.
+    (0..32).map(|bits| (bits & 3) | (bits >> 2) << 18)
+}
+
+#[test]
+fn every_instruction_does_in_a_block_what_it_does_alone() {
+    let mut random = generator();
+    let mut pair = Pair::new();
+    let mut completed = 0;
+    for op in (0..=u16::MAX).filter(|&op| !is_exit(op)) {
+        // LDTLB would replace a translation in one board's TLB only once.
+        if op == 0x0038 {
+            continue;
+        }
+        for _ in 0..4 {
+            let fpscr = modes().nth(random() as usize % 32).unwrap();
+            let cpu = state(&mut random, fpscr);
+            completed += u32::from(pair.check(op, &cpu));
+        }
+    }
+    assert!(completed > 150_000, "{completed}");
+    pair.assert_same_memory();
+}
+
+#[test]
+fn arithmetic_matches_in_every_mode_and_at_every_edge() {
+    let mut random = generator();
+    let mut pair = Pair::new();
+    let operations: Vec<u16> = (0xf000..=0xffffu16)
+        .filter(|op| Cpu::fpu_name(*op).is_some() && !matches!(op & 15, 6..=12))
+        .collect();
+    for fpscr in modes() {
+        for &op in &operations {
+            // Matrices are often mostly zeros, and seldom all ordinary here.
+            for sparse in [false, false, true] {
+                let mut cpu = state(&mut random, fpscr);
+                if sparse {
+                    for v in cpu.xf.iter_mut().chain(&mut cpu.fr) {
+                        *v =
+                            [0, 0x3f80_0000, *v & 0xbfff_ffff | 0x3000_0000][random() as usize % 3];
+                    }
+                }
+                pair.check(op, &cpu);
+            }
+        }
+    }
+}
+
+#[test]
+fn branches_know_what_their_slots_may_change() {
+    let mut random = generator();
+    let mut board = Board::default();
+    board.refresh_direct_ram();
+    for op in (0..=u16::MAX).filter(|&op| !is_exit(op) && op != 0x0038) {
+        let writes = Writes::of(op);
+        for _ in 0..4 {
+            let before = state(&mut random, 0);
+            let mut after = before.clone();
+            if after.execute(&mut board, op).is_err() {
+                continue;
+            }
+            assert!(writes.t || (before.sr ^ after.sr) & 1 == 0, "{op:04x}: T");
+            assert!(writes.pr || before.pr == after.pr, "{op:04x}: PR");
+            for n in 0..16 {
+                let claimed = writes.registers >> n & 1 != 0;
+                assert!(claimed || before.r[n] == after.r[n], "{op:04x}: R{n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shortcuts_past_denormal_numbers_hold_at_their_limits() {
+    // Both sides of 2^-126, 2^-101, 2^-100, 1, 2^25 and 2^26, with zero,
+    // the smallest denormals and the largest numbers.
+    let mut edges = vec![0, 1, 2, 3, 0x40_0000, 0x7f7f_ffff, 0x7f80_0000, 0x7fc0_0000];
+    for power in [1, 26, 27, 127, 152, 153] {
+        let bits = power << 23;
+        edges.extend([bits - 1, bits, bits + 1]);
+    }
+    let edges: Vec<u32> = edges.iter().flat_map(|&v| [v, v | 1 << 31]).collect();
+    let mut random = generator();
+    let mut pair = Pair::new();
+    for dn in [0, 1 << 18] {
+        for chop in [0, 1] {
+            let mut cpu = state(&mut random, dn | chop);
+            for (i, &a) in edges.iter().enumerate() {
+                for &b in &edges {
+                    (cpu.fr[1], cpu.fr[2]) = (a, b);
+                    // FADD, FSUB, FMUL, FDIV, FCMP/EQ and FCMP/GT.
+                    for op in [0xf120, 0xf121, 0xf122, 0xf123, 0xf124, 0xf125] {
+                        pair.check(op, &cpu);
+                    }
+                    for shift in [0, 5, 19] {
+                        cpu.fr[0] = edges[(i + shift) % edges.len()];
+                        pair.check(0xf12e, &cpu);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn folded_exit_tracks_the_slot_and_the_first_non_branch_across_ram_mirrors() {
+    let mut board = Board::default();
+    let pc = 0x8c01_0000;
+    let alias = 0xad01_0000;
+    // BRA at +2 targets +10; its delay slot occupies a different longword.
+    board.write16(alias + 2, 0xa002).unwrap();
+    board.write16(alias + 4, 9).unwrap();
+    for changed in [4, 10] {
+        let (_, _, folded) = fold_trampoline(&mut board, &mut Timing::default(), pc, pc + 2, true);
+        assert!(folded);
+        let epoch = board.global_code_epoch();
+        board.write16(alias + 16, 1).unwrap();
+        assert_eq!(board.global_code_epoch(), epoch);
+        board.write16(alias + changed, 0xe001).unwrap();
+        assert_ne!(board.global_code_epoch(), epoch);
+        board.write16(alias + changed, 9).unwrap();
+    }
+}

@@ -646,3 +646,178 @@ fn turning_translation_on_drops_blocks_decoded_without_it() {
     board.write32(0xff00_0010, 1).unwrap();
     assert_eq!(run(&mut board), 0);
 }
+
+/// Every slice length, and a few that differ from one to the next.
+fn assert_lockstep_at_all_deadlines(cpu: &Cpu, board: &Board, interrupt_every: usize) {
+    let mut blocks = BlockCache::default();
+    for budget in 1..60 {
+        assert_lockstep(&mut blocks, cpu, board, &[budget], interrupt_every);
+    }
+    assert_lockstep(
+        &mut blocks,
+        cpu,
+        board,
+        &[448, 3, 91, 1, 17],
+        interrupt_every,
+    );
+}
+
+/// Return from the interrupts `assert_lockstep` raises.
+fn return_from_interrupts(board: &mut Board, vbr: u32) {
+    for (i, word) in [0x7a01, 0x002b, 0x7b01].into_iter().enumerate() {
+        board.write16(vbr + 0x600 + 2 * i as u32, word).unwrap();
+    }
+}
+
+#[test]
+fn blocks_link_across_a_change_of_transfer_size() {
+    // FSCHG; FMOV.D @R8,DR0; FMOV.D DR0,@-R9; BRA +0; FSCHG in the slot,
+    // then FMOV.S @R8,FR1; FSCHG; BF back to code decoded in the other size.
+    let words = [
+        0xf3fd, 0xf088, 0xf90b, 0xa000, 0xf3fd, 0xf188, 0xf91a, 0x7908, 0xf3fd, 0x8bf5, 0xaff4, 9,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.r[8] = START + 0x2_0000;
+    cpu.r[9] = START + 0x2_0040;
+    board.write32(cpu.r[8], 0x3f80_0000).unwrap();
+    board.write32(cpu.r[8] + 4, 0x4000_0000).unwrap();
+    assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+    // The store faults halfway through the paired block.
+    cpu.r[9] += 4;
+    cpu.vbr = CODE + 0x1000;
+    board.write16(cpu.vbr + 0x100, 0xaffe).unwrap();
+    board.write16(cpu.vbr + 0x102, 0x7a01).unwrap();
+    assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+}
+
+#[test]
+fn slots_that_change_what_their_branch_reads_do_so_after_it() {
+    // JSR @R1 with MOV R2,R1, RTS with LDS R3,PR, BT/S with TST and
+    // BRAF R4 with ADD #1,R4.
+    let words = [
+        0x410b, 0x6123, 0x7701, 0x2008, 0x8d01, 0x2558, 0x7801, 0x0423, 0x7402, 0x7901, 0x61e3,
+        0x64d3, 0xaff2, 0x7101,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    let callee = CODE + 0x100;
+    for (i, word) in [0x4f22, 0x4f26, 0x000b, 0x432a].into_iter().enumerate() {
+        board.write16(callee + 2 * i as u32, word).unwrap();
+    }
+    (cpu.r[1], cpu.r[14], cpu.r[2]) = (callee, callee - 1, 5);
+    (cpu.r[3], cpu.r[15], cpu.r[5]) = (0xdead_0000, START + 0x2_0080, 1);
+    assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+}
+
+#[test]
+fn blocks_continue_past_writes_to_the_status_register() {
+    // STC SR,R0; MOV R0,R1; OR #F0,R0; LDC R0,SR; ADD #1,R2; LDC R1,SR;
+    // LDC.L @R8+,SR; ADD #-4,R8; ADD #1,R3; BRA back; NOP
+    let words = [
+        0x0002, 0x6103, 0xcbf0, 0x400e, 0x7201, 0x410e, 0x4807, 0x78fc, 0x7301, 0xaff5, 9,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.vbr = CODE + 0x1000;
+    cpu.r[8] = START + 0x2_0000;
+    return_from_interrupts(&mut board, cpu.vbr);
+    // Loaded alternately: register banks swapped, then not.
+    for sr in [0x4000_0000, 0x6000_0001] {
+        board.write32(cpu.r[8], sr).unwrap();
+        assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+        assert_lockstep_at_all_deadlines(&cpu, &board, 3);
+    }
+    // Then the FPU is off, and then so is privilege.
+    for sr in [0x4000_8000, 0] {
+        board.write32(cpu.r[8], sr).unwrap();
+        board.write16(cpu.vbr + 0x100, 0x7c01).unwrap();
+        board.write16(cpu.vbr + 0x102, 0x002b).unwrap();
+        board.write16(cpu.vbr + 0x104, 9).unwrap();
+        assert_lockstep(&mut BlockCache::default(), &cpu, &board, &[40, 7], 0);
+    }
+}
+
+#[test]
+fn unmasking_a_pending_interrupt_enters_it_at_once() {
+    // LDC R1,SR between additions, with a timer interrupt waiting.
+    let (mut cpu, mut board) = program_at(CODE, &[0x7901, 0x410e, 0x7901, 0xaffc, 9]);
+    cpu.vbr = CODE + 0x1000;
+    cpu.set_sr(0x4000_00f0);
+    cpu.r[1] = 0x4000_0000;
+    return_from_interrupts(&mut board, cpu.vbr);
+    const TMU: u32 = 0xffd8_0000;
+    board.write16(0xffd0_0004, 0x8000).unwrap();
+    board.write32(TMU + 12, 0).unwrap();
+    board.write16(TMU + 16, 32).unwrap();
+    board.write8(TMU + 4, 1).unwrap();
+    board.advance(16);
+    assert!(board.interrupt().is_some());
+    let mut blocks = BlockCache::default();
+    let (mut entered, mut other) = (cpu.clone(), board.clone());
+    other.refresh_direct_ram();
+    blocks.run(&mut entered, &mut other, 12).unwrap();
+    assert_eq!((entered.r[9], entered.spc), (1, CODE + 4));
+    assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+}
+
+#[test]
+fn blocks_continue_in_the_mode_a_status_load_selects() {
+    // LDS R1,FPSCR; FMUL FR2,FR3; LDS.L @R8+,FPSCR; ADD #-4,R8; FADD FR3,FR4;
+    // FMOV @R8,FR6; BRA back; NOP
+    let words = [0x416a, 0xf322, 0x4866, 0x78fc, 0xf430, 0xf688, 0xaff8, 9];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.r[8] = START + 0x2_0000;
+    (cpu.fr[2], cpu.fr[3], cpu.fr[4]) = (0x3f80_0001, 0x3f80_0001, 0x3f80_0000);
+    for (first, second) in [(0, 1), (1 << 19, 1 << 20), (1 << 21, 0x4_0001)] {
+        cpu.r[1] = first;
+        board.write32(cpu.r[8], second).unwrap();
+        assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+    }
+}
+
+#[test]
+fn a_constant_that_keeps_changing_is_read_again_but_drops_no_more_code() {
+    // MOV.L of the longwords at +12 and +16; ADD R2,R1; BRA self; NOP
+    let words = [0xd102, 0xd203, 0x312c, 0xaffe, 9, 9, 1, 0, 2, 0];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    board.refresh_direct_ram();
+    let mut blocks = BlockCache::default();
+    let mut run = |board: &mut _| r1_after(Some(&mut blocks), (&mut cpu, board), CODE, 8);
+    assert_eq!(run(&mut board), 3);
+    let before = board.global_code_epoch();
+    board.write32(CODE + 12, 5).unwrap();
+    let after = board.global_code_epoch();
+    assert_ne!(after, before);
+    assert_eq!(run(&mut board), 7);
+    board.write32(CODE + 12, 6).unwrap();
+    assert_eq!(board.global_code_epoch(), after);
+    assert_eq!(run(&mut board), 8);
+    // The other constant has not changed before.
+    board.write32((CODE + 16) | 0x2000_0000, 3).unwrap();
+    assert_eq!(run(&mut board), 9);
+}
+
+#[test]
+fn a_slot_that_replaces_the_branch_its_own_branch_leads_to_is_seen() {
+    // The first word goes to +8, which holds BRA to +16 until the slot
+    // stores ADD #1,R4 there. The fallthrough at +4 is a trampoline too.
+    // TAS.B in the slot also changes T, after the branch has read it.
+    for branch in [0xa002, 0xb002, 0x8d02, 0x8f02] {
+        for (slot, replacement) in [(0x2121, 0x7401), (0x411b, 0)] {
+            for t in [0, 1] {
+                let mut words = [9; 24];
+                (words[0], words[1]) = (branch, slot);
+                (words[2], words[4]) = (0xa004, 0xa002);
+                (words[8], words[9]) = (0x7301, 0xaffe);
+                for replaced in [4, 8] {
+                    let (mut cpu, board) = program_at(CODE, &words);
+                    cpu.r[1] = CODE + replaced;
+                    cpu.r[2] = replacement;
+                    cpu.sr = cpu.sr & !1 | t;
+                    let mut blocks = BlockCache::default();
+                    for budget in 1..12 {
+                        assert_lockstep(&mut blocks, &cpu, &board, &[budget], 0);
+                    }
+                }
+            }
+        }
+    }
+}

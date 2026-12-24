@@ -4,6 +4,7 @@
 //! sh4_opcode_list.cpp,fsca-table.h}. No separate file notices.
 
 use super::{Bus, Cpu, Fault};
+use std::sync::LazyLock;
 
 #[cfg(test)]
 mod tests;
@@ -161,7 +162,12 @@ impl Cpu {
                 Ok(())
             }
             Ftrv("1111 n:r2 01 1111 1101") => self.ftrv(4 * n),
-            Fsca("1111 n:r3 0 1111 1101") => self.fsca(2 * n),
+            Fsca("1111 n:r3 0 1111 1101") => {
+                if !double {
+                    self.fsca(2 * n);
+                }
+                Ok(())
+            }
             Fschg("1111 0011 1111 1101") => {
                 self.set_fpscr(self.fpscr ^ SZ);
                 Ok(())
@@ -337,13 +343,11 @@ impl Cpu {
         Ok(())
     }
 
-    fn fsca(&mut self, n: usize) -> Result<(), Fault> {
-        if self.fpscr & PR == 0 {
-            let phase = self.fpul as u16;
-            self.fr[n] = sine(phase);
-            self.fr[n + 1] = sine(phase.wrapping_add(0x4000));
-        }
-        Ok(())
+    /// In single precision only. `n` is even.
+    pub(super) fn fsca(&mut self, n: usize) {
+        let phase = self.fpul as u16;
+        self.fr[n] = sine(phase);
+        self.fr[n + 1] = sine(phase.wrapping_add(0x4000));
     }
 
     fn dot(&self, n: usize, rhs: &[u32], stride: usize) -> u32 {
@@ -429,12 +433,20 @@ fn product_cmp(a: f64, b: f64, c: f64) -> std::cmp::Ordering {
 // (A = -7, H = 0, P = +8), indexed by the unsigned half-turn phase.
 // To regenerate byte i: b'H' + 2^26 * f32::from_bits(rom[i]) -
 // round(2^26 * sin(i * pi / 32768)), using f64 for the scaled values.
+static HALF_WAVE: LazyLock<Box<[u32; 0x8000]>> = LazyLock::new(|| {
+    let sample = |(index, residual): (usize, &u8)| {
+        let radians = index as f64 * (std::f64::consts::PI / 32768.);
+        let correction = i32::from(*residual) - i32::from(b'H');
+        let units = (radians.sin() * 67_108_864.).round() as i32 + correction;
+        (units as f32 / 67_108_864.).to_bits()
+    };
+    let residuals = SINE_RESIDUALS.as_bytes().iter();
+    let samples: Box<[u32]> = residuals.enumerate().map(sample).collect();
+    samples.try_into().expect("one residual for each phase")
+});
+
 fn sine(phase: u16) -> u32 {
-    let index = usize::from(phase & 0x7fff);
-    let radians = index as f64 * (std::f64::consts::PI / 32768.);
-    let correction = i32::from(SINE_RESIDUALS.as_bytes()[index]) - i32::from(b'H');
-    let units = (radians.sin() * 67_108_864.).round() as i32 + correction;
-    (units as f32 / 67_108_864.).to_bits() | (u32::from(phase & 0x8000) << 16)
+    HALF_WAVE[usize::from(phase & 0x7fff)] | (u32::from(phase & 0x8000) << 16)
 }
 
 const SINE_RESIDUALS: &str = concat!(

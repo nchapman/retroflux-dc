@@ -26,7 +26,9 @@ pub struct Dreamcast {
         allow(dead_code, reason = "profile builds step via step_decoded")
     )]
     blocks: crate::sh4::BlockCache,
-    poll_cooldown: u8,
+    // Checks for an idle loop to pass over, and how many in a row found none.
+    poll_wait: u8,
+    poll_misses: u8,
     /// A panic interrupted execution, so devices may be half way through
     /// something. Only a reset is safe.
     failed: bool,
@@ -82,7 +84,8 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
-            poll_cooldown: 0,
+            poll_wait: 0,
+            poll_misses: 0,
             failed: false,
         }
     }
@@ -113,7 +116,8 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
-            poll_cooldown: 0,
+            poll_wait: 0,
+            poll_misses: 0,
             failed: false,
         })
     }
@@ -250,11 +254,7 @@ impl Dreamcast {
                 self.board
                     .clock_bios(SLICE as u32)
                     .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
-                let pc_before_irq = self.cpu.pc;
                 self.cpu.poll_interrupt(&mut self.board);
-                if self.cpu.pc != pc_before_irq || self.board.drive_dma_active() {
-                    self.poll_cooldown = 0;
-                }
                 let deadline = self.next_slice;
                 self.next_slice = self
                     .next_slice
@@ -273,14 +273,18 @@ impl Dreamcast {
                     .min(self.requested)
                     .saturating_sub(self.ticks);
                 if left >= SLICE / 2 {
-                    if self.poll_cooldown > 0 {
-                        self.poll_cooldown -= 1;
+                    // Try less often while the CPU has work to do.
+                    if self.poll_wait > 0 {
+                        self.poll_wait -= 1;
                     } else {
                         let skipped = self.board.fold_poll(&mut self.cpu, left);
                         self.ticks += skipped;
-                        if skipped == 0 {
-                            self.poll_cooldown = 1;
-                        }
+                        self.poll_misses = if skipped == 0 {
+                            (self.poll_misses + 1).min(4)
+                        } else {
+                            0
+                        };
+                        self.poll_wait = (1 << self.poll_misses) - 1;
                     }
                 }
             }
