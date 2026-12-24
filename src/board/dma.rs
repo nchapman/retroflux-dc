@@ -89,6 +89,10 @@ impl Board {
         }
     }
     pub(super) fn write_system(&mut self, addr: u32, value: u32) {
+        if matches!(addr, 0x6914 | 0x6924 | 0x6934) && value & 2 != 0 {
+            // An RTE in this slice can already deliver a pending line.
+            self.update_sound_irq();
+        }
         let h = &mut self.holly;
         let data = match addr {
             0x6800 => 0x1000_0000 | (value & 0x03ff_ffe0),

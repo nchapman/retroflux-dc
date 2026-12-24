@@ -82,6 +82,9 @@ impl Holly {
     pub(super) fn raise(&mut self, bits: u32) {
         self.set(0x6900, self.reg(0x6900) | bits);
     }
+    pub(super) fn sound_irq_enabled(&self) -> bool {
+        (self.reg(0x6914) | self.reg(0x6924) | self.reg(0x6934)) & 2 != 0
+    }
     pub(super) fn interrupt(&self) -> Option<(u8, u32)> {
         let normal = self.reg(0x6900);
         let external = self.reg(0x6904);

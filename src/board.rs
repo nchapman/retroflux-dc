@@ -37,7 +37,7 @@ pub(crate) struct Board {
     flash: Flash,
     ram: Box<[u8]>,
     vram: Box<[u8]>,
-    pub(crate) sound: crate::sound::Sound,
+    pub(crate) sound: crate::sound::Deferred,
     cdda: [i16; 1176],
     cdda_pos: usize,
     queues: [u8; 64],
@@ -75,7 +75,7 @@ impl Board {
             flash: Flash::default(),
             ram: vec![0; 16 * MIB].into_boxed_slice(),
             vram: vec![0; 8 * MIB].into_boxed_slice(),
-            sound: crate::sound::Sound::default(),
+            sound: crate::sound::Deferred::default(),
             cdda: [0; 1176],
             cdda_pos: 1176,
             queues: [0; 64],
@@ -99,10 +99,39 @@ impl Board {
         &self.vram
     }
 
-    fn update_sound_irq(&mut self) {
+    /// ISTEXT carries the sound line as of the last slice. Leave it stale
+    /// while no mask can deliver it; every register read refreshes it first.
+    fn sample_sound_irq(&mut self) {
+        if self.holly.sound_irq_enabled() {
+            self.update_sound_irq();
+        }
+    }
+
+    pub(crate) fn begin_field(&mut self) {
+        self.pvr.begin_field();
+        self.sound.begin_field();
+    }
+
+    pub(crate) fn end_field(&mut self) {
+        // Join the sound worker even if the renderer reports a panic.
+        struct Sound<'a>(&'a mut Board);
+        impl Drop for Sound<'_> {
+            fn drop(&mut self) {
+                self.0.sound.end_field();
+                if !std::thread::panicking() {
+                    self.0.update_sound_irq();
+                }
+            }
+        }
+        Sound(self).0.pvr.end_field();
+    }
+
+    pub(super) fn update_sound_irq(&mut self) {
         let external = self.holly.reg(0x6904) & !2;
-        self.holly
-            .set(0x6904, external | (u32::from(self.sound.irq()) << 1));
+        self.holly.set(
+            0x6904,
+            external | (u32::from(self.sound.settle().irq()) << 1),
+        );
     }
 
     fn update_drive_irq(&mut self) {
@@ -145,7 +174,7 @@ impl Board {
             self.cdda_pos += 2;
             [self.cdda[i], self.cdda[i + 1]]
         });
-        self.update_sound_irq();
+        self.sample_sound_irq();
         self.chip.advance(cycles);
         self.maple.advance_motor(cycles);
         self.advance_maple(cycles);
@@ -193,14 +222,20 @@ impl Board {
                     self.update_drive_irq();
                     data
                 }
-                0x5f6800..=0x5f7cff => self.holly.read(addr & 0xffff),
+                0x5f6800..=0x5f7cff => {
+                    // ISTNRM summarizes ISTEXT in bit 30.
+                    if matches!(addr & 0xffff, 0x6900 | 0x6904) {
+                        self.update_sound_irq();
+                    }
+                    self.holly.read(addr & 0xffff)
+                }
                 0x5f8000..=0x5f9fff if size == 4 => self.pvr.read(addr),
                 // The offline US modem exposes one ID byte per 32-bit slot:
                 // country, then Rockwell 33.6k. Register accesses start at +0x400.
                 0x600000..=0x6003ff => [2, 0x10][(off >> 2) & 1],
-                0x700000..=0x707fff => self.sound.read(addr, size),
+                0x700000..=0x707fff => self.sound.settle().read(addr, size),
                 0x710000..=0x71000b => self.holly.read_rtc(addr & 15),
-                0x800000..=0xffffff => get(&self.sound.wave, off & 0x1f_ffff, size),
+                0x800000..=0xffffff => get(&self.sound.settle().wave, off & 0x1f_ffff, size),
                 _ => 0,
             },
             0x7c..=0x7f if self.mmu.ocr_enabled() => {
@@ -246,11 +281,13 @@ impl Board {
                 0x5f6800..=0x5f7cff => self.write_system(addr & 0xffff, value),
                 0x5f8000..=0x5f9fff if size == 4 => self.pvr.write(addr, value, &mut self.vram),
                 0x700000..=0x707fff => {
-                    self.sound.write(addr, size, value);
+                    self.sound.settle().write(addr, size, value);
                     self.update_sound_irq();
                 }
                 0x710000..=0x71000b => self.holly.write_rtc(addr & 15, value),
-                0x800000..=0xffffff => put(&mut self.sound.wave, off & 0x1f_ffff, size, value),
+                0x800000..=0xffffff => {
+                    put(&mut self.sound.settle().wave, off & 0x1f_ffff, size, value)
+                }
                 _ => (),
             },
             0x7c..=0x7f if self.mmu.ocr_enabled() => {

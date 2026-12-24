@@ -131,15 +131,15 @@ impl Dreamcast {
     /// Reports CPU faults or a guest repeatedly restarting the video clock
     /// without completing a field within the audio staging window.
     pub fn run_field(&mut self) -> Result<bool, String> {
-        // No background render may outlive the public execution call,
+        // No background work may outlive the public execution call,
         // even on a guest fault or an unwinding host callback.
         struct Field<'a>(&'a mut Dreamcast);
         impl Drop for Field<'_> {
             fn drop(&mut self) {
-                self.0.board.pvr.end_field();
+                self.0.board.end_field();
             }
         }
-        self.board.pvr.begin_field();
+        self.board.begin_field();
         Field(self).0.run_budget(18_000_000, true)?;
         Ok(self.board.pvr.image().is_some())
     }
@@ -330,7 +330,7 @@ impl Dreamcast {
 
     /// Consume completed AICA samples in guest order, left then right.
     pub fn drain_audio(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
-        self.board.sound.drain_audio()
+        self.board.sound.settle().drain_audio()
     }
 
     /// Address of the next instruction.

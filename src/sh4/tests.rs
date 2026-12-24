@@ -65,6 +65,25 @@ fn decoding_past_a_slice_deadline_does_not_fetch_future_instruction_lines() {
     assert_eq!(board.fetch(future).unwrap(), 0xe022);
 }
 
+#[test]
+fn refilling_an_incoherent_instruction_line_executes_the_new_bytes() {
+    // ADD #1,R1; BRA back; NOP. Rewrite the ADD behind the valid line.
+    let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0xaffd, 0x0009]);
+    board.write32(0xff00_001c, 0x105).unwrap();
+    let mut blocks = BlockCache::default();
+    blocks.run(&mut cpu, &mut board, 1).unwrap();
+    cpu.pc = CODE;
+    cpu.timing = Timing::default();
+    board.write16(CODE | 0x2000_0000, 0x7110).unwrap();
+    let old = cpu.r[1];
+    blocks.run(&mut cpu, &mut board, 1).unwrap();
+    assert_eq!(cpu.r[1] - old, 1, "the cached line still holds ADD #1");
+    board.fetch(CODE + 0x2000).unwrap(); // evict it
+    (cpu.pc, cpu.r[1], cpu.timing) = (CODE, 0, Timing::default());
+    blocks.run(&mut cpu, &mut board, 1).unwrap();
+    assert_eq!(cpu.r[1], 0x10);
+}
+
 // Run both engines to the same sequence of deadlines, carrying overshoot as
 // the scheduler does. Interrupt entry can land on any of these boundaries.
 fn assert_lockstep(
