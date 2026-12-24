@@ -919,3 +919,40 @@ fn only_accesses_to_the_picture_wait_for_a_completed_render() {
         }
     }
 }
+
+#[test]
+fn operand_lines_are_forgotten_only_when_control_changes_how_they_are_found() {
+    let addr = 0x8c12_3460;
+    let mut cached = Board::default();
+    cached.write32(0xff00_001c, 5).unwrap();
+    cached.write32(addr, 0x1234_5678).unwrap();
+    assert_eq!(cached.try_read32(addr), Some(0x1234_5678));
+    let after = |register: u32, value: u32| {
+        let mut b = cached.clone();
+        // A clone starts without remembered lines.
+        b.refresh_fast_ocache();
+        b.read32(addr).unwrap();
+        assert_eq!(b.try_read32(addr), Some(0x1234_5678));
+        b.write32(register, value).unwrap();
+        let fast = b.try_read32(addr);
+        assert!(fast.is_none() || fast == b.read32(addr).ok());
+        fast.is_some()
+    };
+
+    // PTEH, both store queue targets, and an instruction cache invalidate.
+    for (register, value) in [(0, 0x400), (0x38, 0x10), (0x3c, 0x10), (0x1c, 0x805)] {
+        assert!(after(0xff00_0000 | register, value), "{register:02x}");
+    }
+    // Translation on, then CCR: off, write-through P1, invalidate, RAM mode
+    // and index mode.
+    for (register, value) in [
+        (0x10, 1),
+        (0x1c, 0),
+        (0x1c, 1),
+        (0x1c, 0xd),
+        (0x1c, 0x25),
+        (0x1c, 0x85),
+    ] {
+        assert!(!after(0xff00_0000 | register, value), "{value:02x}");
+    }
+}

@@ -113,10 +113,10 @@ fn array_index(addr: u32) -> usize {
     }
 }
 
-/// Recently used operand cache lines. Each entry pairs the line's virtual
-/// base with its index, so one comparison covers the address range, the tag
-/// and, as the base has no low bits, the access alignment.
-pub(super) struct Hits(Box<[u64; INSTRUCTIONS]>);
+/// Recently used operand cache lines, by line index. Each entry is the line's
+/// virtual base, so one comparison covers the address range, the tag and, as
+/// the base has no low bits, the access alignment.
+pub(super) struct Hits(Box<[u32; INSTRUCTIONS]>);
 
 impl Default for Hits {
     fn default() -> Self {
@@ -126,28 +126,22 @@ impl Default for Hits {
 
 impl Hits {
     // An access never compares equal to this: its offset bits are masked off.
-    const NONE: u64 = u32::MAX as u64;
+    const NONE: u32 = u32::MAX;
 
-    /// The line and offset of an aligned access of `size` bytes.
+    /// The offset in line `index` of an aligned access of `size` bytes.
     #[inline(always)]
-    pub(super) fn find(&self, addr: u32, size: u32) -> Option<(usize, usize)> {
-        let entry = self.0[(addr >> 5) as usize & (INSTRUCTIONS - 1)];
+    pub(super) fn find(&self, index: usize, addr: u32, size: u32) -> Option<usize> {
         let offset = addr & (32 - size);
-        (entry as u32 == addr - offset)
-            .then_some(((entry >> 32) as usize & (INSTRUCTIONS - 1), offset as usize))
+        (self.0[index & (INSTRUCTIONS - 1)] == addr - offset).then_some(offset as usize)
     }
 
     fn insert(&mut self, addr: u32, index: usize) {
-        self.0[(addr >> 5) as usize & (INSTRUCTIONS - 1)] =
-            u64::from(addr & !31) | (index as u64) << 32;
+        self.0[index & (INSTRUCTIONS - 1)] = addr & !31;
     }
 
-    /// Forget a line under either value of the address bit that index mode
-    /// replaces.
     fn remove(&mut self, index: usize) {
         if index < INSTRUCTIONS {
             self.0[index] = Self::NONE;
-            self.0[index ^ 256] = Self::NONE;
         }
     }
 }
@@ -160,6 +154,8 @@ pub(super) struct FetchLine {
     pub(crate) global_epoch: u32,
     pub(crate) icache_epoch: [u32; 256],
     pub(crate) fast_ocache: u8,
+    // Brings the address bit that picks the operand cache half to bit 8.
+    half_shift: u8,
     // Operand cache hits by virtual address, for plain mapped copy-back
     // accesses. `writes` holds only lines that are already dirty.
     pub(super) reads: Hits,
@@ -179,6 +175,7 @@ impl Default for FetchLine {
             global_epoch: 1,
             icache_epoch: [1; 256],
             fast_ocache: 0,
+            half_shift: 5,
             reads: Hits::default(),
             writes: Hits::default(),
             device_lines: true,
@@ -196,6 +193,11 @@ impl Clone for FetchLine {
 }
 
 impl FetchLine {
+    /// The operand line that `addr` maps to while `fast_ocache` is set.
+    #[inline(always)]
+    pub(super) fn operand_line(&self, addr: u32) -> usize {
+        (addr >> 5 & 255 | addr >> (self.half_shift & 31) & 256) as usize
+    }
     pub(super) fn clear_last(&mut self) {
         self.base = u32::MAX;
     }
@@ -293,6 +295,13 @@ impl Board {
         (tag & VALID != 0) && ((tag ^ phys) & TAG == 0)
     }
 
+    /// The control bits that decide how an operand access finds its line:
+    /// address translation, and CCR's operand cache enable, write policies,
+    /// RAM mode and index mode.
+    pub(super) fn operand_control(&self) -> (u32, u32) {
+        (self.mmu.read(0x10) & 1, self.mmu.ccr() & 0xa7)
+    }
+
     pub(crate) fn refresh_fast_ocache(&mut self) {
         let ccr = self.mmu.ccr();
         let mode = if self.mmu.privileged
@@ -304,6 +313,7 @@ impl Board {
             0
         };
         self.fetch_line.fast_ocache = mode;
+        self.fetch_line.half_shift = if mode == 2 { 25 - 8 } else { 5 };
         self.fetch_line.reads.0.fill(Hits::NONE);
         self.fetch_line.writes.0.fill(Hits::NONE);
     }
