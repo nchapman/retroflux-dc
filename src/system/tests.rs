@@ -205,3 +205,21 @@ fn running_ahead_keeps_device_interrupts_on_their_instruction() {
     ];
     compare("sound DMA", &sound_dma, PROGRAM, true);
 }
+
+#[test]
+fn a_machine_whose_execution_panicked_is_unusable_until_reset() {
+    // BRA to itself, with a NOP in the slot.
+    let mut dc = Dreamcast::from_program(&[0xfe, 0xaf, 9, 0]).unwrap();
+    let state = dc.save_state().unwrap();
+    dc.board.pvr.break_render();
+    let run = std::panic::AssertUnwindSafe(|| dc.run_field());
+    assert!(std::panic::catch_unwind(run).is_err());
+    assert!(dc.run_field().is_err());
+    assert!(dc.run_cycles(1).is_err());
+    assert!(dc.save_state().is_err());
+    assert!(dc.restore_state(&state).is_err());
+    dc.reset();
+    dc.run_field().unwrap();
+    dc.restore_state(&state).unwrap();
+    assert_eq!(dc.save_state().unwrap(), state);
+}

@@ -27,6 +27,9 @@ pub struct Dreamcast {
     )]
     blocks: crate::sh4::BlockCache,
     poll_cooldown: u8,
+    /// A panic interrupted execution, so devices may be half way through
+    /// something. Only a reset is safe.
+    failed: bool,
 }
 
 impl Dreamcast {
@@ -80,6 +83,7 @@ impl Dreamcast {
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
             poll_cooldown: 0,
+            failed: false,
         }
     }
 
@@ -110,6 +114,7 @@ impl Dreamcast {
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
             poll_cooldown: 0,
+            failed: false,
         })
     }
 
@@ -141,7 +146,10 @@ impl Dreamcast {
         struct Field<'a>(&'a mut Dreamcast);
         impl Drop for Field<'_> {
             fn drop(&mut self) {
+                // Finishing the field may panic too.
+                let failed = std::mem::replace(&mut self.0.failed, true);
                 self.0.board.end_field();
+                self.0.failed = failed;
             }
         }
         self.board.begin_field();
@@ -157,6 +165,17 @@ impl Dreamcast {
     }
 
     fn run_budget(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
+        if self.failed {
+            return Err("execution panicked earlier; reset the machine".into());
+        }
+        // Stays set if this unwinds.
+        self.failed = true;
+        let result = self.run_slices(cycles, stop_at_field);
+        self.failed = false;
+        result
+    }
+
+    fn run_slices(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
         self.board.refresh_fast_ocache();
         self.requested = self
             .requested

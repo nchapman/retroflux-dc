@@ -22,16 +22,24 @@ const VERSION: u16 = 6;
 const HEADER: usize = 4 + 2 + 32;
 const DIGEST: usize = 32;
 
-record!(Dreamcast {requested,ticks,next_slice,cpu,board} skip {program,content_id,blocks,poll_cooldown}
+record!(Dreamcast {requested,ticks,next_slice,cpu,board} skip {program,content_id,blocks,poll_cooldown,failed}
     check |d| d.ticks>=d.requested && d.ticks-d.requested<SLICE && d.next_slice.is_multiple_of(SLICE)
         && d.next_slice>d.ticks && d.next_slice-d.ticks<=SLICE => invalid("invalid scheduler phase"));
 
 impl Dreamcast {
+    fn check_usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(invalid("execution panicked earlier; reset the machine"));
+        }
+        Ok(())
+    }
+
     /// Capture a state for the currently loaded program or disc.
     ///
     /// # Errors
     /// Reports an inconsistent device layout or a state too large for the SDK.
     pub fn save_state(&self) -> Result<Vec<u8>> {
+        self.check_usable()?;
         let size = HEADER + self.size() + DIGEST;
         if size > 64 * 1024 * 1024 {
             return Err(invalid("state exceeds SDK limit"));
@@ -53,6 +61,7 @@ impl Dreamcast {
     /// # Errors
     /// Rejects damage, a different content identity or version, and invalid fields.
     pub fn restore_state(&mut self, bytes: &[u8]) -> Result<()> {
+        self.check_usable()?;
         if !(HEADER + DIGEST..=64 * 1024 * 1024).contains(&bytes.len()) {
             return Err(invalid("invalid state length"));
         }
