@@ -42,6 +42,15 @@ impl Pages {
         self.0[page / 64] >> (page % 64) & 1 != 0
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0 == [0; PAGES / 64]
+    }
+
+    /// Whether any page of the `len` bytes from `start` is in the set.
+    pub fn touch(&self, start: usize, len: usize) -> bool {
+        (start / PAGE..(start + len).div_ceil(PAGE)).any(|page| self.contains(page % PAGES))
+    }
+
     fn merge(&mut self, other: &Self) {
         for (a, b) in self.0.iter_mut().zip(other.0) {
             *a |= b;
@@ -176,8 +185,10 @@ impl Mirror {
         self.stale = Pages::ALL;
     }
 
-    /// Hand the stale pages among those `read` to `upload`.
-    pub fn refresh(&mut self, read: &Pages, mut upload: impl FnMut(u64, &[u8])) {
+    /// Hand the stale pages among those `read` to `upload`. Returns every
+    /// stale page that went, whether read or along with others.
+    pub fn refresh(&mut self, read: &Pages, mut upload: impl FnMut(u64, &[u8])) -> Pages {
+        let before = self.stale.clone();
         let wanted = Pages(std::array::from_fn(|i| self.stale.0[i] & read.0[i]));
         // An upload costs about as much to start as 64 KiB does to copy.
         for run in wanted.runs(16) {
@@ -186,6 +197,7 @@ impl Mirror {
             }
             upload(run.start as u64, &self.bytes[run]);
         }
+        Pages(std::array::from_fn(|i| before.0[i] & !self.stale.0[i]))
     }
 }
 

@@ -1,6 +1,7 @@
 //! The PowerVR renderer. Everything the guest can see stays in `Pvr` and
 //! VRAM; the GPU only holds scratch copies that one render uses and drops.
 mod scene;
+mod textures;
 
 use super::{
     Pvr, Surface,
@@ -17,6 +18,7 @@ use std::{
     },
     time::Duration,
 };
+use textures::Textures;
 use wgpu::BufferUsages as Usage;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -68,6 +70,12 @@ impl Gpu {
         Self(Arc::new(Mutex::new(Renderer::new().unwrap())))
     }
 
+    /// Leave room for this many decoded texels.
+    #[cfg(test)]
+    pub(super) fn limit_textures(&self, texels: u32) {
+        self.lock().capacity = texels;
+    }
+
     #[cfg(test)]
     pub(super) fn lose(&self) {
         self.lock().device.destroy();
@@ -99,6 +107,9 @@ impl Gpu {
 pub(super) struct Memory {
     renderer: u64,
     buffer: wgpu::Buffer,
+    /// Decoded texels, and which textures they are.
+    texels: wgpu::Buffer,
+    textures: Textures,
     group: wgpu::BindGroup,
 }
 
@@ -115,7 +126,14 @@ struct Renderer {
     inputs: wgpu::BindGroupLayout,
     accumulation: wgpu::BindGroupLayout,
     memory: wgpu::BindGroupLayout,
-    pipelines: HashMap<State, wgpu::RenderPipeline>,
+    /// By fixed state and whether every texture is decoded in advance.
+    pipelines: HashMap<(State, bool), wgpu::RenderPipeline>,
+    decoder: wgpu::ComputePipeline,
+    decoding: wgpu::BindGroupLayout,
+    /// How many decoded texels to keep.
+    capacity: u32,
+    items: wgpu::Buffer,
+    item_list: Vec<textures::Item>,
     globals: wgpu::Buffer,
     tables: wgpu::Buffer,
     vertices: wgpu::Buffer,
@@ -163,19 +181,17 @@ impl Renderer {
             eprintln!("PVR: {e}");
             errors.store(true, Ordering::Release);
         }));
-        let shader = device.create_shader_module(wgpu::include_wgsl!("gpu/pvr.wgsl"));
-        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty,
-            count: None,
-        };
-        let buffer = |ty| wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let storage = buffer(wgpu::BufferBindingType::Storage { read_only: true });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("PVR"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("gpu/texture.wgsl"),
+                    include_str!("gpu/pvr.wgsl")
+                )
+                .into(),
+            ),
+        });
+        let storage = storage(true);
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PVR inputs"),
@@ -183,7 +199,7 @@ impl Renderer {
                 entry(
                     0,
                     wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    buffer(wgpu::BufferBindingType::Uniform),
+                    buffer_binding(wgpu::BufferBindingType::Uniform),
                 ),
                 entry(1, fragment, storage),
                 entry(2, fragment, storage),
@@ -205,8 +221,9 @@ impl Renderer {
         });
         let memory = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PVR VRAM"),
-            entries: &[entry(0, fragment, storage)],
+            entries: &[entry(0, fragment, storage), entry(1, fragment, storage)],
         });
+        let (decoder, decoding) = create_decoder(&device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("PVR"),
             bind_group_layouts: &[Some(&inputs), Some(&accumulation), Some(&memory)],
@@ -226,6 +243,11 @@ impl Renderer {
             target: None,
             scene: Scene::default(),
             pipelines: HashMap::new(),
+            decoder,
+            decoding,
+            capacity: textures::CAPACITY,
+            items: input(1 << 14, Usage::STORAGE),
+            item_list: Vec::new(),
             device,
             queue,
             failed,
@@ -253,21 +275,22 @@ impl Renderer {
         self.scene.build(view, &p.background(vram), passes);
         #[cfg(feature = "profile")]
         self.scene.count();
-        self.upload(p, size);
         self.upload_vram(vram);
+        let decoded = self.place_textures(vram);
+        self.upload(p, size);
         if self.target.as_ref().is_none_or(|t| t.size != size) {
             self.target = Some(self.create_target(size));
         }
         for step in &self.scene.steps {
             if let Step::Draw(state, _) = step
-                && !self.pipelines.contains_key(state)
+                && !self.pipelines.contains_key(&(*state, decoded))
             {
-                let pipeline = self.pipeline(*state);
-                self.pipelines.insert(*state, pipeline);
+                let pipeline = self.pipeline(*state, decoded);
+                self.pipelines.insert((*state, decoded), pipeline);
             }
         }
         let memory = vram.gpu.as_ref().expect("VRAM was just uploaded");
-        let commands = self.encode(memory);
+        let commands = self.encode(memory, decoded);
         self.queue.submit([commands]);
         self.read(pixels)
     }
@@ -290,14 +313,7 @@ impl Renderer {
             (&mut self.volumes, bytemuck::cast_slice(&scene.volumes)),
             (&mut self.bins, bytemuck::cast_slice::<_, u8>(&scene.bins)),
         ] {
-            if bytes.len() as u64 > buffer.size() {
-                let size = bytes.len().next_power_of_two();
-                *buffer = create_buffer(&self.device, size, buffer.usage());
-                moved = true;
-            }
-            if !bytes.is_empty() {
-                self.queue.write_buffer(buffer, 0, bytes);
-            }
+            moved |= write(&self.device, &self.queue, buffer, bytes);
         }
         if moved {
             let buffers = [
@@ -307,18 +323,7 @@ impl Renderer {
                 &self.volumes,
                 &self.bins,
             ];
-            let entries: Vec<_> = (0..)
-                .zip(buffers)
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
-            self.group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("PVR inputs"),
-                layout: &self.inputs,
-                entries: &entries,
-            }));
+            self.group = Some(bind(&self.device, &self.inputs, &buffers));
         }
     }
 
@@ -326,25 +331,49 @@ impl Renderer {
         if vram.gpu.as_ref().is_none_or(|m| m.renderer != self.id) {
             let usage = Usage::STORAGE | Usage::COPY_DST;
             let buffer = create_buffer(&self.device, vram::SIZE, usage);
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("PVR VRAM"),
-                layout: &self.memory,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            });
+            let usage = Usage::STORAGE;
+            let texels = create_buffer(&self.device, self.capacity as usize * 4, usage);
+            let group = bind(&self.device, &self.memory, &[&buffer, &texels]);
             vram.gpu = Some(Memory {
                 renderer: self.id,
                 buffer,
+                texels,
+                textures: Textures::default(),
                 group,
             });
             vram.forget();
         }
         let buffer = vram.gpu.as_ref().expect("just created").buffer.clone();
-        vram.refresh(&self.scene.textures, |at, bytes| {
+        let changed = vram.refresh(&self.scene.pages, |at, bytes| {
             self.queue.write_buffer(&buffer, at, bytes)
         });
+        let memory = vram.gpu.as_mut().expect("just created");
+        memory.textures.changed(&changed);
+    }
+
+    /// Decide where each texture of the scene is decoded and which have yet to
+    /// be. Returns whether all of them have a place.
+    fn place_textures(&mut self, vram: &mut Mirror) -> bool {
+        let memory = vram.gpu.as_mut().expect("VRAM was just uploaded");
+        let used = &self.scene.textures;
+        let places = memory
+            .textures
+            .place(used, self.capacity, &mut self.item_list);
+        let decoded = !places.contains(&textures::ABSENT);
+        self.scene.place(places);
+        let bytes = bytemuck::cast_slice(&self.item_list);
+        write(&self.device, &self.queue, &mut self.items, bytes);
+        decoded
+    }
+
+    fn decode(&self, memory: &Memory, commands: &mut wgpu::CommandEncoder) {
+        let buffers = [&memory.buffer, &self.items, &memory.texels];
+        let group = bind(&self.device, &self.decoding, &buffers);
+        let mut pass = commands.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.decoder);
+        pass.set_bind_group(0, &group, &[]);
+        // Everything that fits is far fewer than a dispatch may have.
+        pass.dispatch_workgroups(self.item_list.len() as u32, 1, 1);
     }
 
     fn create_target(&self, size: [usize; 2]) -> Target {
@@ -398,7 +427,7 @@ impl Renderer {
         }
     }
 
-    fn pipeline(&self, state: State) -> wgpu::RenderPipeline {
+    fn pipeline(&self, state: State, decoded: bool) -> wgpu::RenderPipeline {
         let flag = |on| f64::from(u8::from(on));
         let options = wgpu::PipelineCompilationOptions {
             constants: &[
@@ -406,6 +435,7 @@ impl Renderer {
                 ("SHADOWED", flag(state.shadowed)),
                 ("TWO_VOLUME", flag(state.two_volume)),
                 ("SECONDARY", flag(state.reads_secondary())),
+                ("DECODED", flag(decoded)),
             ],
             ..Default::default()
         };
@@ -451,9 +481,12 @@ impl Renderer {
             })
     }
 
-    fn encode(&self, memory: &Memory) -> wgpu::CommandBuffer {
+    fn encode(&self, memory: &Memory, decoded: bool) -> wgpu::CommandBuffer {
         let target = self.target.as_ref().expect("target is sized first");
         let mut commands = self.device.create_command_encoder(&Default::default());
+        if !self.item_list.is_empty() {
+            self.decode(memory, &mut commands);
+        }
         let views = [&target.color, &target.secondary].map(|t| t.create_view(&Default::default()));
         // Buffers start out black and infinitely far away.
         let mut fresh = [true; 2];
@@ -506,7 +539,7 @@ impl Renderer {
                 }
                 Step::ClearDepth => false,
             }) {
-                pass.set_pipeline(&self.pipelines[state]);
+                pass.set_pipeline(&self.pipelines[&(*state, decoded)]);
                 pass.draw(range.clone(), 0..1);
                 if state.feeds_itself() {
                     break;
@@ -567,6 +600,103 @@ fn create_buffer(device: &wgpu::Device, size: usize, usage: Usage) -> wgpu::Buff
         usage,
         mapped_at_creation: false,
     })
+}
+
+fn entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    }
+}
+
+fn buffer_binding(ty: wgpu::BufferBindingType) -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    }
+}
+
+fn storage(read_only: bool) -> wgpu::BindingType {
+    buffer_binding(wgpu::BufferBindingType::Storage { read_only })
+}
+
+/// The compute pipeline that decodes textures, and what it binds.
+fn create_decoder(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("PVR decoder"),
+        entries: &[
+            entry(0, compute, storage(true)),
+            entry(1, compute, storage(true)),
+            entry(2, compute, storage(false)),
+        ],
+    });
+    let source = concat!(
+        include_str!("gpu/texture.wgsl"),
+        include_str!("gpu/decode.wgsl")
+    );
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("PVR decoder"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("PVR decoder"),
+        bind_group_layouts: &[Some(&inputs)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("PVR decoder"),
+        layout: Some(&layout),
+        module: &shader,
+        entry_point: Some("decode"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (pipeline, inputs)
+}
+
+/// Bind whole buffers in order.
+fn bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[&wgpu::Buffer],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = (0..)
+        .zip(buffers)
+        .map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("PVR"),
+        layout,
+        entries: &entries,
+    })
+}
+
+/// Fill a buffer, or a larger one in its place. Returns whether it moved.
+fn write(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buffer: &mut wgpu::Buffer,
+    bytes: &[u8],
+) -> bool {
+    let moved = bytes.len() as u64 > buffer.size();
+    if moved {
+        *buffer = create_buffer(device, bytes.len().next_power_of_two(), buffer.usage());
+    }
+    if !bytes.is_empty() {
+        queue.write_buffer(buffer, 0, bytes);
+    }
+    moved
 }
 
 fn attachment<'a>(

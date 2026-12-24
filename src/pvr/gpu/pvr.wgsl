@@ -1,6 +1,6 @@
 // PowerVR2 shading. Triangles arrive in draw order with a flat index to their
 // material, so a draw only breaks where fixed-function state changes.
-// Textures are decoded straight from VRAM: there is no cache to invalidate.
+// Textures come decoded, or straight from VRAM when a scene has too many.
 
 struct Globals {
     size: vec2f,
@@ -22,6 +22,7 @@ struct Material {
     clip: u32,
     bins: u32,
     flags: u32, // list, then which side of a shadow to draw
+    texels0: u32, texels1: u32, // where the textures are decoded
 }
 // Edge planes hold the same coefficients for both triangles that share an
 // edge, so a pixel is always inside exactly one of them.
@@ -29,6 +30,7 @@ struct Volume { edge: array<vec4f, 3>, depth: vec4f }
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(2) @binding(0) var<storage, read> ram: array<u32>;
+@group(2) @binding(1) var<storage, read> texels: array<u32>;
 @group(0) @binding(1) var<storage, read> tables: array<u32>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
 @group(0) @binding(3) var<storage, read> volumes: array<Volume>;
@@ -40,6 +42,7 @@ override REJECTS: bool = false;
 override SHADOWED: bool = false;
 override TWO_VOLUME: bool = false;
 override SECONDARY: bool = false;
+override DECODED: bool = true;
 
 const PALETTE = 128u;
 const NO_BINS = 0xffffffffu;
@@ -82,104 +85,27 @@ fn vertex(v: In) -> Varying {
         z, v.material);
 }
 
-fn half_at(i: u32) -> u32 {
-    let n = i & 0x3fffffu;
-    return (ram[n >> 1u] >> ((n & 1u) * 16u)) & 0xffffu;
-}
-fn byte_at(i: u32) -> u32 {
-    let n = i & 0x7fffffu;
-    return (ram[n >> 2u] >> ((n & 3u) * 8u)) & 0xffu;
-}
+// How to take a color apart, and what to divide its channels by.
+struct Colors { solid: u32, shift: vec4u, mask: vec4u }
 
-fn spread(n: u32) -> u32 {
-    var v = n;
-    v = (v | v << 8u) & 0x00ff00ffu;
-    v = (v | v << 4u) & 0x0f0f0f0fu;
-    v = (v | v << 2u) & 0x33333333u;
-    return (v | v << 1u) & 0x55555555u;
-}
-fn morton(p: vec2u, side: u32) -> u32 {
-    let mask = side - 1u;
-    return (((p.x | p.y) & ~mask) * side) | (spread(p.x & mask) << 1u) | spread(p.y & mask);
-}
-
-fn unpack16(format: u32, c: u32) -> vec4f {
-    switch format {
-        case 1u: { return vec4f(vec3f(vec3u(c >> 11u, c >> 5u, c) & vec3u(31u, 63u, 31u)) / vec3f(31.0, 63.0, 31.0), 1.0); }
-        case 2u, 4u: { return vec4f(vec4u(c >> 8u, c >> 4u, c, c >> 12u) & vec4u(15u)) / 15.0; }
-        default: { return vec4f(vec4u(c >> 10u, c >> 5u, c, c >> 15u) & vec4u(31u, 31u, 31u, 1u)) / vec4f(31.0, 31.0, 31.0, 1.0); }
+fn colors(t: Texture) -> Colors {
+    switch select(t.colors, g.palette_format, is_paletted(t.format)) {
+        case RGB565: { return Colors(1u << 16u, vec4u(11u, 5u, 0u, 16u), vec4u(31u, 63u, 31u, 1u)); }
+        case ARGB4444: { return Colors(0u, vec4u(8u, 4u, 0u, 12u), vec4u(15u)); }
+        case ARGB8888: { return Colors(0u, vec4u(16u, 8u, 0u, 24u), vec4u(255u)); }
+        default: { return Colors(0u, vec4u(10u, 5u, 0u, 15u), vec4u(31u, 31u, 31u, 1u)); }
     }
 }
-fn unpack_argb(c: u32) -> vec4f { return unpack4x8unorm(c).zyxw; }
 
-struct Texture {
-    tcw: u32,
-    format: u32,
-    planar: bool,
-    vq: bool,
-    base: u32, // bytes
-    size: vec2u,
-    stride: u32,
-    start: u32, // texels before this mip level
-}
-
-fn level(tsp: u32, tcw: u32, lod: u32) -> Texture {
-    var t: Texture;
-    t.tcw = tcw;
-    t.format = tcw >> 27u & 7u;
-    let paletted = t.format == 5u || t.format == 6u;
-    t.vq = (tcw & (1u << 30u)) != 0u;
-    // Compressed mipmaps are always twiddled.
-    let twiddled = paletted || (t.vq && (tcw >> 31u) != 0u);
-    t.planar = (tcw & (1u << 26u)) != 0u && !twiddled;
-    t.base = (tcw & 0x1fffffu) * 8u;
-    let width = 8u << (tsp >> 3u & 7u);
-    if (tcw >> 31u) != 0u && !t.planar {
-        let w = max(width >> lod, 1u);
-        t.size = vec2u(w);
-        t.start = 3u + (w * w - 1u) / 3u;
-    } else {
-        t.size = vec2u(width, 8u << (tsp & 7u));
+// `place` is where the texture is decoded.
+fn texel(t: Texture, k: Colors, place: u32, p: vec2u) -> vec4f {
+    var c: u32;
+    if DECODED { c = texels[place + t.start + p.y * t.size.x + p.x]; } else { c = raw(t, p); }
+    if is_paletted(t.format) {
+        c |= t.tcw >> 17u & select(0x300u, 0x3f0u, t.format == 5u);
+        c = tables[PALETTE + c];
     }
-    t.stride = select(t.size.x, g.stride, (tcw & (1u << 25u)) != 0u && g.stride != 0u);
-    return t;
-}
-
-fn texel(t: Texture, p: vec2u) -> vec4f {
-    let f = t.format;
-    var i: u32;
-    if t.planar { i = p.y * t.stride + p.x; } else { i = morton(p, min(t.size.x, t.size.y)); }
-    var base = t.base;
-    if t.vq {
-        let per_word = select(select(4u, 8u, f == 6u), 16u, f == 5u);
-        let first = select(t.start / 4u, 1u, t.start == 3u && f == 3u);
-        base += 8u * byte_at(t.base + 2048u + first + i / per_word);
-        i = select(i % per_word, 3u, t.start == 3u);
-    } else {
-        i += t.start;
-    }
-    if f == 5u || f == 6u {
-        var entry: u32;
-        if f == 5u {
-            entry = (t.tcw >> 17u & 0x3f0u) | (byte_at(base + i / 2u) >> ((i & 1u) * 4u) & 15u);
-        } else {
-            entry = (t.tcw >> 17u & 0x300u) | byte_at(base + i);
-        }
-        let c = tables[PALETTE + entry];
-        if g.palette_format == 3u { return unpack_argb(c); }
-        return unpack16(g.palette_format, c);
-    }
-    let at = base / 2u + i;
-    let c = half_at(at);
-    if f != 3u { return unpack16(f, c); }
-    // The one-texel mip level of a YUV texture is RGB565.
-    if t.start == 3u && !t.vq { return unpack16(1u, c); }
-    let pair = select(2u, 1u, t.planar);
-    let y = i32(c >> 8u);
-    let u = i32(half_at(at & ~pair) & 255u) - 128;
-    let v = i32(half_at(at | pair) & 255u) - 128;
-    let rgb = vec3i(y + v * 11 / 8, y - (11 * u + 22 * v) / 32, y + 110 * u / 64);
-    return vec4f(vec3f(clamp(rgb, vec3i(0), vec3i(255))) / 255.0, 1.0);
+    return vec4f(vec4u(c | k.solid) >> k.shift & k.mask) / vec4f(k.mask);
 }
 
 fn wrap(n: i32, size: u32, clamped: bool, mirrored: bool) -> u32 {
@@ -192,7 +118,8 @@ fn address(tsp: u32, t: Texture, p: vec2i) -> vec2u {
         wrap(p.x, t.size.x, (tsp & (1u << 16u)) != 0u, (tsp & (1u << 18u)) != 0u),
         wrap(p.y, t.size.y, (tsp & (1u << 15u)) != 0u, (tsp & (1u << 17u)) != 0u));
 }
-fn bilinear(tsp: u32, t: Texture, uv: vec2f) -> vec4f {
+fn bilinear(tsp: u32, t: Texture, place: u32, uv: vec2f) -> vec4f {
+    let k = colors(t);
     // Samplers resolve 1/256 of a texel.
     let at = floor((uv * vec2f(t.size) - 0.5) * 256.0 + 0.5) / 256.0;
     let p = vec2i(floor(at));
@@ -200,16 +127,16 @@ fn bilinear(tsp: u32, t: Texture, uv: vec2f) -> vec4f {
     let a = address(tsp, t, p);
     let b = address(tsp, t, p + 1);
     return mix(
-        mix(texel(t, a), texel(t, vec2u(b.x, a.y)), w.x),
-        mix(texel(t, vec2u(a.x, b.y)), texel(t, b), w.x), w.y);
+        mix(texel(t, k, place, a), texel(t, k, place, vec2u(b.x, a.y)), w.x),
+        mix(texel(t, k, place, vec2u(a.x, b.y)), texel(t, k, place, b), w.x), w.y);
 }
 
 // Trilinear with up to two taps along the longer axis of the footprint, the
 // setting the reference recordings use.
-fn sample(tsp: u32, tcw: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool) -> vec4f {
-    let base = level(tsp, tcw, 0u);
+fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool) -> vec4f {
+    let base = level(tsp, tcw, g.stride, 0u);
     if (tsp & 0x6000u) == 0u {
-        return texel(base, address(tsp, base, vec2i(floor(uv * vec2f(base.size)))));
+        return texel(base, colors(base), place, address(tsp, base, vec2i(floor(uv * vec2f(base.size)))));
     }
     let size = vec2f(base.size);
     let x = dx * size;
@@ -217,7 +144,7 @@ fn sample(tsp: u32, tcw: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool) -> v
     let along_x = dot(x, x) >= dot(y, y);
     let axis = select(y, x, along_x);
     let major = length(axis);
-    if !(major > 1.0) || major > 1e18 { return bilinear(tsp, base, uv); }
+    if !(major > 1.0) || major > 1e18 { return bilinear(tsp, base, place, uv); }
     let minor = clamp(abs(x.x * y.y - x.y * y.x) / major, max(major * 0.5, 1.0), major);
     let mipped = (tcw >> 31u) != 0u && !base.planar && !punch;
     var lod = 0.0;
@@ -231,14 +158,14 @@ fn sample(tsp: u32, tcw: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool) -> v
     let offset = axis / size * reach;
     let first = u32(lod);
     let blend = fract(lod);
-    let near = level(tsp, tcw, first);
-    var c = bilinear(tsp, near, uv - offset);
+    let near = level(tsp, tcw, g.stride, first);
+    var c = bilinear(tsp, near, place, uv - offset);
     let two = reach > 0.0;
-    if two { c = (c + bilinear(tsp, near, uv + offset)) * 0.5; }
+    if two { c = (c + bilinear(tsp, near, place, uv + offset)) * 0.5; }
     if blend > 0.0 {
-        let far = level(tsp, tcw, first + 1u);
-        var d = bilinear(tsp, far, uv - offset);
-        if two { d = (d + bilinear(tsp, far, uv + offset)) * 0.5; }
+        let far = level(tsp, tcw, g.stride, first + 1u);
+        var d = bilinear(tsp, far, place, uv - offset);
+        if two { d = (d + bilinear(tsp, far, place, uv + offset)) * 0.5; }
         c = mix(c, d, blend);
     }
     return c;
@@ -310,6 +237,7 @@ fn fragment(in: Varying) -> @location(0) vec4f {
 
     var tsp = m.tsp0;
     var tcw = m.tcw0;
+    var place = m.texels0;
     var c = in.color0;
     var offset = in.offset0;
     var st = uv.xy;
@@ -319,6 +247,7 @@ fn fragment(in: Varying) -> @location(0) vec4f {
     if second {
         tsp = m.tsp1;
         tcw = m.tcw1;
+        place = m.texels1;
         c = in.color1;
         offset = in.offset1;
         st = uv.zw;
@@ -335,7 +264,7 @@ fn fragment(in: Varying) -> @location(0) vec4f {
     let bump = (tcw >> 27u & 7u) == 4u;
     let offsets = (m.pcw & 4u) != 0u && !bump;
     if textured {
-        var t = sample(tsp, tcw, st, ddx, ddy, punch);
+        var t = sample(tsp, tcw, place, st, ddx, ddy, punch);
         if bump {
             let s = 1.5707964 * (16.0 * t.a + t.r) / 17.0;
             let r = 6.2831855 * ((16.0 * t.g + t.b) / 17.0 - offset.b);
