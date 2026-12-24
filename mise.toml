@@ -61,15 +61,6 @@ depends = ["lock"]
 description = "Report native library and integration coverage (requires cargo-llvm-cov)"
 run = "cargo llvm-cov --locked -p retroflux-dc --lib --tests"
 
-[tasks."test:hardware"]
-description = "Exercise PowerVR compute readback and SDK/export parity on a physical GPU"
-depends = ["lock"]
-run = """
-cargo build --release --locked --workspace --features hardware
-cargo test --release --locked --features hardware --lib pvr:: -- --ignored --nocapture
-cargo run --release --locked --features hardware --example export_parity
-"""
-
 [tasks."test:parity"]
 description = "Compare SDK and sibling export on an original CHD or optional local CHD and frame count"
 depends = ["build:export"]

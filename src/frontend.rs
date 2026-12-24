@@ -181,15 +181,6 @@ impl<const EXPORT: bool> Emulator for Frontend<EXPORT> {
         extensions: &["chd"],
         supports_no_content: true,
     };
-    #[cfg(feature = "hardware")]
-    const OPTIONS: &'static [retroflux_sdk::CoreOption] = &[retroflux_sdk::CoreOption {
-        key: "retroflux_dc_renderer",
-        description: "PowerVR renderer (reload required)",
-        default: "software",
-        values: &["software", "compute"],
-    }];
-    #[cfg(feature = "hardware")]
-    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &["retroflux_dc_renderer"];
     const NEED_FULLPATH: bool = true;
     const STATE_BYTES: usize = STATE_SIZE;
     const ATOMIC_RESTORE: bool = true;
@@ -223,27 +214,12 @@ impl<const EXPORT: bool> Emulator for Frontend<EXPORT> {
             Content::Bytes(_) => Err("Dreamcast needs a CHD path".into()),
         }
     }
-    #[cfg(feature = "hardware")]
-    fn load_configured(content: Content<'_>, _: &[(&str, &str)]) -> Result<Self, CoreError> {
-        // The no-content fixture has no PVR. Only CHD load_path selects a renderer.
-        Self::load(content)
-    }
     fn load_path(
         content: PathContent,
-        options: &[(&str, &str)],
+        _: &[(&str, &str)],
         _: Firmware<'_>,
     ) -> Result<Self, CoreError> {
         let dc = Dreamcast::from_chd_file(content.file)?;
-        #[cfg(not(feature = "hardware"))]
-        let _ = options;
-        #[cfg(feature = "hardware")]
-        let dc = {
-            let mut dc = dc;
-            if options.contains(&("retroflux_dc_renderer", "compute")) {
-                dc.enable_hardware()?;
-            }
-            dc
-        };
         Ok(Self(Mode::Console(Box::new(Console::new(dc)))))
     }
     fn system_ram(&self) -> &[u8] {

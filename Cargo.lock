@@ -894,6 +894,7 @@ name = "retroflux-dc"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytemuck",
  "chd",
  "pollster",
  "retroflux-compare",

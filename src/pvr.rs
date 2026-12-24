@@ -1,13 +1,11 @@
 //! Dreamcast CLX2. See docs/pvr.md for upstream references and bus contract.
 mod framebuffer;
+mod gpu;
 mod overlap;
-mod raster;
-pub(crate) mod simd;
 mod state;
 mod ta;
 #[cfg(test)]
 mod tests;
-mod texture;
 
 pub(crate) use framebuffer::Scanout;
 use framebuffer::Surface;
@@ -27,8 +25,8 @@ pub(crate) struct Pvr {
     ta: Ta,
     yuv: Vec<u8>,
     yuv_ready: bool,
-    #[cfg(feature = "hardware")]
-    hardware: raster::Hardware,
+    /// Opened by the first render of a machine that was not loaded from disc.
+    gpu: Option<gpu::Gpu>,
 }
 
 // Renderer_if.cpp: watch the narrow framebuffer aperture until vblank.
@@ -63,8 +61,7 @@ impl Default for Pvr {
             ta: Ta::default(),
             yuv: Vec::new(),
             yuv_ready: false,
-            #[cfg(feature = "hardware")]
-            hardware: Default::default(),
+            gpu: None,
         };
         for (addr, value) in [
             (0, 0x17fd11db),
@@ -96,6 +93,30 @@ impl Default for Pvr {
 }
 
 impl Pvr {
+    /// Find a GPU now rather than at the first render.
+    pub(crate) fn open_gpu(&mut self) -> Result<(), String> {
+        self.gpu = Some(gpu::Gpu::open()?);
+        Ok(())
+    }
+
+    /// Keep drawing on the device that a machine being replaced used.
+    pub(crate) fn inherit_gpu(&mut self, old: &Self) {
+        self.gpu.clone_from(&old.gpu);
+    }
+
+    fn gpu(&mut self) -> &gpu::Gpu {
+        self.gpu
+            .get_or_insert_with(|| gpu::Gpu::open().unwrap_or_else(|e| panic!("{e}")))
+    }
+
+    fn render(&mut self, vram: &[u8], passes: &[ta::Pass]) -> Surface {
+        let mut target = Surface::new(self);
+        self.gpu().clone().render(self, vram, passes, &mut target);
+        self.queue_display(&target);
+        target.resolve(self, vram);
+        target
+    }
+
     pub(crate) fn read(&self, addr: u32) -> u32 {
         self.regs[(addr as usize & 0x7ffc) / 4]
     }

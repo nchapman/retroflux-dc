@@ -148,7 +148,9 @@ impl Field for Parser {
         load_vec(&mut self.partial, 0..=63, r)?;
         load_vec(&mut self.strip, 0..=2, r)?;
         if !valid_clip(self.clip)
-            || (self.continues_strip && self.strip.len() != 2)
+            || (self.continues_strip
+                && self.strip.len() != 2
+                && self.header.is_none_or(|m| m.list & 1 == 0))
             || self.list.is_some_and(|n| n > 7)
             || self.header.map(|m| m.list) != self.list.filter(|&n| n <= 4)
             || (!self.strip.is_empty()

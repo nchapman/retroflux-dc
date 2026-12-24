@@ -11,7 +11,6 @@ use std::{env, fs, path::Path};
 
 #[path = "../tests/probes/chd.rs"]
 mod chd;
-#[cfg(feature = "hardware")]
 #[path = "../tests/probes/tile.rs"]
 mod tile;
 
@@ -22,7 +21,7 @@ type Pair = Parity<Core, LibretroSession>;
     unsafe_code,
     reason = "Open only our freshly built sibling SDK export in this ABI test"
 )]
-fn start(path: &Path, root: &Path, compute: bool) -> Result<Pair> {
+fn start(path: &Path, root: &Path) -> Result<Pair> {
     let library = env::current_exe()?
         .parent()
         .and_then(Path::parent)
@@ -44,28 +43,11 @@ fn start(path: &Path, root: &Path, compute: bool) -> Result<Pair> {
                 system: root.join("system"),
                 save: root.join("save"),
             },
-            if compute {
-                [("retroflux_dc_renderer".into(), "compute".into())].into()
-            } else {
-                Default::default()
-            },
+            Default::default(),
         )?;
         // Apply the same explicit A–D layout required by the pilot recording.
         for (port, device) in [(0, 1), (1, 0), (2, 0), (3, 0)] {
             session.set_controller(host, port, device)?;
-        }
-        if compute {
-            let requested = [("retroflux_dc_renderer".into(), "compute".into())].into();
-            session
-                .validate_options(&requested)
-                .expect("build export with hardware enabled");
-            assert_eq!(
-                session
-                    .option_preferences()
-                    .get("retroflux_dc_renderer")
-                    .map(String::as_str),
-                Some("compute")
-            );
         }
         Ok(session)
     })?)
@@ -121,7 +103,7 @@ fn controller_disc() -> Vec<u8> {
 }
 
 fn retail(path: &Path, root: &Path, frames: usize) -> Result<()> {
-    let mut pair = start(path, root, false)?;
+    let mut pair = start(path, root)?;
     let mut audible = 0;
     let mut changes = 0;
     let mut previous = None;
@@ -175,7 +157,7 @@ fn replay(path: &Path, root: &Path, recording: &Path) -> Result<()> {
     if frames == 0 {
         return Err("empty replay".into());
     }
-    let mut pair = start(path, root, false)?;
+    let mut pair = start(path, root)?;
     let mut active = 0;
     let mut audible = 0;
     let mut changes = 0;
@@ -232,11 +214,10 @@ fn main() -> Result<()> {
             .unwrap_or(420);
         return retail(&fs::canonicalize(path)?, temp.path(), frames);
     }
-    #[cfg(feature = "hardware")]
     tile::compare(temp.path())?;
     let path = temp.path().join("pad.chd");
     fs::write(&path, controller_disc())?;
-    let mut pair = start(&path, temp.path(), false)?;
+    let mut pair = start(&path, temp.path())?;
     let mut save = pair.battery()?;
     assert_eq!(save.len(), 128 << 10);
     save[0] ^= 0x55;
@@ -279,7 +260,7 @@ fn main() -> Result<()> {
         }
     }
     pair.close(LibretroSession::close)?;
-    let mut fresh = start(&path, temp.path(), false)?;
+    let mut fresh = start(&path, temp.path())?;
     fresh.restore_battery(&save)?;
     // Cold boot must see the guest's write before importing any checkpoint.
     fresh.step(buttons(&[]))?;

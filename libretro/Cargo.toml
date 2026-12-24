@@ -7,9 +7,6 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
-[features]
-hardware = ["native_core/hardware"]
-
 [dependencies]
 native_core = { package = "retroflux-dc", path = ".." }
 retroflux-libretro-export.workspace = true

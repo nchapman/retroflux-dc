@@ -1,4 +1,4 @@
-//! One software display render can run alongside the SH-4. Only the CPU
+//! One display render can run alongside the SH-4. Only the CPU
 //! thread changes the guest timeline, presentation state or live VRAM.
 use super::{
     Pvr, Scanout, Surface,
@@ -106,10 +106,6 @@ impl Drop for Queue {
 
 impl Pvr {
     pub(crate) fn begin_field(&mut self) {
-        #[cfg(feature = "hardware")]
-        if self.hardware.enabled {
-            return;
-        }
         self.queue.enabled = true;
     }
 
@@ -208,11 +204,13 @@ impl Pvr {
         let packed_buf = self.queue.packed_buf.take().unwrap_or_default();
         let passes = Arc::new(passes);
         let submitted = Arc::clone(&passes);
+        let gpu = Some(self.gpu().clone());
         let worker = thread::Builder::new().spawn(move || {
             // No display write address: leave the picture queued for the
             // stepping thread to swap against its original display state.
             let mut renderer = Pvr {
                 regs,
+                gpu,
                 ..Pvr::default()
             };
             let surface = renderer.render(&bytes, &submitted);

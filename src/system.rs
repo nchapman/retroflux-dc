@@ -33,7 +33,8 @@ impl Dreamcast {
     /// Power on at the reset vector with a mounted retail GD-ROM CHD.
     ///
     /// # Errors
-    /// Returns an I/O error for unreadable media or a non-GD image.
+    /// Returns an I/O error for unreadable media, a non-GD image or a host
+    /// without a usable GPU.
     pub fn from_chd(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
         let path = path.as_ref();
         if !path
@@ -63,7 +64,9 @@ impl Dreamcast {
         let id = drive
             .chd_id()
             .ok_or_else(|| std::io::Error::other("missing CHD identity"))?;
-        Ok(Self::power_on(drive, id))
+        let mut dc = Self::power_on(drive, id);
+        dc.board.pvr.open_gpu().map_err(std::io::Error::other)?;
+        Ok(dc)
     }
 
     fn power_on(drive: crate::gdrom::Drive, content_id: [u8; 32]) -> Self {
@@ -164,7 +167,10 @@ impl Dreamcast {
                 .saturating_add(u64::from(quiet) * SLICE)
                 .min(self.requested);
             let mut elapsed = 0u32;
-            #[cfg_attr(feature = "profile", allow(unused_mut))]
+            #[cfg_attr(
+                feature = "profile",
+                allow(unused_mut, reason = "only the block interpreter shortens it")
+            )]
             let mut budget = horizon.saturating_sub(self.ticks) as u32;
             #[cfg(not(feature = "profile"))]
             if !self.cpu.sleeping && budget > 0 {
@@ -280,25 +286,9 @@ impl Dreamcast {
         } else {
             Self::from_program(&self.program).expect("validated program")
         };
-        #[cfg(feature = "hardware")]
-        fresh.board.pvr.inherit_renderer(&self.board.pvr);
+        fresh.board.pvr.inherit_gpu(&self.board.pvr);
         fresh.load_vmu(self.vmu());
         *self = fresh;
-    }
-
-    /// Request compute rasterization for supported PowerVR passes.
-    ///
-    /// # Errors
-    /// Returns the adapter or device error if initialization fails.
-    #[cfg(feature = "hardware")]
-    pub fn enable_hardware(&mut self) -> Result<(), String> {
-        self.board.pvr.enable_hardware()
-    }
-
-    /// Completed GPU draws since device initialization, reset or restore.
-    #[cfg(feature = "hardware")]
-    pub fn hardware_draws(&self) -> u64 {
-        self.board.pvr.hardware_draws()
     }
 
     /// Update port A using active-high Dreamcast button bits and full-range axes.

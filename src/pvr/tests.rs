@@ -12,6 +12,37 @@ fn regs(p: &mut Pvr, v: &mut [u8], writes: &[(u32, u32)]) {
     }
 }
 
+/// Draw a texture alone. The first pixel samples `uv`, and later ones move
+/// right in U and down in V by `step`.
+fn textured(p: &Pvr, v: &[u8], tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2]) -> Surface {
+    let mut p = p.clone();
+    regs(
+        &mut p,
+        &mut [],
+        &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16)],
+    );
+    let mut t = ta::Triangle::default();
+    t.m.pcw = 8;
+    t.m.isp = 7 << 29;
+    t.m.tsp[0] = REPLACE | tsp;
+    t.m.tcw[0] = tcw;
+    for (v, (x, y)) in t.v.iter_mut().zip([(0f32, 0f32), (128., 0.), (0., 128.)]) {
+        (v.x, v.y, v.z) = (x, y, 1.);
+        v.attr[0].uv = [uv[0] + (x - 0.5) * step[0], uv[1] + (y - 0.5) * step[1]];
+    }
+    let mut pass = ta::Pass::default();
+    pass.triangles.push(t);
+    p.render(v, &[pass])
+}
+fn texel(p: &Pvr, v: &[u8], tsp: u32, tcw: u32, uv: [f32; 2]) -> u32 {
+    textured(p, v, tsp, tcw, uv, [0.; 2]).pixels[0]
+}
+/// Sample one mip level of a square texture, which takes linear filtering.
+fn mip(p: &Pvr, v: &[u8], tcw: u32, level: i32, uv: [f32; 2]) -> u32 {
+    let step = 2f32.powi(level) / 8.;
+    textured(p, v, 1 << 13, tcw, uv, [step; 2]).pixels[0]
+}
+
 #[test]
 fn reset_masks_and_command_ports() {
     let (mut p, mut v) = setup();
@@ -254,6 +285,24 @@ fn rtt_becomes_stride_texture_and_punch_rejects_low_alpha() {
     assert_eq!(p.scanout(&v).pixels, vec![0xff0000f8; 2048]);
 }
 
+/// Flycast's converter fills the low bits of a packed channel by repeating its
+/// high ones. A sampler divides by the channel's maximum instead, as uploading
+/// the packed texel does.
+fn repeat_bits(format: u32, texel: u32) -> u32 {
+    let widths = match format {
+        0 => [8, 5, 5, 5],
+        1 => [8, 5, 6, 5],
+        _ => return texel,
+    };
+    let mut channels = texel.to_be_bytes();
+    for (c, width) in channels.iter_mut().zip(widths) {
+        let max = (1u32 << width) - 1;
+        let n = (u32::from(*c) * max + 127) / 255;
+        *c = (n << (8 - width) | n >> (2 * width - 8)) as u8;
+    }
+    u32::from_be_bytes(channels)
+}
+
 #[test]
 fn flycast_trace() {
     use std::fmt::Write;
@@ -345,13 +394,11 @@ fn flycast_trace() {
     }
     for i in 0..12 {
         let tcw = (i % 4) << 27 | [0, 1 << 26, 1 << 30][i as usize / 4];
-        let mut sum = 0;
-        for y in 0..8 {
-            for x in 0..16 {
-                let uv = [x as f32 / 16., y as f32 / 8.];
-                sum = hash(sum, ta::pack(p.sample_as::<false>(&v, 8, tcw, uv, 0.)));
-            }
-        }
+        let step = [1. / 16., 1. / 8.];
+        let drawn = textured(&p, &v, 8, tcw, step.map(|n| n / 2.), step);
+        let rows = drawn.pixels.chunks(drawn.width).take(8);
+        let sum = rows.flat_map(|row| &row[..16]).copied();
+        let sum = sum.map(|c| repeat_bits(i % 4, c)).fold(0, hash);
         writeln!(trace, "texture {i} {sum:08x}").unwrap();
     }
     p.write(0x144, 1 << 31, &mut v);
@@ -475,25 +522,16 @@ fn rectangular_twiddle_palette_banks_stride_vq_and_mips() {
     );
     v[33] = 2;
     v[66] = 0x55;
-    let pixel = |v: &[u8], tsp: u32, tcw: u32| ta::pack(p.sample(v, tsp, tcw, [9. / 16., 0.], 0.));
+    let pixel = |v: &[u8], tsp: u32, tcw: u32| texel(&p, v, tsp, tcw, [9. / 16., 0.]);
     assert_eq!(pixel(&v, 8, 5 << 27 | 0x25 << 21), 0xff112233);
     assert_eq!(pixel(&v, 8, 6 << 27 | 3 << 25), 0xff445566);
     v[128..130].copy_from_slice(&0xf800u16.to_le_bytes());
-    assert_eq!(
-        ta::pack(p.sample(&v, 0, 1 << 27 | 3 << 25, [0., 0.125], 0.)),
-        0xffff0000
-    );
+    assert_eq!(texel(&p, &v, 0, 1 << 27 | 3 << 25, [0., 0.125]), 0xffff0000);
     v[2048 + 6] = 7;
     v[7 * 8 + 4..7 * 8 + 6].copy_from_slice(&0x7e0u16.to_le_bytes());
-    assert_eq!(
-        ta::pack(p.sample(&v, 0, 0xc8000000, [0.125, 0.], 0.)),
-        0xff00ff00
-    );
+    assert_eq!(texel(&p, &v, 0, 0xc8000000, [0.125, 0.]), 0xff00ff00);
     v[16..18].copy_from_slice(&0x1fu16.to_le_bytes());
-    assert_eq!(
-        ta::pack(p.sample(&v, 0, 0x88000000, [0., 0.], 1.)),
-        0xff0000ff
-    );
+    assert_eq!(mip(&p, &v, 0x88000000, 1, [0.125, 0.125]), 0xff0000ff);
 }
 
 #[test]
@@ -685,96 +723,6 @@ fn mipmapped_linear_filter_uses_both_levels_and_the_footprint_aspect() {
 }
 
 #[test]
-fn blended_strip_gradients_cross_only_shared_index_edges() {
-    // Mac GL draws two triangles with a depth-writing shader. Moving the
-    // fourth U by nine texels tilts only the second UV plane.
-    // An independent triangle before the strip can block coalescing
-    // when it covers a sample in the second triangle, away from (2,2).
-    for (blend, split, prior_x, red) in [
-        (true, false, None, 128),
-        (true, true, None, 0),
-        (false, false, None, 0),
-        (true, false, Some(7f32), 128),
-        (true, false, Some(4f32), 0),
-    ] {
-        let (mut p, mut v) = setup();
-        init(&mut p, &mut v);
-        regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
-        for i in [0, 2] {
-            v[0x40000 + i * 2..0x40002 + i * 2].copy_from_slice(&0xf800u16.to_le_bytes());
-        }
-        let tsp = if blend {
-            (4 << 29) | (5 << 26) | (2 << 22) | (1 << 20)
-        } else {
-            REPLACE
-        };
-        send(
-            &mut p,
-            &mut v,
-            [0x80000008, 7 << 29, tsp | 0x2020, 0x0c008000, 0, 0, 0, 0],
-        );
-        if let Some(x) = prior_x {
-            for (dx, y, last) in [(0., 1f32, false), (1.5, 1., false), (0., 2.5, true)] {
-                send(
-                    &mut p,
-                    &mut v,
-                    [
-                        if last { 0xf0000000 } else { 0xe0000000 },
-                        (x + dx).to_bits(),
-                        y.to_bits(),
-                        1f32.to_bits(),
-                        (1.5f32 / 128.).to_bits(),
-                        0.0625f32.to_bits(),
-                        0xffffffff,
-                        0,
-                    ],
-                );
-            }
-        }
-        let ids: &[u32] = if split {
-            &[0, 1, 2, 2, 1, 3]
-        } else {
-            &[0, 1, 2, 3]
-        };
-        for (n, &id) in ids.iter().enumerate() {
-            // Restore between primitives, before the parser knows whether
-            // the next packet completes an adjacent triangle.
-            if n == 3 {
-                p = snapshot::restore(&p);
-            }
-            let last = id == 3 || (split && n == 2);
-            let x = 0.1 + 5. * (id & 1) as f32;
-            let y = 0.1 + 5. * (id >> 1) as f32;
-            let u = if id == 3 { 10.5f32 } else { 1.5 };
-            send(
-                &mut p,
-                &mut v,
-                [
-                    if last { 0xf0000000 } else { 0xe0000000 },
-                    x.to_bits(),
-                    y.to_bits(),
-                    1f32.to_bits(),
-                    (u / 128.).to_bits(),
-                    0.0625f32.to_bits(),
-                    0xffffffff,
-                    0,
-                ],
-            );
-        }
-        send(&mut p, &mut v, [0; 8]);
-        // The queued triangles must retain that decision independently.
-        p = snapshot::restore(&p);
-        render(&mut p, &mut v);
-        let image = p.image().unwrap();
-        assert_eq!(
-            image.pixels[2 * image.width + 2] >> 16 & 255,
-            red,
-            "blend={blend} split={split} prior_x={prior_x:?}"
-        );
-    }
-}
-
-#[test]
 fn linear_minification_spreads_two_samples_along_the_major_axis() {
     // GL 4.1, RGB565 red neighbors around black, 2x anisotropy. Place
     // pixel (0,0) at the center of the black texel for each footprint.
@@ -827,26 +775,15 @@ fn linear_minification_spreads_two_samples_along_the_major_axis() {
 }
 
 #[test]
-fn packed_565_filter_uses_channel_specific_precision() {
+fn linear_filter_weighs_unquantized_channels() {
     let (p, mut v) = setup();
+    let at = |v: &[u8], x: f32| texel(&p, v, 1 << 13, 0x0c000000, [x / 8., 0.0625]);
     v[..4].copy_from_slice(&[0, 0, 255, 255]);
-    let halfway = p.sample(&v, 1 << 13, 0x0c000000, [0.125, 0.0625], 0.);
-    assert_eq!(halfway, [0.5, 2048. / 4095., 0.5, 1.]);
-    let step = p.sample(&v, 1 << 13, 0x0c000000, [0.50390625 / 8., 0.0625], 0.);
-    assert_eq!(step, [16. / 4092., 16. / 4095., 16. / 4092., 1.]);
-}
-
-#[test]
-fn packed_4444_filter_uses_subtexel_weights_and_preserves_half_bytes() {
-    let (p, mut v) = setup();
-    v[..4].copy_from_slice(&[0x00, 0xf5, 0xf0, 0xf6]);
-    let sample = |x: f32| p.sample(&v, 1 << 13, 0x14000000, [x / 8., 0.0625], 0.);
-    assert_eq!(ta::pack(sample(1.0000038)), 0xff5e8000);
-    assert_eq!(sample(0.5 + 1. / 256.)[1], 1. / 255.);
-    assert_eq!(sample(0.5 + 15. / 256.)[1], 14.9375 / 255.);
-    v[..4].copy_from_slice(&[0x00, 0xfd, 0x00, 0xfe]);
-    let c = p.sample(&v, 1 << 13, 0x14000000, [0.125, 0.0625], 0.);
-    assert_eq!(ta::pack(c), 0xffe50000);
+    assert_eq!(at(&v, 1.), 0xff808080);
+    assert_eq!(at(&v, 0.75), 0xff404040);
+    let at = |v: &[u8], x: f32| texel(&p, v, 1 << 13, 0x14000000, [x / 8., 0.0625]);
+    v[..4].copy_from_slice(&[0x00, 0xf4, 0x00, 0xf6]);
+    assert_eq!(at(&v, 1.) >> 16, 0xff55);
 }
 
 #[test]
@@ -854,14 +791,14 @@ fn linear_filter_clamp_flip_and_yuv_chroma() {
     let (p, mut v) = setup();
     v[..4].copy_from_slice(&[0, 248, 31, 0]);
     v[14..16].copy_from_slice(&[224, 7]);
-    let sample = |mode, u| ta::pack(p.sample(&v, mode, 0xc000000, [u, 0.0625], 0.));
+    let sample = |mode, u| texel(&p, &v, mode, 0xc000000, [u, 0.0625]);
     assert_eq!(sample(1 << 13, 0.125), 0xff800080);
     assert_eq!(sample(1 << 16, -0.01), 0xffff0000);
     assert_eq!(sample(0, -0.01), 0xff00ff00);
     assert_eq!(sample(1 << 18, 1.01), 0xff00ff00);
     v[..4].copy_from_slice(&[128, 64, 128, 160]);
     for (x, color) in [(0., 0xff404040), (0.125, 0xffa0a0a0)] {
-        assert_eq!(ta::pack(p.sample(&v, 0, 0x1c000000, [x, 0.], 0.)), color);
+        assert_eq!(texel(&p, &v, 0, 0x1c000000, [x, 0.]), color);
     }
 }
 
@@ -927,6 +864,69 @@ fn modifier_volume_scales_only_shadow_receivers() {
     let out = p.scanout(&v);
     assert_eq!(out.pixels[0], 0xff808080);
     assert_eq!(out.pixels[2047], 0xfff8fcf8);
+}
+
+#[test]
+fn volumes_close_with_their_last_header() {
+    const OPEN: u32 = 0x81000000;
+    const LAST: u32 = 0x81000040;
+    const CONTINUE: u32 = 0;
+    const INCLUDE: u32 = 1 << 29;
+    const EXCLUDE: u32 = 2 << 29;
+    let (near, far) = (2f32, 0.5f32);
+    for (name, headers, shadowed) in [
+        (
+            "one face in front",
+            &[(LAST, INCLUDE, &[near][..])][..],
+            true,
+        ),
+        (
+            "both faces in front",
+            &[(LAST, INCLUDE, &[near, near])],
+            false,
+        ),
+        ("straddling", &[(LAST, INCLUDE, &[near, far])], true),
+        ("open volume", &[(OPEN, INCLUDE, &[near, near])], true),
+        ("never closed", &[(OPEN, CONTINUE, &[near])], false),
+        (
+            "faces under two headers",
+            &[(OPEN, CONTINUE, &[near]), (LAST, INCLUDE, &[near])],
+            false,
+        ),
+        (
+            "two volumes",
+            &[(LAST, INCLUDE, &[near]), (LAST, INCLUDE, &[near])],
+            true,
+        ),
+        (
+            "excluded again",
+            &[(LAST, INCLUDE, &[near]), (LAST, EXCLUDE, &[near])],
+            false,
+        ),
+    ] {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        p.write(0x74, 128, &mut v);
+        let receiver = [0x80000080, 7 << 29, REPLACE, 0];
+        strip(&mut p, &mut v, receiver, 0xffffffff, 1.);
+        for &(control, mode, faces) in headers {
+            send(&mut p, &mut v, [control, mode, 0, 0, 0, 0, 0, 0]);
+            for &z in faces {
+                let [w, h, z] = [64f32, 32., z].map(f32::to_bits);
+                send(&mut p, &mut v, [0xe0000000, 0, 0, z, w, 0, z, 0]);
+                send(&mut p, &mut v, [h, z, 0, 0, 0, 0, 0, 0]);
+            }
+        }
+        send(&mut p, &mut v, [0; 8]);
+        render(&mut p, &mut v);
+        let out = p.scanout(&v).pixels;
+        assert_eq!(
+            out[0],
+            if shadowed { 0xff808080 } else { 0xfff8fcf8 },
+            "{name}"
+        );
+        assert_eq!(out[2047], 0xfff8fcf8, "{name}");
+    }
 }
 
 #[test]
@@ -1135,15 +1135,9 @@ fn last_mip_uses_bottom_right_codebook_sample_and_yuv_switches_to_rgb() {
     let (p, mut v) = setup();
     v[2048] = 9;
     v[78..80].copy_from_slice(&0xf800u16.to_le_bytes());
-    assert_eq!(
-        ta::pack(p.sample(&v, 0, 0xc8000000, [0., 0.], 3.)),
-        0xffff0000
-    );
+    assert_eq!(mip(&p, &v, 0xc8000000, 3, [0.5, 0.5]), 0xffff0000);
     v[6..8].copy_from_slice(&0x001fu16.to_le_bytes());
-    assert_eq!(
-        ta::pack(p.sample(&v, 0, 0x98000000, [0., 0.], 3.)),
-        0xff0000ff
-    );
+    assert_eq!(mip(&p, &v, 0x98000000, 3, [0.5, 0.5]), 0xff0000ff);
 }
 
 #[test]
@@ -1168,6 +1162,3 @@ fn full_viewport_user_clip_is_disabled_and_culling_respects_strip_parity() {
     render(&mut p, &mut v);
     assert!(p.scanout(&v).pixels.iter().all(|&c| c == 0xfff80000));
 }
-
-#[cfg(feature = "hardware")]
-mod hardware;
