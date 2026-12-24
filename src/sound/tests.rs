@@ -67,7 +67,7 @@ fn reset_gates_only_arm_and_release_restarts_it() {
     s.write_mode::<false>(0x2c00, 2, 0);
     s.advance_mode::<false>(TICK, || [0; 2]);
     assert_eq!((s.wave[0x100], s.overshoot), (21, 5));
-    assert_eq!(s.drain_audio().count(), 11);
+    assert_eq!(s.drain_audio(usize::MAX).count(), 11);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn arm_mirrors_ram_and_programs_the_mixer_before_render() {
     assert_eq!(s.read(0x2804, 1), 15);
     assert_eq!(n, 3);
     assert_eq!(
-        s.drain_audio().collect::<Vec<_>>(),
+        s.drain_audio(usize::MAX).collect::<Vec<_>>(),
         [[1, -1], [2, -2], [3, -3]]
     );
 }
@@ -120,7 +120,7 @@ fn late_arm_interrupt_write_leaves_time_to_finish_the_message() {
     s.advance(TICK, || [0; 2]);
     assert!(s.irq());
     assert_eq!(s.wave[0x100], 32);
-    assert_eq!(s.drain_audio().count(), 1);
+    assert_eq!(s.drain_audio(usize::MAX).count(), 1);
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn restore_keeps_partial_tick_instruction_debt_voice_and_queued_pcm() {
     checkpoint.save(&mut writer).unwrap();
     writer.finish().unwrap();
     s.advance(5 * TICK + 1, || [0; 2]);
-    let expected = s.drain_audio().collect::<Vec<_>>();
+    let expected = s.drain_audio(usize::MAX).collect::<Vec<_>>();
     assert_eq!(
         expected,
         [
@@ -198,7 +198,10 @@ fn restore_keeps_partial_tick_instruction_debt_voice_and_queued_pcm() {
     for _ in 0..5 {
         restored.advance(TICK, || [0; 2]);
     }
-    assert_eq!(restored.drain_audio().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        restored.drain_audio(usize::MAX).collect::<Vec<_>>(),
+        expected
+    );
     assert_eq!(restored.wave, s.wave);
 }
 
@@ -216,7 +219,7 @@ fn restore_at_an_undispatched_sample_deadline_preserves_the_tick() {
         .load(&mut retroflux_state::Reader::new(&bytes))
         .unwrap();
     restored.advance_scheduled(448, true, || [0; 2]);
-    assert_eq!(restored.drain_audio().count(), 1);
+    assert_eq!(restored.drain_audio(usize::MAX).count(), 1);
     assert_eq!(restored.cycles_to_sample(), TICK - 448);
 }
 
