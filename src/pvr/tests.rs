@@ -1,12 +1,12 @@
 use super::*;
 
-fn setup() -> (Pvr, Vec<u8>) {
-    (Pvr::default(), vec![0; 8 << 20])
+fn setup() -> (Pvr, Vram) {
+    Default::default()
 }
-fn send(p: &mut Pvr, v: &mut [u8], w: [u32; 8]) -> u32 {
+fn send(p: &mut Pvr, v: &mut Vram, w: [u32; 8]) -> u32 {
     p.ta(0x10000000, &w.map(u32::to_le_bytes).concat(), v)
 }
-fn regs(p: &mut Pvr, v: &mut [u8], writes: &[(u32, u32)]) {
+fn regs(p: &mut Pvr, v: &mut Vram, writes: &[(u32, u32)]) {
     for &(a, d) in writes {
         p.write(a, d, v);
     }
@@ -14,11 +14,11 @@ fn regs(p: &mut Pvr, v: &mut [u8], writes: &[(u32, u32)]) {
 
 /// Draw a texture alone. The first pixel samples `uv`, and later ones move
 /// right in U and down in V by `step`.
-fn textured(p: &Pvr, v: &[u8], tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2]) -> Surface {
+fn textured(p: &Pvr, v: &Vram, tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2]) -> Surface {
     let mut p = p.clone();
     regs(
         &mut p,
-        &mut [],
+        &mut Vram::default(),
         &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16)],
     );
     let mut t = ta::Triangle::default();
@@ -32,13 +32,13 @@ fn textured(p: &Pvr, v: &[u8], tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2])
     }
     let mut pass = ta::Pass::default();
     pass.triangles.push(t);
-    p.render(v, &[pass])
+    p.render_now(&mut v.clone(), &[pass])
 }
-fn texel(p: &Pvr, v: &[u8], tsp: u32, tcw: u32, uv: [f32; 2]) -> u32 {
+fn texel(p: &Pvr, v: &Vram, tsp: u32, tcw: u32, uv: [f32; 2]) -> u32 {
     textured(p, v, tsp, tcw, uv, [0.; 2]).pixels[0]
 }
 /// Sample one mip level of a square texture, which takes linear filtering.
-fn mip(p: &Pvr, v: &[u8], tcw: u32, level: i32, uv: [f32; 2]) -> u32 {
+fn mip(p: &Pvr, v: &Vram, tcw: u32, level: i32, uv: [f32; 2]) -> u32 {
     let step = 2f32.powi(level) / 8.;
     textured(p, v, 1 << 13, tcw, uv, [step; 2]).pixels[0]
 }
@@ -171,7 +171,7 @@ fn macroblock_assembly_and_counter() {
     assert_eq!(p.read(0x150), 2);
     assert_eq!(v[32], 8);
 }
-fn init(p: &mut Pvr, v: &mut [u8]) {
+fn init(p: &mut Pvr, v: &mut Vram) {
     regs(
         p,
         v,
@@ -191,7 +191,7 @@ fn init(p: &mut Pvr, v: &mut [u8]) {
     );
 }
 const REPLACE: u32 = 1 << 29 | 2 << 22 | 1 << 20;
-fn strip(p: &mut Pvr, v: &mut [u8], control: [u32; 4], color: u32, z: f32) {
+fn strip(p: &mut Pvr, v: &mut Vram, control: [u32; 4], color: u32, z: f32) {
     let mut header = [0; 8];
     header[..4].copy_from_slice(&control);
     send(p, v, header);
@@ -213,7 +213,7 @@ fn strip(p: &mut Pvr, v: &mut [u8], control: [u32; 4], color: u32, z: f32) {
     }
     send(p, v, [0; 8]);
 }
-fn render(p: &mut Pvr, v: &mut [u8]) {
+fn render(p: &mut Pvr, v: &mut Vram) {
     p.write(0x14, 1, v);
     assert_eq!(p.advance(1500000, v) & 7, 7);
 }
@@ -413,7 +413,7 @@ fn flycast_trace() {
     assert_eq!(trace, include_str!("trace.txt"));
 }
 
-fn write_word(v: &mut [u8], addr: usize, value: u32) {
+fn write_word(v: &mut Vram, addr: usize, value: u32) {
     for (i, b) in value.to_le_bytes().into_iter().enumerate() {
         v[narrow(addr + i)] = b;
     }
@@ -445,7 +445,7 @@ fn render_deadline_latches_target_and_restore() {
     assert_eq!(q.advance(1, &mut copy), 7);
     assert_eq!(word(&v, 0x10000), 0x07e007e0);
     assert_eq!(word(&v, 0x30000), 0);
-    assert_eq!(copy, v);
+    assert!(copy[..] == v[..]);
     assert_eq!(p.advance(1, &mut v), 0);
 }
 
@@ -522,7 +522,7 @@ fn rectangular_twiddle_palette_banks_stride_vq_and_mips() {
     );
     v[33] = 2;
     v[66] = 0x55;
-    let pixel = |v: &[u8], tsp: u32, tcw: u32| texel(&p, v, tsp, tcw, [9. / 16., 0.]);
+    let pixel = |v: &Vram, tsp: u32, tcw: u32| texel(&p, v, tsp, tcw, [9. / 16., 0.]);
     assert_eq!(pixel(&v, 8, 5 << 27 | 0x25 << 21), 0xff112233);
     assert_eq!(pixel(&v, 8, 6 << 27 | 3 << 25), 0xff445566);
     v[128..130].copy_from_slice(&0xf800u16.to_le_bytes());
@@ -532,6 +532,68 @@ fn rectangular_twiddle_palette_banks_stride_vq_and_mips() {
     assert_eq!(texel(&p, &v, 0, 0xc8000000, [0.125, 0.]), 0xff00ff00);
     v[16..18].copy_from_slice(&0x1fu16.to_le_bytes());
     assert_eq!(mip(&p, &v, 0x88000000, 1, [0.125, 0.125]), 0xff0000ff);
+}
+
+#[test]
+fn every_byte_a_texture_reads_reaches_the_gpu() {
+    let mut p = Pvr::default();
+    p.open_gpu().unwrap();
+    regs(
+        &mut p,
+        &mut Vram::default(),
+        &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16), (0xe4, 31)],
+    );
+    let triangle = |tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2]| {
+        let mut t = ta::Triangle::default();
+        t.m.pcw = 8;
+        t.m.isp = 7 << 29;
+        t.m.tsp[0] = REPLACE | tsp;
+        t.m.tcw[0] = tcw;
+        for (v, (x, y)) in t.v.iter_mut().zip([(0f32, 0f32), (128., 0.), (0., 128.)]) {
+            (v.x, v.y, v.z) = (x, y, 1.);
+            v.attr[0].uv = [uv[0] + (x - 0.5) * step[0], uv[1] + (y - 0.5) * step[1]];
+        }
+        t
+    };
+    // Drawing these first uploads all of memory.
+    let everything = [0, 2, 4, 6].map(|mib: u32| {
+        let tcw = 1 << 27 | 1 << 26 | mib << 17;
+        triangle(7 << 3 | 7, tcw, [0.; 2], [0.; 2])
+    });
+    let mut vram = Vram::default();
+    for (i, b) in vram.iter_mut().enumerate() {
+        *b = ((i as u32).wrapping_mul(0x9e37_79b9) >> 24) as u8;
+    }
+    let mut distinct = std::collections::BTreeSet::new();
+    for format in [1, 3, 5, 6] {
+        for flags in 0..16u32 {
+            for size in [7 << 3, 7, 5 << 3 | 5] {
+                // Mipmaps, VQ, planar, stride. The last page wraps to the first.
+                let tcw = flags >> 2 << 30 | format << 27 | (flags & 3) << 25 | 0x1f_fe01;
+                let texel = [size >> 3, size & 7].map(|n| 1. / (8u32 << n) as f32);
+                // The first pixel is the last texel, and the rest go around.
+                let uv = texel.map(|n| 1. - n / 2.);
+                // Only a linear filter reads the smaller levels.
+                let (filter, step) = if tcw >> 31 == 0 {
+                    (0, [1. / 64., 1. / 32.])
+                } else {
+                    (1 << 13, [texel[0] * 5., texel[1] * 5.])
+                };
+                let t = triangle(size | filter, tcw, uv, step);
+                let mut draw = |triangles: Vec<ta::Triangle>| {
+                    let mut pass = ta::Pass::default();
+                    pass.triangles = triangles;
+                    // A new mirror starts with nothing on the GPU.
+                    p.clone().render_now(&mut vram, &[pass]).pixels
+                };
+                let partial = draw(vec![t.clone()]);
+                let whole = draw([&everything[..], &[t]].concat());
+                assert!(partial == whole, "tcw {tcw:08x} size {size:02x}");
+                distinct.extend(partial);
+            }
+        }
+    }
+    assert!(distinct.len() > 1000, "{}", distinct.len());
 }
 
 #[test]
@@ -634,7 +696,7 @@ fn varying_depth_modulation_uses_tile_planes_at_half_byte_boundaries() {
     }
     let mut pass = ta::Pass::default();
     pass.triangles.push(t);
-    let surface = p.render(&vram, &[pass]);
+    let surface = p.render_now(&mut vram, &[pass]);
     assert_eq!(surface.pixels[6] & 255, 63);
     assert_eq!(surface.pixels[64] & 255, 64);
 }
@@ -777,11 +839,11 @@ fn linear_minification_spreads_two_samples_along_the_major_axis() {
 #[test]
 fn linear_filter_weighs_unquantized_channels() {
     let (p, mut v) = setup();
-    let at = |v: &[u8], x: f32| texel(&p, v, 1 << 13, 0x0c000000, [x / 8., 0.0625]);
+    let at = |v: &Vram, x: f32| texel(&p, v, 1 << 13, 0x0c000000, [x / 8., 0.0625]);
     v[..4].copy_from_slice(&[0, 0, 255, 255]);
     assert_eq!(at(&v, 1.), 0xff808080);
     assert_eq!(at(&v, 0.75), 0xff404040);
-    let at = |v: &[u8], x: f32| texel(&p, v, 1 << 13, 0x14000000, [x / 8., 0.0625]);
+    let at = |v: &Vram, x: f32| texel(&p, v, 1 << 13, 0x14000000, [x / 8., 0.0625]);
     v[..4].copy_from_slice(&[0x00, 0xf4, 0x00, 0xf6]);
     assert_eq!(at(&v, 1.) >> 16, 0xff55);
 }

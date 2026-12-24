@@ -28,11 +28,11 @@ struct Material {
 struct Volume { edge: array<vec4f, 3>, depth: vec4f }
 
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var<storage, read> ram: array<u32>;
-@group(0) @binding(2) var<storage, read> tables: array<u32>;
-@group(0) @binding(3) var<storage, read> materials: array<Material>;
-@group(0) @binding(4) var<storage, read> volumes: array<Volume>;
-@group(0) @binding(5) var<storage, read> bins: array<u32>;
+@group(2) @binding(0) var<storage, read> ram: array<u32>;
+@group(0) @binding(1) var<storage, read> tables: array<u32>;
+@group(0) @binding(2) var<storage, read> materials: array<Material>;
+@group(0) @binding(3) var<storage, read> volumes: array<Volume>;
+@group(0) @binding(4) var<storage, read> bins: array<u32>;
 @group(1) @binding(0) var accumulation: texture_2d<f32>;
 
 // Fixed per pipeline, so that a plain opaque draw keeps early depth rejection.

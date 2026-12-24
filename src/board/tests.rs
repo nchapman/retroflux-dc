@@ -878,7 +878,7 @@ fn a_completed_render_is_in_vram_before_anything_can_observe_it() {
         assert_eq!(observe(&mut actual), seen, "{name}");
         actual.end_field();
         expected.end_field();
-        assert!(actual.vram == expected.vram, "{name}");
+        assert!(actual.vram[..] == expected.vram[..], "{name}");
     }
 }
 
@@ -915,7 +915,7 @@ fn only_accesses_to_the_picture_wait_for_a_completed_render() {
             assert_eq!(actual.pvr.is_landing(), !waits, "{addr:x}");
             actual.end_field();
             expected.end_field();
-            assert!(actual.vram == expected.vram, "{addr:x}");
+            assert!(actual.vram[..] == expected.vram[..], "{addr:x}");
         }
     }
 }

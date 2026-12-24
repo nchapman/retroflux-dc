@@ -80,7 +80,7 @@ fn swap_marks_the_field_but_the_frontend_reads_the_final_render() {
     let (mut p, mut v) = setup();
     init(&mut p, &mut v);
     regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
-    let draw = |p: &mut Pvr, v: &mut [u8], color| {
+    let draw = |p: &mut Pvr, v: &mut Vram, color| {
         p.write(0x144, 1 << 31, v);
         strip(p, v, [0x80000000, 7 << 29, REPLACE, 0], color, 1.);
         p.write(0x14, 1, v);
@@ -158,7 +158,7 @@ fn partial_strip_then_pending_render_and_yuv_resume() {
         assert_eq!(dev.advance(1, ram) & 7, 7);
         assert_eq!(dev.scanout(ram).pixels, vec![0xfff80000; 2048]);
     }
-    assert_eq!(v, other);
+    assert!(v[..] == other[..]);
     assert_eq!(encode(&p), encode(&q));
 }
 
@@ -180,7 +180,7 @@ fn field_render_latches_textures_and_preserves_pending_state_at_each_barrier() {
         );
         let mut concurrent = sync.clone();
         let mut other = vram.clone();
-        let step = |p: &mut Pvr, v: &mut [u8]| {
+        let step = |p: &mut Pvr, v: &mut Vram| {
             #[cfg(feature = "profile")]
             crate::profile::take();
             p.write(0x14, 1, v);
@@ -206,7 +206,7 @@ fn field_render_latches_textures_and_preserves_pending_state_at_each_barrier() {
             concurrent.advance(1_500_000, &mut other),
             sync.advance(1_500_000, &mut vram)
         );
-        assert_eq!(vram, other);
+        assert!(vram[..] == other[..]);
     }
 }
 
