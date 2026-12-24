@@ -530,3 +530,30 @@ fn profile_separates_sector_read_ahead_from_pio_consumption() {
     assert_eq!(counts["dc.media.sectors_read"], 0);
     assert_eq!(counts["dc.gdrom.pio_words"], 4);
 }
+
+#[test]
+fn each_dma_burst_drops_the_code_it_overwrites() {
+    let image = Image::new();
+    let mut board = crate::board::Board::retail(image.gdi());
+    let d = &mut board.drive;
+    d.write(0x7084, 1, 1);
+    packet(d, &[0x30, 0x20, 0, 0xb0, 0x5e, 0, 0, 0, 0, 0, 17]);
+    for (reg, val) in [
+        (0x7404, 0x0c01_0000),
+        (0x7408, 17 * 2048),
+        (0x740c, 1),
+        (0x7414, 1),
+        (0x7418, 1),
+    ] {
+        d.write(reg, 4, val);
+    }
+    // Code in the second burst of four.
+    board.mark_code_word(0x0c01_0000 + 10240);
+    let epoch = board.global_code_epoch();
+    const BURST_CYCLES: u32 = 1_137_778;
+    board.advance_slice(BURST_CYCLES);
+    assert_eq!(board.global_code_epoch(), epoch);
+    board.advance_slice(BURST_CYCLES);
+    assert_ne!(board.global_code_epoch(), epoch);
+    assert!(board.drive_dma_active());
+}

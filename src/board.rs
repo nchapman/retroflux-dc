@@ -165,7 +165,13 @@ impl Board {
     }
 
     fn advance_devices(&mut self, cycles: u32, dispatch: bool) {
-        if self.drive.advance(cycles, &mut self.ram) {
+        let start = self.drive.dma_address();
+        let complete = self.drive.advance(cycles, &mut self.ram);
+        let written = self.drive.dma_address().wrapping_sub(start);
+        if written != 0 {
+            self.device_wrote(start, written);
+        }
+        if complete {
             self.fetch_line.invalidate();
             self.holly.raise(1 << 14);
         }

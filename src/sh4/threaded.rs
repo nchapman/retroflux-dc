@@ -661,13 +661,16 @@ impl BlockCache {
         macro_rules! touch {
             ($pc:expr) => {{
                 let pc: u32 = $pc;
-                if icache_on && pc & !31 != last_ic_base {
+                if icache_on
+                    && pc & !31 != last_ic_base
+                    && let Some(line) = board.icache_line(pc)
+                {
                     touches.push(op_start + out_len);
                     emit!(
                         &mut self.arena,
                         Op {
                             handler: op_icache_touch::<Dispatch>,
-                            data: pack(0, 0, (pc >> 5 & 0xff) as u16, pc & 0x1fff_ffe0),
+                            data: pack(0, 0, u16::from(line), pc & 0x1fff_ffe0),
                         },
                     );
                 }
@@ -701,6 +704,13 @@ impl BlockCache {
 
             // Handle delayed branches (BRA, BSR, BT/S, BF/S, JMP, JSR, BRAF, BSRF, RTS).
             if cls == Class::Control {
+                if folds_stale_code(board, pc, op) {
+                    if raw_len == 0 {
+                        return false;
+                    }
+                    stop_before!();
+                    break;
+                }
                 // Unconditional direct delayed branch: BRA / BSR
                 if op >> 13 == 5 {
                     let Some(slot_op) = board.fetch_ram_word(pc.wrapping_add(2)) else {
@@ -1145,6 +1155,42 @@ impl BlockCache {
         self.decoded.push(s.clone());
         true
     }
+}
+
+/// A branch at `pc` folds others whose cached instructions differ from RAM.
+/// Only single steps notice when such a line is replaced.
+fn folds_stale_code(board: &Board, pc: u32, op: u16) -> bool {
+    let next = pc.wrapping_add(4);
+    let exits = if op >> 13 == 5 {
+        let target = next.wrapping_add_signed(i32::from((op << 4) as i16) >> 3);
+        [target, target]
+    } else if op & 0xf900 == 0x8900 {
+        let fall = if op & 0x400 == 0 {
+            pc.wrapping_add(2)
+        } else {
+            next
+        };
+        [next.wrapping_add_signed(i32::from(op as i8) * 2), fall]
+    } else {
+        return false;
+    };
+    exits.into_iter().any(|mut addr| {
+        for _ in 0..5 {
+            if addr >> 12 != pc >> 12 || addr & 4095 > 4092 {
+                break;
+            }
+            if board.is_stale_code(addr) || board.is_stale_code(addr + 2) {
+                return true;
+            }
+            match board.peek_code(addr) {
+                Some(branch) if branch >> 12 == 10 && branch != 0xaffe => {
+                    addr = addr.wrapping_add_signed(4 + (i32::from((branch << 4) as i16) >> 3));
+                }
+                _ => break,
+            }
+        }
+        false
+    })
 }
 
 fn fold_trampoline(
