@@ -37,7 +37,17 @@ We emulate the SH-4 operand and instruction caches on every access. Flycast does
 
 Fat LTO gained under 1%. A persistent render thread would save at most 0.5%. An AICA DSP predecode patch gave no reliable gain.
 
-**Next steps:** the decision above; keeping hot guest state in host registers across handlers; folding ARM7 idle loops; fewer sound settles.
+Folding ARM7 idle loops is not worth building: a review found nothing to fold in Taxi gameplay.
+
+**Next steps**, from three expert reviews:
+
+1. The cache decision above. The Sonic failure came from restoring a state whose dirty operand lines never reached RAM. Write them back on load. Timings of the experiment from saved windows are invalid for the same reason; full replays are not.
+2. Predecode the AICA DSP, then the ARM7. The sound worker falls behind, so about 27% of sound ticks run on the main thread.
+3. Restore into a reusable spare machine. A save takes about 15 ms and a restore 25 ms, too slow for run-ahead.
+4. Take render-to-texture off the stepping thread, and keep targets of several sizes.
+5. Test more titles, with random delays injected into the worker threads. One title hid several drawing errors.
+
+A static interpreter may beat Flycast as recorded. The reviewers do not expect it to beat threaded Flycast.
 
 ## Reproduction and gates
 
@@ -53,6 +63,6 @@ mise run profile -- --window "$SONIC_CHD" target/speed/sonic-val.bin "$SONIC_OUT
 `tools/profile-replay.sh` times the normal release build, then collects counters in a separate `--features profile` build that **bypasses the threaded interpreter**. Use temporary non-profile instrumentation or main-thread-only samples for production dispatch questions. Do not mistake worker CPU samples for wall-clock stalls.
 
 - Local held-out windows under `target/speed/`: `route-95.bin`, `route-2501.bin`, `taxi-val.bin`, `sonic-val.bin`. The first three use Taxi. Compare `cases[0].digest` between two builds on one machine; the older `*-pivot1.json` digests include software-drawn pictures. Train PGO only on `taxi.bin` and `sonic.bin`, using the Rust toolchain's `llvm-profdata`, not an older system LLVM. Local helpers `target/paired/train.sh` and `target/paired-perf.sh` are scratch scripts; inspect before reuse and use fresh output names to avoid overwrites.
-- Full replay expected Rust digest on an Apple M4 Max: `47758a70e9ac60efec779af199b697da337875dde76eeffef2984fdb585e0d37`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `602a8d24…79d4` when the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
+- Full replay expected Rust digest on an Apple M4 Max: `acd430a82297fb7911009194d170902f32e28e860e7c8822f7af4cb4c4304c6b`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `47758a70…0d37` when table fog and other drawing errors were fixed, and `602a8d24…79d4` before the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
 - Before landing code: run `mise run check`, full workspace tests, `mise run build:export`, `mise run test:parity`, benchmarks and review. Use separate Cargo target directories for worktrees.
 - **Flycast acceptance is separate and blocked.** `mise run lab -- --local retroflux.local.toml verify` returned `no project suites match this selection`. See `docs/gl-investigation.md` and `suites/gameplay/README.md`. Do not claim Flycast parity from Rust digest matches. Do not substitute scripted input or change the pinned reference to manufacture a pass.
