@@ -8,7 +8,6 @@
 //! storeq.cpp and flashrom.{h,cpp} carry Flycast GPL-2.0-or-later notices.
 
 pub(crate) mod ahead;
-mod cache;
 #[cfg(test)]
 mod differential;
 mod dma;
@@ -19,6 +18,7 @@ mod maple_bus;
 mod mmu;
 mod onchip;
 mod poll;
+mod ram;
 #[cfg(test)]
 mod tests;
 
@@ -36,15 +36,16 @@ pub(crate) struct Board {
     boot: Box<[u8]>,
     firmware: Option<firmware::Firmware>,
     flash: Flash,
-    ram: Box<[u8]>,
+    ram: Box<[u8; ram::RAM_SIZE]>,
     vram: crate::pvr::Vram,
     pub(crate) sound: crate::sound::Deferred,
     cdda: [i16; 1176],
     cdda_pos: usize,
     queues: [u8; 64],
     ocr: Box<[u8]>,
-    fetch_line: cache::FetchLine,
-    caches: cache::Caches,
+    code: ram::CodeMap,
+    // All zero, except between loading an older state and draining it.
+    caches: Box<[ram::CacheLine]>,
     mmu: Mmu,
     chip: OnChip,
     holly: Holly,
@@ -58,7 +59,7 @@ pub(crate) struct Board {
 }
 
 crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
- skip {boot,fetch_line,ahead}
+ skip {boot,code,ahead}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
 
@@ -73,17 +74,17 @@ impl Board {
         assert_eq!(boot.len(), 2 * MIB, "expected 2 MiB boot ROM");
         Self {
             boot,
-            fetch_line: cache::FetchLine::default(),
+            code: ram::CodeMap::default(),
             firmware: None,
             flash: Flash::default(),
-            ram: vec![0; 16 * MIB].into_boxed_slice(),
+            ram: vec![0; ram::RAM_SIZE].try_into().unwrap(),
             vram: Default::default(),
             sound: crate::sound::Deferred::default(),
             cdda: [0; 1176],
             cdda_pos: 1176,
             queues: [0; 64],
             ocr: vec![0; 8192].into_boxed_slice(),
-            caches: cache::Caches::default(),
+            caches: vec![ram::CacheLine::default(); ram::CACHE_LINES].into_boxed_slice(),
             mmu: Mmu::default(),
             chip: OnChip::default(),
             holly: Holly::default(),
@@ -97,7 +98,7 @@ impl Board {
     }
 
     pub(crate) fn ram(&self) -> &[u8] {
-        &self.ram
+        &self.ram[..]
     }
     pub(crate) fn vram(&self) -> &[u8] {
         &self.vram
@@ -166,13 +167,12 @@ impl Board {
 
     fn advance_devices(&mut self, cycles: u32, dispatch: bool) {
         let start = self.drive.dma_address();
-        let complete = self.drive.advance(cycles, &mut self.ram);
+        let complete = self.drive.advance(cycles, &mut self.ram[..]);
         let written = self.drive.dma_address().wrapping_sub(start);
         if written != 0 {
             self.device_wrote(start, written);
         }
         if complete {
-            self.fetch_line.invalidate();
             self.holly.raise(1 << 14);
         }
         self.update_drive_irq();
@@ -223,7 +223,7 @@ impl Board {
     fn load(&mut self, addr: u32, size: usize) -> u32 {
         let off = addr as usize;
         match addr >> 24 {
-            0x0c..=0x0f => get(&self.ram, off & 0xff_ffff, size),
+            0x0c..=0x0f => get(&self.ram[..], off & 0xff_ffff, size),
             0x04..=0x07 | 0x11 | 0x13 => {
                 let index = self.video_offset(addr).0;
                 self.pvr.land_at(index, &mut self.vram);
@@ -257,7 +257,6 @@ impl Board {
                 get(&self.ocr, self.mmu.ocr_offset(addr), size)
             }
             0xe0..=0xe3 => get(&self.queues, off & 63, size),
-            0xf0 | 0xf1 | 0xf4 | 0xf5 => self.caches.array(addr),
             0xf2 | 0xf3 | 0xf6 | 0xf7 => self.mmu.array(addr),
             0xff if addr < 0xff01_0000 => self.mmu.read(addr & 0xffff),
             0xff => self.chip.read(addr),
@@ -268,13 +267,7 @@ impl Board {
     fn store(&mut self, addr: u32, size: usize, value: u32) {
         let off = addr as usize;
         match addr >> 24 {
-            0x0c..=0x0f => {
-                let ram_off = off & 0xff_ffff;
-                put(&mut self.ram, ram_off, size, value);
-                if self.is_code_word(ram_off) {
-                    self.fetch_line.invalidate();
-                }
-            }
+            0x0c..=0x0f => self.store_ram(addr, size, value),
             0x04..=0x07 | 0x11 | 0x13 => {
                 let (index, banked) = self.video_offset(addr);
                 self.pvr.land_at(index, &mut self.vram);
@@ -312,21 +305,11 @@ impl Board {
             0xe0..=0xe3 => put(&mut self.queues, off & 63, size, value),
             0xf2 | 0xf3 | 0xf6 | 0xf7 => self.mmu.write_array(addr, value),
             0xff if addr < 0xff01_0000 => {
-                if addr == 0xff00_001c {
-                    self.caches.invalidate(value);
-                }
-                if matches!(addr, 0xff00_0010 | 0xff00_001c) {
-                    self.fetch_line.invalidate();
-                } else {
-                    self.fetch_line.clear_last();
-                }
-                // Games set QACR before most store queue bursts, so forget the
-                // operand lines only when how they are found changes.
-                let before = self.operand_control();
+                let translating = self.mmu.translating();
                 self.mmu.write(addr & 0xffff, value);
-                let invalidated = addr == 0xff00_001c && value & 8 != 0;
-                if invalidated || self.operand_control() != before {
-                    self.refresh_fast_ocache();
+                if self.mmu.translating() != translating {
+                    self.code.invalidate();
+                    self.refresh_direct_ram();
                 }
             }
             0xff if addr >> 16 == 0xffa0 => self.write_dmac(addr & 0xffff, value),
@@ -342,230 +325,50 @@ impl Board {
     fn direct_mapping(&self, addr: u32) -> bool {
         match addr >> 29 {
             4 | 5 => self.mmu.privileged,
-            0..=3 => addr < 0x7c00_0000 && self.mmu.read(0x10) & 1 == 0,
+            0..=3 => addr < 0x7c00_0000 && !self.mmu.translating(),
             _ => false,
         }
     }
 
-    fn ram_opcode(&self, phys: u32) -> u16 {
-        debug_assert_eq!(phys & 1, 0);
-        let words = self.ram.as_chunks::<2>().0;
-        u16::from_le_bytes(words[(phys as usize & 0xff_ffff) >> 1])
-    }
-
     #[inline]
-    fn map_data(&mut self, addr: u32, size: usize, access: Access) -> Result<(u32, u32), Fault> {
+    fn map_data(&mut self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
         if addr as usize & (size - 1) == 0 && self.direct_mapping(addr) {
-            return Ok((addr & 0x1fff_ffff, 8));
+            return Ok(addr & 0x1fff_ffff);
         }
         self.mmu.translate(addr, size, access)
     }
 
     fn read(&mut self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
-        let mapped = if access == Access::Read {
+        let phys = if access == Access::Read {
             self.map_data(addr, size, access)?
         } else {
             self.mmu.translate(addr, size, access)?
         };
-        self.sync(mapped.0, None)?;
-        Ok(self.read_mapped(addr, size, access, mapped))
-    }
-    fn read_mapped(
-        &mut self,
-        addr: u32,
-        size: usize,
-        access: Access,
-        (phys, policy): (u32, u32),
-    ) -> u32 {
-        if let Some(index) = self.caches.index(self.mmu.ccr(), addr, policy, access) {
-            let value = self.read_cached(index, phys, size);
-            if access == Access::Read {
-                self.remember_line(index, addr, false);
-            }
-            return value;
-        }
-        self.load(phys, size)
+        self.sync(phys, None)?;
+        Ok(self.load(phys, size))
     }
     fn write(&mut self, addr: u32, size: usize, value: u32) -> Result<(), Fault> {
-        let mapped = self.map_data(addr, size, Access::Write)?;
-        self.sync(mapped.0, Some(value))?;
-        self.write_mapped(addr, size, value, mapped)
-    }
-    fn write_mapped(
-        &mut self,
-        addr: u32,
-        size: usize,
-        value: u32,
-        (phys, policy): (u32, u32),
-    ) -> Result<(), Fault> {
-        if matches!(phys >> 24, 0xf0 | 0xf1 | 0xf4 | 0xf5) {
-            return self.write_cache_array(phys, value);
-        }
-        let ccr = self.mmu.ccr();
-        if let Some(index) = self.caches.index(ccr, addr, policy, Access::Write) {
-            let copy_back = policy & 1 == 0
-                && if addr >> 29 == 4 {
-                    ccr & 4 != 0
-                } else {
-                    ccr & 2 == 0
-                };
-            if copy_back {
-                self.fill(index, phys);
-                self.caches.write(index, phys, size, value, true);
-                self.remember_line(index, addr, true);
-                return Ok(());
-            }
-            if self.caches.hit(index, phys) {
-                self.caches.write(index, phys, size, value, false);
-            }
-        }
+        let phys = self.map_data(addr, size, Access::Write)?;
+        self.sync(phys, Some(value))?;
         self.store(phys, size, value);
         Ok(())
     }
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_read32(&self, addr: u32) -> Option<u32> {
-        let line = self.fetch_line.operand_line(addr);
-        let at = self.fetch_line.reads.find(line, addr, 4)?;
-        let bytes = self.caches.data[line][at..at + 4].try_into();
-        Some(u32::from_le_bytes(bytes.unwrap()))
-    }
 
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_write32(&mut self, addr: u32, value: u32) -> bool {
-        let line = self.fetch_line.operand_line(addr);
-        if let Some(at) = self.fetch_line.writes.find(line, addr, 4) {
-            self.caches.data[line][at..at + 4].copy_from_slice(&value.to_le_bytes());
-            return true;
+    /// Send the store queue that `dst` selects there.
+    #[inline]
+    fn flush_queue(&mut self, dst: u32) -> Result<(), Fault> {
+        let queue = (dst & 32) as usize;
+        self.sync_burst(dst, queue)?;
+        if matches!(dst >> 24, 0x10 | 0x12) {
+            let burst = &self.queues[queue..queue + 32];
+            self.holly.raise(self.pvr.ta(dst, burst, &mut self.vram));
+            return Ok(());
         }
-        if addr >> 26 == 0x38 && addr & 3 == 0 && self.fetch_line.fast_ocache != 0 {
-            let off = (addr & 63) as usize;
-            self.queues[off..off + 4].copy_from_slice(&value.to_le_bytes());
-            return true;
+        for offset in (0..32).step_by(4) {
+            let word = get(&self.queues, queue + offset as usize, 4);
+            self.store(dst + offset, 4, word);
         }
-        false
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_read16(&self, addr: u32) -> Option<u16> {
-        let line = self.fetch_line.operand_line(addr);
-        let at = self.fetch_line.reads.find(line, addr, 2)?;
-        let bytes = self.caches.data[line][at..at + 2].try_into();
-        Some(u16::from_le_bytes(bytes.unwrap()))
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_write16(&mut self, addr: u32, value: u16) -> bool {
-        let line = self.fetch_line.operand_line(addr);
-        if let Some(at) = self.fetch_line.writes.find(line, addr, 2) {
-            self.caches.data[line][at..at + 2].copy_from_slice(&value.to_le_bytes());
-            return true;
-        }
-        false
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_read8(&self, addr: u32) -> Option<u8> {
-        let line = self.fetch_line.operand_line(addr);
-        let at = self.fetch_line.reads.find(line, addr, 1)?;
-        Some(self.caches.data[line][at])
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_write8(&mut self, addr: u32, value: u8) -> bool {
-        let line = self.fetch_line.operand_line(addr);
-        if let Some(at) = self.fetch_line.writes.find(line, addr, 1) {
-            self.caches.data[line][at..at + 1].copy_from_slice(&value.to_le_bytes());
-            return true;
-        }
-        false
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_read64(&self, addr: u32) -> Option<u64> {
-        let line = self.fetch_line.operand_line(addr);
-        let at = self.fetch_line.reads.find(line, addr, 8)?;
-        let bytes = self.caches.data[line][at..at + 8].try_into();
-        Some(u64::from_le_bytes(bytes.unwrap()))
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn pref_fast(&mut self, addr: u32) -> Result<(), Fault> {
-        if addr >> 26 == 0x38 {
-            if self.fetch_line.fast_ocache != 0 {
-                // MMU off & privileged: SQ destination comes from QACR0/QACR1!
-                let qacr = if addr & 32 == 0 {
-                    self.mmu.read(0x38)
-                } else {
-                    self.mmu.read(0x3c)
-                };
-                let dst = ((qacr & 0x1c) << 24) | (addr & 0x03ff_ffe0);
-                self.sync_burst(dst, (addr & 32) as usize)?;
-                if matches!(dst >> 24, 0x10 | 0x12) {
-                    let i = (addr & 32) as usize;
-                    self.holly
-                        .raise(self.pvr.ta(dst, &self.queues[i..i + 32], &mut self.vram));
-                    return Ok(());
-                }
-                for offset in (0..32).step_by(4) {
-                    let word = get(&self.queues, ((addr & 32) + offset) as usize, 4);
-                    self.store(dst + offset, 4, word);
-                }
-                return Ok(());
-            }
-            return self.cache(0x0083, addr);
-        }
-        self.prefetch(addr)
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
-    pub(crate) fn try_write64(&mut self, addr: u32, value: u64) -> bool {
-        let line = self.fetch_line.operand_line(addr);
-        if let Some(at) = self.fetch_line.writes.find(line, addr, 8) {
-            self.caches.data[line][at..at + 8].copy_from_slice(&value.to_le_bytes());
-            return true;
-        }
-        if addr >> 26 == 0x38 && addr & 7 == 0 && self.fetch_line.fast_ocache != 0 {
-            let off = (addr & 63) as usize;
-            self.queues[off..off + 8].copy_from_slice(&value.to_le_bytes());
-            return true;
-        }
-        false
+        Ok(())
     }
 }
 
@@ -597,34 +400,25 @@ impl Bus for Board {
         self.read(addr, 4, Access::Read)
     }
     // An SH-4 doubleword performs one translation, followed by two bus
-    // beats. Check each beat against its own cache line and device bank.
+    // beats. Check each beat against its own device bank.
     fn read64(&mut self, addr: u32) -> Result<u64, Fault> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::BusReads, 1);
-        let (phys, policy) = self.map_data(addr, 4, Access::Read)?;
+        let phys = self.map_data(addr, 4, Access::Read)?;
         self.sync(phys, None)?;
-        let lo = self.read_mapped(addr, 4, Access::Read, (phys, policy));
-        let hi = self.read_mapped(
-            addr.wrapping_add(4),
-            4,
-            Access::Read,
-            (phys.wrapping_add(4), policy),
-        );
+        let lo = self.load(phys, 4);
+        let hi = self.load(phys.wrapping_add(4), 4);
         Ok(u64::from(lo) | (u64::from(hi) << 32))
     }
     fn write64(&mut self, addr: u32, value: u64) -> Result<(), Fault> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::BusWrites, 1);
-        let (phys, policy) = self.map_data(addr, 4, Access::Write)?;
+        let phys = self.map_data(addr, 4, Access::Write)?;
         self.sync(phys, Some(value as u32))?;
         self.sync(phys.wrapping_add(4), Some((value >> 32) as u32))?;
-        self.write_mapped(addr, 4, value as u32, (phys, policy))?;
-        self.write_mapped(
-            addr.wrapping_add(4),
-            4,
-            (value >> 32) as u32,
-            (phys.wrapping_add(4), policy),
-        )
+        self.store(phys, 4, value as u32);
+        self.store(phys.wrapping_add(4), 4, (value >> 32) as u32);
+        Ok(())
     }
     fn write8(&mut self, addr: u32, value: u8) -> Result<(), Fault> {
         #[cfg(feature = "profile")]
@@ -646,29 +440,19 @@ impl Bus for Board {
         let phys = addr & 0x1fff_ffff;
         if phys & 0x1c00_0001 != 0x0c00_0000
             || phys >> 16 == 0x0c00 // boot RAM isn't write-protected
-            || self.mmu.read(0x10) & 1 != 0
+            || self.mmu.translating()
             || addr >> 29 >= 6
         {
             return None;
-        }
-        if let Some(index) = self.caches.index(self.mmu.ccr(), addr, 8, Access::Fetch)
-            && self.caches.hit(index, phys)
-        {
-            return Some(self.caches.read(index, phys, 2) as u16);
         }
         Some(self.ram_opcode(phys))
     }
     #[inline(always)]
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
-        if let Some(op) = self.fetch_line.get(addr) {
-            return Ok(op);
-        }
-        // Before the instruction cache is enabled, privileged P1 RAM
-        // fetches need neither translation nor a line lookup.
-        if addr & 0xfc00_0001 == 0x8c00_0000 && self.mmu.privileged && self.mmu.ccr() & 0x100 == 0 {
+        if self.direct_ram(addr, 2).is_some() {
             return Ok(self.ram_opcode(addr));
         }
-        self.fetch_miss(addr)
+        Ok(self.read(addr, 2, Access::Fetch)? as u16)
     }
     fn bios(&mut self, cpu: &mut crate::sh4::Cpu) -> Result<(), Fault> {
         self.dispatch_bios(cpu)
@@ -680,11 +464,9 @@ impl Bus for Board {
     fn status(&mut self, sr: u32) {
         let priv_now = sr & (1 << 30) != 0;
         if priv_now != self.mmu.privileged {
-            self.fetch_line.invalidate();
+            self.code.invalidate();
             self.mmu.privileged = priv_now;
-            self.refresh_fast_ocache();
-        } else {
-            self.fetch_line.clear_last();
+            self.refresh_direct_ram();
         }
     }
     fn event(&mut self, offset: u32, value: u32) {
@@ -697,21 +479,13 @@ impl Bus for Board {
         match op & 0xf0ff {
             0x38 if op == 0x38 => self.mmu.ldtlb()?,
             0x83 if addr >> 26 == 0x38 => {
-                let (dst, _) = self.mmu.translate(addr & !31, 4, Access::Flush)?;
-                self.sync_burst(dst, (addr & 32) as usize)?;
-                if matches!(dst >> 24, 0x10 | 0x12) {
-                    let i = (addr & 32) as usize;
-                    self.holly
-                        .raise(self.pvr.ta(dst, &self.queues[i..i + 32], &mut self.vram));
-                    return Ok(());
-                }
-                for offset in (0..32).step_by(4) {
-                    let word = get(&self.queues, ((addr & 32) + offset) as usize, 4);
-                    self.store(dst + offset, 4, word);
-                }
+                let dst = self.mmu.translate(addr & !31, 4, Access::Flush)?;
+                self.flush_queue(dst)?;
             }
-            0x83 => self.prefetch(addr)?,
-            0x93 | 0xa3 | 0xb3 => self.maintain(op as u8, addr)?,
+            // Fetching a line has no effect without a cache. Maintaining one
+            // still checks its address, as hardware does and Flycast does not.
+            0x83 => (),
+            0x93 | 0xa3 | 0xb3 => _ = self.mmu.translate(addr, 1, Access::Write)?,
             _ => return Err(Fault::Illegal),
         }
         Ok(())

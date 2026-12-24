@@ -164,15 +164,13 @@ fn running_ahead_keeps_device_interrupts_on_their_instruction() {
     // Vertical blank and scanline, then a timed render.
     let video = [(0xa05f_6930, 0x3f, 4), (0xa05f_8014, 1, 4)];
     compare("video", &video, PROGRAM, true);
-    // The same, but the interrupt mask leaves the cache only when another
-    // line takes its place.
-    let written_back = [
+    // The same through the cached segment, which reaches the device at once.
+    let cached = [
         (0xff00_001c, 5, 4),
         (0x805f_6930, 0x3f, 4),
         (0xa05f_8014, 1, 4),
-        (0x8c0f_a920, 0, 4),
     ];
-    compare("cached mask", &written_back, PROGRAM, true);
+    compare("cached segment", &cached, PROGRAM, true);
     // A polygon header, then the end of its list.
     let list_end = [
         (0xa05f_6930, 1 << 7, 4),

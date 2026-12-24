@@ -100,6 +100,17 @@ impl<T: Field> Field for Box<[T]> {
         T::load_slice(self, r)
     }
 }
+impl<T: Field, const N: usize> Field for Box<[T; N]> {
+    fn size(&self) -> usize {
+        T::slice_size(&self[..])
+    }
+    fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        T::save_slice(&self[..], w)
+    }
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        T::load_slice(&mut self[..], r)
+    }
+}
 impl<A: Field, B: Field> Field for (A, B) {
     fn size(&self) -> usize {
         self.0.size() + self.1.size()

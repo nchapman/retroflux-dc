@@ -176,7 +176,7 @@ impl Dreamcast {
     }
 
     fn run_slices(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
-        self.board.refresh_fast_ocache();
+        self.board.refresh_direct_ram();
         self.requested = self
             .requested
             .checked_add(u64::from(cycles))
@@ -266,7 +266,7 @@ impl Dreamcast {
                 }
                 quiet = self.board.quiet_slices(SLICE as u32);
                 // No proof survives a device update or an interrupt. Recheck
-                // from the new CPU and cache state for this stretch alone.
+                // from the new CPU state for this stretch alone.
                 let left = self
                     .next_slice
                     .saturating_add(u64::from(quiet) * SLICE)

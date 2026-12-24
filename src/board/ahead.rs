@@ -14,8 +14,6 @@ pub(super) fn needs_clock(phys: u32, value: Option<u32>) -> bool {
         0x04..=0x07 | 0x0c..=0x0f | 0x11 | 0x13 | 0x7c..=0x7f | 0xe0..=0xe3 => false,
         // The boot ROM.
         0x00 => phys >= 0x20_0000,
-        // An operand tag write can make a line that writes to a device.
-        0xf4 | 0xf5 => value.is_some_and(|v| v & 3 != 0 && v >> 26 & 7 != 3),
         0xf0..=0xf7 => false,
         // The MMU and cache registers. Leave MMUCR to the slice boundary:
         // running ahead relies on translation being off.
@@ -45,7 +43,7 @@ impl Board {
         if cfg!(feature = "profile")
             || self.interrupt().is_some()
             || self.drive.dma_active()
-            || self.mmu.read(0x10) & 1 != 0
+            || self.mmu.translating()
         {
             return 0;
         }
@@ -64,11 +62,7 @@ impl Board {
             .min(self.chip.cycles_to_underflow())
             .min(self.holly.cycles_to_sound_end())
             .min(self.cycles_to_bios());
-        let quiet = (after / slice).min(within.saturating_sub(1) / slice);
-        if quiet == 0 || self.holds_device_lines() {
-            return 0;
-        }
-        quiet
+        (after / slice).min(within.saturating_sub(1) / slice)
     }
 
     /// Make the updates of slices that `quiet_slices` counted.

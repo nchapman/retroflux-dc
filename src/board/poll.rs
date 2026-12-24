@@ -7,7 +7,7 @@ use crate::sh4::Cpu;
 
 // A shared reference rules out CPU-visible writes even on failed probes.
 // Only direct RAM reads and an optional private scratch word can succeed.
-// Cache fills, TLB walks, status changes and MMIO require normal execution.
+// TLB walks, status changes and MMIO require normal execution.
 struct Probe<'a, const FORWARD: bool> {
     slot: u32,
     word: u32,
@@ -40,14 +40,7 @@ impl<const FORWARD: bool> Probe<'_, FORWARD> {
         {
             return Err(Fault::Unsupported);
         }
-        if let Some(index) = b.caches.index(b.mmu.ccr(), addr, 8, access) {
-            if !b.caches.hit(index, phys) {
-                return Err(Fault::Unsupported);
-            }
-            Ok(b.caches.read(index, phys, size))
-        } else {
-            Ok(get(&b.ram, phys as usize & 0xff_ffff, size))
-        }
+        Ok(get(&b.ram[..], phys as usize & 0xff_ffff, size))
     }
 }
 impl<const FORWARD: bool> Bus for Probe<'_, FORWARD> {

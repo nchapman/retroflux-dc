@@ -1,0 +1,267 @@
+//! Direct access to main RAM, and what decoded code needs to know about writes
+//! to it. As in Flycast 6c97987, core/hw/sh4/interpr/sh4_opcodes.cpp built
+//! without `STRICT_MODE`, memory is coherent: the operand and instruction
+//! caches hold nothing, so an access reaches RAM whatever CCR says and OCBI,
+//! OCBP and OCBWB write nothing back. On-chip RAM and store queues remain.
+use super::{Board, Bus, Fault};
+
+pub(super) const RAM_SIZE: usize = 16 << 20;
+const MASK: usize = RAM_SIZE - 1;
+
+/// An operand or instruction cache line: tag with flags, then contents.
+/// Nothing uses these except states saved when the caches were emulated.
+pub(super) type CacheLine = (u32, [u8; 32]);
+/// Operand cache lines, then instruction cache lines.
+pub(super) const CACHE_LINES: usize = 512 + 256;
+
+// The segment and area bits of an address, without the P0/P1/P2 distinction.
+const AREA: u32 = 0x5c00_0000;
+const RAM_AREA: u32 = 0x0c00_0000;
+
+/// Decoded code and the shortcut to RAM, both derived from the machine.
+pub(super) struct CodeMap {
+    epoch: u32,
+    // `RAM_AREA` while P0, P1 and P2 map directly to memory, otherwise a value
+    // that no masked address equals.
+    direct: u32,
+    // One bit per aligned longword that decoded code depends on.
+    words: Box<[u8; RAM_SIZE / 32]>,
+}
+
+impl CodeMap {
+    const INDIRECT: u32 = u32::MAX;
+
+    pub(super) fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.words.fill(0);
+    }
+
+    /// Whether decoded code depends on any of `len` bytes at a physical address.
+    pub(super) fn covers(&self, start: u32, len: u32) -> bool {
+        let mut words = (start & !3..start.saturating_add(len)).step_by(4);
+        start & AREA == RAM_AREA && words.any(|addr| self.contains(addr as usize))
+    }
+
+    #[inline(always)]
+    fn contains(&self, offset: usize) -> bool {
+        self.words[(offset & MASK) >> 5] >> (offset >> 2 & 7) & 1 != 0
+    }
+}
+
+impl Default for CodeMap {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            direct: Self::INDIRECT,
+            words: vec![0; RAM_SIZE / 32].try_into().unwrap(),
+        }
+    }
+}
+
+// State restore loads into a clone, which has no decoded code.
+impl Clone for CodeMap {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Board {
+    #[inline(always)]
+    pub(crate) fn mark_code_word(&mut self, addr: u32) {
+        let offset = addr as usize & MASK;
+        self.code.words[offset >> 5] |= 1 << (offset >> 2 & 7);
+    }
+
+    #[inline(always)]
+    pub(crate) fn global_code_epoch(&self) -> u32 {
+        self.code.epoch
+    }
+
+    /// Note whether RAM accesses may skip translation. Call this after any
+    /// change of privilege or MMUCR, and after cloning a board.
+    pub(crate) fn refresh_direct_ram(&mut self) {
+        let direct = self.mmu.privileged && !self.mmu.translating();
+        self.code.direct = if direct { RAM_AREA } else { CodeMap::INDIRECT };
+    }
+
+    /// Whether store queues need neither translation nor a privilege check.
+    #[inline(always)]
+    fn maps_directly(&self) -> bool {
+        self.code.direct == RAM_AREA
+    }
+
+    #[inline(always)]
+    pub(super) fn ram_opcode(&self, phys: u32) -> u16 {
+        debug_assert_eq!(phys & 1, 0);
+        u16::from_le_bytes(self.ram.as_chunks().0[(phys as usize & MASK) / 2])
+    }
+
+    /// Store in RAM. Decoded code goes only if its bytes change: a longword
+    /// can hold both code and data.
+    #[inline]
+    pub(super) fn store_ram(&mut self, addr: u32, size: usize, value: u32) {
+        let at = addr as usize & MASK;
+        if self.code.contains(at) && super::get(&self.ram[..], at, size) != value & low_bits(size) {
+            self.code.invalidate();
+        }
+        super::put(&mut self.ram[..], at, size, value);
+    }
+
+    /// Forget decoded code if a device wrote over any of it.
+    pub(super) fn device_wrote(&mut self, start: u32, len: u32) {
+        if self.code.covers(start, len) {
+            self.code.invalidate();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_line(&mut self, index: usize, tag: u32, data: [u8; 32]) {
+        self.caches[index] = (tag, data);
+    }
+
+    /// Empty the caches of a restored state. RAM may lack what its dirty
+    /// operand lines hold, since they were saved when caches were emulated.
+    /// So may VRAM. Lines of device registers are dropped.
+    pub(crate) fn drain_restored_caches(&mut self) {
+        const VALID_DIRTY: u32 = 3;
+        let empty = vec![CacheLine::default(); CACHE_LINES].into_boxed_slice();
+        let lines = std::mem::replace(&mut self.caches, empty);
+        for (i, (tag, data)) in lines[..512].iter().enumerate() {
+            let base = tag & 0x1fff_fc00 | (i as u32 & 31) << 5;
+            // Half of the cache can serve as on-chip RAM instead.
+            let is_cache = !self.mmu.ocr_enabled() || i & 128 == 0;
+            let is_memory = matches!(base >> 24, 0x04..=0x07 | 0x0c..=0x0f);
+            if tag & VALID_DIRTY == VALID_DIRTY && is_cache && is_memory {
+                for (at, word) in (base..).step_by(4).zip(data.as_chunks().0) {
+                    self.store(at, 4, u32::from_le_bytes(*word));
+                }
+            }
+        }
+    }
+}
+
+fn low_bits(size: usize) -> u32 {
+    u32::MAX >> (32 - 8 * size)
+}
+
+/// What the threaded SH-4 uses in place of `Bus` when an access is direct.
+#[cfg_attr(
+    feature = "profile",
+    allow(dead_code, reason = "profile builds step single instructions")
+)]
+impl Board {
+    /// The physical address of code that can be decoded into blocks: main RAM,
+    /// untranslated.
+    #[inline(always)]
+    pub(crate) fn code_ram_phys(&self, addr: u32) -> Option<u32> {
+        if addr & 1 != 0 || self.mmu.translating() || addr >= 0xc000_0000 {
+            return None;
+        }
+        // Only a fetch can raise the address error. Changing mode drops every
+        // block, so none decoded with privilege outlives it.
+        if addr >= 0x8000_0000 && !self.mmu.privileged {
+            return None;
+        }
+        (addr & AREA == RAM_AREA).then_some(addr & 0x1fff_ffff)
+    }
+
+    #[inline(always)]
+    pub(crate) fn fetch_ram_word(&mut self, addr: u32) -> Option<u16> {
+        let phys = self.code_ram_phys(addr)?;
+        self.mark_code_word(phys);
+        Some(self.ram_opcode(phys))
+    }
+
+    /// The RAM offset of an aligned access of `size` bytes, if it is direct.
+    #[inline(always)]
+    pub(super) fn direct_ram(&self, addr: u32, size: u32) -> Option<usize> {
+        (addr & (AREA | (size - 1)) == self.code.direct).then_some(addr as usize & MASK)
+    }
+
+    /// Like `direct_ram`, but only if no decoded code can change.
+    #[inline(always)]
+    fn direct_ram_mut(&self, addr: u32, size: u32) -> Option<usize> {
+        let at = self.direct_ram(addr, size)?;
+        let words = if size == 8 { 3 } else { 1 };
+        (self.code.words[at >> 5] >> (at >> 2 & 7) & words == 0).then_some(at)
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_read8(&self, addr: u32) -> Option<u8> {
+        Some(self.ram[self.direct_ram(addr, 1)?])
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_read16(&self, addr: u32) -> Option<u16> {
+        let at = self.direct_ram(addr, 2)?;
+        Some(u16::from_le_bytes(self.ram.as_chunks().0[at / 2]))
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_read32(&self, addr: u32) -> Option<u32> {
+        let at = self.direct_ram(addr, 4)?;
+        Some(u32::from_le_bytes(self.ram.as_chunks().0[at / 4]))
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_read64(&self, addr: u32) -> Option<u64> {
+        let at = self.direct_ram(addr, 8)?;
+        Some(u64::from_le_bytes(self.ram.as_chunks().0[at / 8]))
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_write8(&mut self, addr: u32, value: u8) -> bool {
+        let Some(at) = self.direct_ram_mut(addr, 1) else {
+            return false;
+        };
+        self.ram[at] = value;
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_write16(&mut self, addr: u32, value: u16) -> bool {
+        let Some(at) = self.direct_ram_mut(addr, 2) else {
+            return false;
+        };
+        self.ram.as_chunks_mut().0[at / 2] = value.to_le_bytes();
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_write32(&mut self, addr: u32, value: u32) -> bool {
+        if let Some(at) = self.direct_ram_mut(addr, 4) {
+            self.ram.as_chunks_mut().0[at / 4] = value.to_le_bytes();
+            return true;
+        }
+        if addr >> 26 == 0x38 && addr & 3 == 0 && self.maps_directly() {
+            self.queues.as_chunks_mut().0[(addr as usize & 63) / 4] = value.to_le_bytes();
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_write64(&mut self, addr: u32, value: u64) -> bool {
+        if let Some(at) = self.direct_ram_mut(addr, 8) {
+            self.ram.as_chunks_mut().0[at / 8] = value.to_le_bytes();
+            return true;
+        }
+        if addr >> 26 == 0x38 && addr & 7 == 0 && self.maps_directly() {
+            self.queues.as_chunks_mut().0[(addr as usize & 63) / 8] = value.to_le_bytes();
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn pref_fast(&mut self, addr: u32) -> Result<(), Fault> {
+        if addr >> 26 != 0x38 {
+            return Ok(());
+        }
+        if !self.maps_directly() {
+            return self.cache(0x0083, addr);
+        }
+        let qacr = self.mmu.read(if addr & 32 == 0 { 0x38 } else { 0x3c });
+        self.flush_queue((qacr & 0x1c) << 24 | addr & 0x03ff_ffe0)
+    }
+}

@@ -547,13 +547,19 @@ fn each_dma_burst_drops_the_code_it_overwrites() {
     ] {
         d.write(reg, 4, val);
     }
-    // Code in the second burst of four.
-    board.mark_code_word(0x0c01_0000 + 10240);
-    let epoch = board.global_code_epoch();
+    // Four bursts, with code after, in the last and in the second of them.
     const BURST_CYCLES: u32 = 1_137_778;
-    board.advance_slice(BURST_CYCLES);
-    assert_eq!(board.global_code_epoch(), epoch);
-    board.advance_slice(BURST_CYCLES);
-    assert_ne!(board.global_code_epoch(), epoch);
-    assert!(board.drive_dma_active());
+    for (code, dropped_by) in [(34816, None), (30720, Some(4)), (10240, Some(2))] {
+        let mut board = board.clone();
+        board.mark_code_word(0x0c01_0000 + code);
+        let epoch = board.global_code_epoch();
+        let mut bursts = 0;
+        while board.drive_dma_active() {
+            bursts += 1;
+            board.advance_slice(BURST_CYCLES);
+            let dropped = board.global_code_epoch() != epoch;
+            assert_eq!(dropped, dropped_by.is_some_and(|n| bursts >= n), "{code}");
+        }
+        assert_eq!(bursts, 4);
+    }
 }
