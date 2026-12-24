@@ -208,9 +208,13 @@ impl Board {
         let ccr = self.mmu.ccr();
         if ccr & 0x100 != 0 && (addr >> 29) != 5 {
             let line = self.caches.index(ccr, addr, 8, Access::Fetch)?;
-            let bytes = self.fill(line, phys);
-            let off = ((addr & 31) as usize) >> 1;
-            let word = u16::from_le_bytes(bytes.as_chunks::<2>().0[off]);
+            // Decoding must not change guest state. Only a retired fetch or a
+            // threaded I-cache touch may bring a missing line into the cache.
+            let word = if self.caches.hit(line, phys) {
+                self.caches.read(line, phys, 2) as u16
+            } else {
+                self.ram_opcode(phys)
+            };
             self.mark_code_word(phys);
             return Some(word);
         }

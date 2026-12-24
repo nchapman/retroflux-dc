@@ -168,6 +168,11 @@ impl Timing {
         }
     }
 
+    /// Cycles issued since the block started, always below the 224 cap.
+    pub(super) fn elapsed(&self) -> u32 {
+        self.block_cycles
+    }
+
     /// Charge a completed instruction. A paired instruction can cost zero.
     pub(super) fn charge(&mut self, op: u16) -> u32 {
         let class = (DECODE[usize::from(op)] >> 2) & 31;
