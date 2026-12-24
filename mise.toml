@@ -29,6 +29,13 @@ description = "Capture verified native timings and work counters: CHD RFR NEW_DI
 depends = ["lock"]
 run = "sh tools/profile-replay.sh"
 
+[tasks.bottlenecks]
+description = "Rank what holds each game up in a build that times every thread: LIST [GAME ...]"
+depends = ["lock"]
+run = """
+cargo build --quiet --release --locked --example profile_replay --features timeline --target-dir target/timeline
+python3 tools/bottlenecks.py target/timeline/release/examples/profile_replay"""
+
 [tasks."bench:suite"]
 description = "Build and time one frozen suite; pass --suite NAME after --"
 depends = ["build:export"]

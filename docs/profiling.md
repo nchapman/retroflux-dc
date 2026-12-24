@@ -11,6 +11,42 @@ the console. To exercise the actual SDK boot path with an original CHD:
 cargo test --locked --features profile --test headless profile_sdk_frame
 ```
 
+## Finding the bottleneck
+
+Work counters describe a different machine: they turn off the block
+interpreter and the sound worker. To see where the time goes, start here.
+
+1. **Which thread holds the frame up?** `--features timeline` keeps the machine
+   as it ships and records when each thread works and when the host thread
+   waits. Time saved on a worker the host thread doesn't wait for gains nothing.
+2. **Which code on that thread?** Sample the release export with the system's
+   profiler (`sample` on macOS, `perf` on Linux).
+3. **Why is there so much of it?** The work counters below.
+
+After each fix rank again, because the bottleneck moves.
+
+```sh
+mise run bottlenecks -- private/list.tsv             # every game
+mise run bottlenecks -- private/list.tsv drive boot   # some of them
+```
+
+Each line of the list has a name, a CHD, a [window file](#short-diagnostic-windows)
+and optionally the milliseconds per frame to beat, separated by tabs. Measure
+the target over the same frames of the same recording. Keep the list in the
+ignored `private/` directory or outside the checkout. The end of the output shows what each game could gain at most:
+
+- `instant render`, `sound` and `disc`: the time spent waiting for that worker,
+  or for the GPU when the host thread draws to a texture itself.
+- `host work twice as fast`: what is left of the gain once the host thread
+  reaches its renders sooner and has to wait for them. Far below 50% means that
+  renders need work too.
+
+Take speed claims from an ordinary build. The clock calls cost little, but not
+nothing. The same build of `profile_replay` writes Lab captures with each part
+as a `time.*` series in nanoseconds per frame. [The spans](../src/timeline.rs)
+may nest within a thread; each part excludes those within it. Don't put a span
+around anything that happens thousands of times per frame.
+
 ## Recorded gameplay
 
 Run on an otherwise idle host using a trusted disc and existing recording.

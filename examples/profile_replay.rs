@@ -1,5 +1,12 @@
 //! Private CHD/RFR capture for Lab. See docs/profiling.md. The SDK's
 //! bench::replay_digest accepts in-memory content, not path-backed discs.
+#[cfg(all(feature = "timeline", any(test, not(feature = "profile"))))]
+#[path = "profile_replay/timeline.rs"]
+#[cfg_attr(
+    feature = "profile",
+    allow(dead_code, reason = "tests alone use it in a build that counts work")
+)]
+mod timeline;
 #[path = "profile_replay/window.rs"]
 mod window;
 use native_retroflux_dc::Core;
@@ -106,6 +113,8 @@ fn profile_window(session: &mut NativeSession<Core>, frames: &[Frame]) -> Result
         let start = std::time::Instant::now();
         let step = session.step(&mut host)?;
         times.push(start.elapsed().as_nanos().max(1).try_into()?);
+        #[cfg(feature = "timeline")]
+        timeline::record(times[i], &native_retroflux_dc::timeline::take());
         if step != Step::Continue {
             return Err(format!("shutdown timing frame {}", i + 1).into());
         }
@@ -183,7 +192,13 @@ fn main() -> Result<()> {
     let case = &mut capture["cases"][0];
     #[cfg(not(feature = "profile"))]
     {
+        #[cfg(feature = "timeline")]
+        native_retroflux_dc::timeline::take();
         case["trials"] = json!([profile_window(&mut session, &frames)?]);
+        #[cfg(feature = "timeline")]
+        {
+            case["counters"] = json!(timeline::finish());
+        }
         drop(session);
         session = NativeSession::load_path(&disc, &[], &[])?;
         if let Some(w) = &window {

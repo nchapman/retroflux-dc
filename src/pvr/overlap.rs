@@ -7,6 +7,7 @@ use super::{
     ta::{Pass, Triangle},
     vram::Mirror,
 };
+use crate::timeline::{Span, span};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -225,6 +226,7 @@ impl Queue {
 
     /// Wait for the render in flight, if any, or for what it panicked with.
     fn finish(&mut self) -> thread::Result<Option<Output>> {
+        let _span = (!matches!(self.active, Render::Idle)).then(|| span(Span::WaitRender));
         if !matches!(self.active, Render::Idle) {
             self.waited = if self.is_finished() { 0 } else { PATIENCE };
         }
@@ -484,6 +486,7 @@ impl Pvr {
         if std::mem::take(&mut self.queue.awake)
             && let Some(worker) = &self.queue.worker
         {
+            let _span = span(Span::WaitGpu);
             worker.rest();
         }
         // Snapshots can be restored between fields; drop transient pre-packed
@@ -524,6 +527,7 @@ impl Pvr {
     fn commit_render(&mut self, vram: &mut Vram) {
         vram.set_awaited(None);
         self.finish_render();
+        let _span = span(Span::HostCommit);
         let packed = self.queue.take_packed_commit();
         if let Some(surface) = self.pending.take() {
             let (start, len) = surface.extent();
@@ -553,12 +557,14 @@ impl Pvr {
             self.queue.worker = Worker::spawn().ok();
         }
         if !overlap || self.queue.worker.is_none() {
+            let _span = span(Span::HostDraw);
             self.pending = Some(self.render_now(vram, &passes));
             for pass in passes {
                 self.queue.recycle_triangle_buf(pass.triangles);
             }
             return;
         }
+        let _span = span(Span::HostLatch);
         // The TA has already assembled the pass list. All remaining renderer
         // inputs (including background, textures and palette) are latched now.
         let regs = match self.queue.regs_buf.take() {
@@ -576,6 +582,7 @@ impl Pvr {
         let submitted = Arc::clone(&passes);
         let gpu = Some(self.gpu().clone());
         self.queue.start(Box::new(move || {
+            let _span = span(Span::Render);
             // No display write address: leave the picture queued for the
             // stepping thread to swap against its original display state.
             let mut renderer = Pvr {
@@ -584,7 +591,9 @@ impl Pvr {
                 ..Pvr::default()
             };
             let surface = renderer.render(&mut mirror, &submitted);
+            let packing = span(Span::RenderPack);
             let (packed, packed_buf) = surface.prepare_commit(packed_buf);
+            packing.end();
             Output {
                 surface,
                 packed,

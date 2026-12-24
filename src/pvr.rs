@@ -8,6 +8,7 @@ mod ta;
 mod tests;
 mod vram;
 
+use crate::timeline::{Span, span};
 pub(crate) use framebuffer::Scanout;
 use framebuffer::Surface;
 use ta::Ta;
@@ -147,7 +148,10 @@ impl Pvr {
             }
             0x14 => {
                 self.display.rendered = true;
-                let passes = self.take_passes(vram);
+                let passes = {
+                    let _span = span(Span::HostPasses);
+                    self.take_passes(vram)
+                };
                 let bytes = passes.iter().map(|pass| pass.bytes).sum::<usize>();
                 self.remaining = Some(if passes.is_empty() {
                     4096

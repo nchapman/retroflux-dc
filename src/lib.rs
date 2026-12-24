@@ -17,5 +17,9 @@ mod system;
 pub use system::Dreamcast;
 #[cfg(feature = "profile")]
 pub mod profile;
+#[cfg(feature = "timeline")]
+pub mod timeline;
+#[cfg(not(feature = "timeline"))]
+mod timeline;
 
 pub use frontend::{Core, ExportCore, REVERSE};

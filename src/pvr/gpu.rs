@@ -9,6 +9,7 @@ use super::{
     ta::{Pass, unpack},
     vram::{self, Mirror},
 };
+use crate::timeline::{Span, span};
 use scene::{Scene, State, Step, View};
 use staging::Staging;
 use std::{
@@ -304,6 +305,7 @@ impl Renderer {
         size: [usize; 2],
         pixels: &mut [u32],
     ) -> Result<()> {
+        let preparing = span(Span::RenderPrepare);
         let view = View {
             size,
             cull: f32::from_bits(p.read(0x78)),
@@ -331,6 +333,7 @@ impl Renderer {
         self.encode(memory, decoded, &mut commands);
         self.staging
             .submit(&self.queue, commands.finish(), &self.failed);
+        preparing.end();
         self.read(pixels)
     }
 
@@ -627,6 +630,7 @@ impl Renderer {
 
     fn read(&self, pixels: &mut [u32]) -> Result<()> {
         let target = self.target.as_ref().expect("target is sized first");
+        let drawing = span(Span::RenderGpu);
         let (tx, rx) = std::sync::mpsc::channel();
         target
             .readback
@@ -638,6 +642,8 @@ impl Renderer {
             timeout: Some(PATIENT),
         })?;
         rx.recv_timeout(PATIENT)??;
+        drawing.end();
+        let _span = span(Span::RenderCopy);
         {
             let bytes = target.readback.get_mapped_range(..)?;
             let rows = pixels.chunks_exact_mut(target.size[0]);

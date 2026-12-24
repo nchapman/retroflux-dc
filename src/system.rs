@@ -4,6 +4,7 @@ mod state;
 mod tests;
 use crate::board::Board;
 use crate::sh4::{Bus, Cpu, Deadlines};
+use crate::timeline::{Span, span};
 
 // Flycast 6c97987, core/hw/sh4/sh4_sched.h and interpr/sh4_interpreter.cpp.
 // Interrupts are sampled after the instruction crossing this boundary.
@@ -189,6 +190,7 @@ impl Dreamcast {
                 self.0.failed = failed;
             }
         }
+        let _span = span(Span::HostField);
         self.board.begin_field();
         Field(self).0.run_budget(18_000_000, true)?;
         Ok(self.board.pvr.image().is_some())
