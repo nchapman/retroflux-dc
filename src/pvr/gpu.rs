@@ -1,6 +1,7 @@
 //! The PowerVR renderer. Everything the guest can see stays in `Pvr` and
 //! VRAM; the GPU only holds scratch copies that one render uses and drops.
 mod scene;
+mod staging;
 mod textures;
 
 use super::{
@@ -9,6 +10,7 @@ use super::{
     vram::{self, Mirror},
 };
 use scene::{Scene, State, Step, View};
+use staging::Staging;
 use std::{
     collections::HashMap,
     error::Error,
@@ -47,6 +49,24 @@ impl Gpu {
         let gpu = Arc::new(Mutex::new(renderer));
         *shared = Arc::downgrade(&gpu);
         Ok(Self(gpu))
+    }
+
+    /// Give the device a little to do, so that it does not power down, and
+    /// return it to wait for. If it is lost, the next render finds out.
+    pub(super) fn nudge(&self) -> Option<wgpu::Device> {
+        // Another machine that holds the lock is drawing.
+        let renderer = self.0.try_lock().ok()?;
+        let mut commands = renderer.device.create_command_encoder(&Default::default());
+        // Every render writes these again.
+        commands.clear_buffer(&renderer.globals, 0, None);
+        renderer.queue.submit([commands.finish()]);
+        Some(renderer.device.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        let status = self.lock().device.poll(wgpu::PollType::Poll);
+        status.unwrap().is_queue_empty()
     }
 
     /// A panic while drawing may have left the renderer half updated.
@@ -126,6 +146,7 @@ struct Renderer {
     id: u64,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    staging: Staging,
     failed: Arc<AtomicBool>,
     shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
@@ -254,6 +275,7 @@ impl Renderer {
             capacity: textures::CAPACITY,
             items: input(1 << 14, Usage::STORAGE),
             item_list: Vec::new(),
+            staging: Staging::default(),
             device,
             queue,
             failed,
@@ -281,9 +303,10 @@ impl Renderer {
         self.scene.build(view, &p.background(vram), passes);
         #[cfg(feature = "profile")]
         self.scene.count();
-        self.upload_vram(vram);
-        let decoded = self.place_textures(vram);
-        self.upload(p, size);
+        let mut commands = self.device.create_command_encoder(&Default::default());
+        self.upload_vram(vram, &mut commands)?;
+        let decoded = self.place_textures(vram, &mut commands)?;
+        self.upload(p, size, &mut commands)?;
         if self.target.as_ref().is_none_or(|t| t.size != size) {
             self.target = Some(self.create_target(size));
         }
@@ -296,20 +319,29 @@ impl Renderer {
             }
         }
         let memory = vram.gpu.as_ref().expect("VRAM was just uploaded");
-        let commands = self.encode(memory, decoded);
-        self.queue.submit([commands]);
+        self.encode(memory, decoded, &mut commands);
+        self.staging
+            .submit(&self.queue, commands.finish(), &self.failed);
         self.read(pixels)
     }
 
-    fn upload(&mut self, p: &Pvr, size: [usize; 2]) {
+    fn upload(
+        &mut self,
+        p: &Pvr,
+        size: [usize; 2],
+        commands: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
         let mut tables = [0; TABLES];
         let (fog, palette) = tables.split_at_mut(128);
         fog.copy_from_slice(&p.regs[0x200 / 4..][..128]);
         palette.copy_from_slice(&p.regs[0x1000 / 4..][..1024]);
         let tables = bytemuck::cast_slice(&tables);
-        self.queue.write_buffer(&self.tables, 0, tables);
-        self.queue
-            .write_buffer(&self.globals, 0, bytemuck::cast_slice(&globals(p, size)));
+        self.staging
+            .write(&self.device, commands, (&self.tables, 0), tables)?;
+        let globals = globals(p, size);
+        let globals = bytemuck::cast_slice(&globals);
+        self.staging
+            .write(&self.device, commands, (&self.globals, 0), globals)?;
 
         let scene = &self.scene;
         let mut moved = self.group.is_none();
@@ -319,7 +351,7 @@ impl Renderer {
             (&mut self.volumes, bytemuck::cast_slice(&scene.volumes)),
             (&mut self.bins, bytemuck::cast_slice::<_, u8>(&scene.bins)),
         ] {
-            moved |= write(&self.device, &self.queue, buffer, bytes);
+            moved |= self.staging.fill(&self.device, commands, buffer, bytes)?;
         }
         if moved {
             let buffers = [
@@ -331,9 +363,14 @@ impl Renderer {
             ];
             self.group = Some(bind(&self.device, &self.inputs, &buffers));
         }
+        Ok(())
     }
 
-    fn upload_vram(&self, vram: &mut Mirror) {
+    fn upload_vram(
+        &mut self,
+        vram: &mut Mirror,
+        commands: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
         if vram.gpu.as_ref().is_none_or(|m| m.renderer != self.id) {
             let usage = Usage::STORAGE | Usage::COPY_DST;
             let buffer = create_buffer(&self.device, vram::SIZE, usage);
@@ -350,16 +387,28 @@ impl Renderer {
             vram.forget();
         }
         let buffer = vram.gpu.as_ref().expect("just created").buffer.clone();
+        let mut staged = Ok(());
         let changed = vram.refresh(&self.scene.pages, |at, bytes| {
-            self.queue.write_buffer(&buffer, at, bytes)
+            if staged.is_ok() {
+                staged = self
+                    .staging
+                    .write(&self.device, commands, (&buffer, at), bytes);
+            }
         });
+        // The mirror counts the rest as uploaded, but the device is lost.
+        staged?;
         let memory = vram.gpu.as_mut().expect("just created");
         memory.textures.changed(&changed);
+        Ok(())
     }
 
     /// Decide where each texture of the scene is decoded and which have yet to
     /// be. Returns whether all of them have a place.
-    fn place_textures(&mut self, vram: &mut Mirror) -> bool {
+    fn place_textures(
+        &mut self,
+        vram: &mut Mirror,
+        commands: &mut wgpu::CommandEncoder,
+    ) -> Result<bool> {
         let memory = vram.gpu.as_mut().expect("VRAM was just uploaded");
         let used = &self.scene.textures;
         let capacity = (memory.texels.size() / 4) as u32;
@@ -367,8 +416,9 @@ impl Renderer {
         let decoded = !places.contains(&textures::ABSENT);
         self.scene.place(places);
         let bytes = bytemuck::cast_slice(&self.item_list);
-        write(&self.device, &self.queue, &mut self.items, bytes);
-        decoded
+        self.staging
+            .fill(&self.device, commands, &mut self.items, bytes)?;
+        Ok(decoded)
     }
 
     fn decode(&self, memory: &Memory, commands: &mut wgpu::CommandEncoder) {
@@ -485,11 +535,10 @@ impl Renderer {
             })
     }
 
-    fn encode(&self, memory: &Memory, decoded: bool) -> wgpu::CommandBuffer {
+    fn encode(&self, memory: &Memory, decoded: bool, commands: &mut wgpu::CommandEncoder) {
         let target = self.target.as_ref().expect("target is sized first");
-        let mut commands = self.device.create_command_encoder(&Default::default());
         if !self.item_list.is_empty() {
-            self.decode(memory, &mut commands);
+            self.decode(memory, commands);
         }
         let views = [&target.color, &target.secondary].map(|t| t.create_view(&Default::default()));
         // Buffers start out black and infinitely far away.
@@ -508,7 +557,7 @@ impl Renderer {
             );
             if from {
                 if std::mem::take(&mut fresh[1]) {
-                    clear(&mut commands, &views[1]);
+                    clear(commands, &views[1]);
                 }
                 commands.copy_texture_to_texture(
                     target.secondary.as_image_copy(),
@@ -551,7 +600,7 @@ impl Renderer {
             }
         }
         if fresh[0] {
-            clear(&mut commands, &views[0]);
+            clear(commands, &views[0]);
         }
         commands.copy_texture_to_buffer(
             target.color.as_image_copy(),
@@ -565,7 +614,6 @@ impl Renderer {
             },
             target.color.size(),
         );
-        commands.finish()
     }
 
     fn read(&self, pixels: &mut [u32]) -> Result<()> {
@@ -684,23 +732,6 @@ fn bind(
         layout,
         entries: &entries,
     })
-}
-
-/// Fill a buffer, or a larger one in its place. Returns whether it moved.
-fn write(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &mut wgpu::Buffer,
-    bytes: &[u8],
-) -> bool {
-    let moved = bytes.len() as u64 > buffer.size();
-    if moved {
-        *buffer = create_buffer(device, bytes.len().next_power_of_two(), buffer.usage());
-    }
-    if !bytes.is_empty() {
-        queue.write_buffer(buffer, 0, bytes);
-    }
-    moved
 }
 
 fn attachment<'a>(

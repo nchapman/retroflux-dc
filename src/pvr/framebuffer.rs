@@ -530,6 +530,8 @@ impl Surface {
         }
         let row_words = match bpp {
             2 if (left & 1) == 0 && (x_end & 1) == 0 => (x_end - left) >> 1,
+            // Four pixels fill three words.
+            3 if (left & 3) == 0 && (x_end & 3) == 0 => (x_end - left) / 4 * 3,
             4 => x_end - left,
             _ => return (None, words),
         };
@@ -559,6 +561,18 @@ impl Surface {
                 1 => pack!(pack_16_nodither_565),
                 3 => pack!(|c| pack_16_nodither_1555_thresh(c, thresh3)),
                 _ => pack!(pack_16_nodither_4444),
+            }
+        } else if bpp == 3 {
+            for (dst_row, y) in words.chunks_exact_mut(row_words).zip(top..bottom) {
+                let src = &self.pixels[y * self.width + left..y * self.width + x_end];
+                let (dst, _) = dst_row.as_flattened_mut().as_chunks_mut::<12>();
+                for (dst, &[a, b, c, d]) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                    let packed = [a, b, c, d]
+                        .iter()
+                        .rev()
+                        .fold(0u128, |all, &c| (all << 24) | u128::from(c & 0xff_ffff));
+                    dst.copy_from_slice(&packed.to_le_bytes()[..12]);
+                }
             }
         } else {
             let alpha_mask = (self.control << 16) & 0xff00_0000;
@@ -751,7 +765,7 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
     let mut expected = vec![0u8; 0x80_0000];
     let mut actual = vec![0u8; 0x80_0000];
     let mut buf = Vec::new();
-    for format in [0u32, 1, 2, 3, 5, 6] {
+    for format in [0u32, 1, 2, 3, 4, 5, 6] {
         // Dithering, then the alpha bit or the least alpha that sets it.
         for options in [0, 8, 0x0080_8000, 0x0080_8008, 0x00ff_0000, 0x00ff_0008] {
             let control = format | options;
@@ -762,6 +776,7 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 (0x0001_0000, [2, 1, 28, 7]),
                 (0x0001_0000, [6, 0, 8, 8]),
                 (0x0001_0000, [4, 3, 18, 4]),
+                (0x0001_0000, [4, 1, 12, 6]),
                 (0x0001_0000, [2, 0, 64, 8]),
                 (0x003f_ff80, [0, 0, 64, 8]),
                 (0x007f_ff80, [0, 0, 64, 8]),
@@ -778,13 +793,16 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 expected.fill(0x5a);
                 actual.fill(0x5a);
                 let (packed, leftover) = surface.prepare_commit(buf);
-                assert!(packed.is_some());
-                assert!(leftover.is_empty());
+                // Three-byte pixels are packed when they fill whole words.
+                let whole = format != 4 || (clip[0] % 4 == 0 && clip[2] % 4 == 0);
+                assert_eq!(packed.is_some(), whole);
+                assert!(!whole || leftover.is_empty());
                 let (start, len) = surface.extent();
                 surface.clone().commit(&mut expected);
                 buf = surface
                     .commit_with_packed(&mut actual, packed, None)
-                    .expect("packed buffer recycled");
+                    .unwrap_or_default();
+                assert_eq!(buf.capacity() > 0, whole, "packed buffer recycled");
                 let mut untouched = expected.clone();
                 for i in start..start + len {
                     untouched[i % 0x80_0000] = 0x5a;
