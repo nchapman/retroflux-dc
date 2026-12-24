@@ -50,7 +50,8 @@ impl Arm7 {
         }
     }
 
-    fn nz(&mut self, negative: bool, zero: bool) {
+    #[inline(always)]
+    pub(super) fn nz(&mut self, negative: bool, zero: bool) {
         self.cpsr = (self.cpsr & !(N | Z)) | (u32::from(negative) << 31) | (u32::from(zero) << 30);
     }
 

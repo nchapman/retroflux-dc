@@ -3,6 +3,7 @@
 use crate::snapshot::{invalid, record};
 
 mod alu;
+mod decoded;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -42,9 +43,10 @@ pub(crate) struct Arm7 {
     saved: [u32; 6],
     other_high: [u32; 5],
     halted: bool,
+    decoded: decoded::Cache,
 }
 
-record!(Arm7 { r, pc, cpsr, bank, stacks, saved, other_high, halted }
+record!(Arm7 { r, pc, cpsr, bank, stacks, saved, other_high, halted, decoded }
     check |cpu| cpu.cpsr & !(N | Z | C | V | I | F | MODE) == 0
         && Arm7::status_bank(cpu.cpsr) == Some(cpu.bank) => invalid("ARM7 status or register bank")
 );
@@ -65,6 +67,7 @@ impl Default for Arm7 {
             saved: [0; 6],
             other_high: [0; 5],
             halted: false,
+            decoded: decoded::Cache::default(),
         }
     }
 }
@@ -121,30 +124,34 @@ impl Arm7 {
         0
     }
 
+    #[inline(always)]
     fn condition(&self, cond: u32) -> bool {
-        let flags = self.cpsr;
-        let equal = flags & Z != 0;
-        let negative = flags & N != 0;
-        let overflow = flags & V != 0;
-        let positive_case = match cond >> 1 {
-            0 => equal,
-            1 => flags & C != 0,
-            2 => negative,
-            3 => overflow,
-            4 => flags & C != 0 && !equal,
-            5 => negative == overflow,
-            6 => !equal && negative == overflow,
-            _ => true,
+        // For each NZCV, the conditions it satisfies. The last always holds
+        // and its opposite never does.
+        const PASSES: [u16; 16] = {
+            let mut passes = [0; 16];
+            let mut flags = 0;
+            while flags < 16 {
+                let (n, z) = (flags & 8 != 0, flags & 4 != 0);
+                let (c, v) = (flags & 2 != 0, flags & 1 != 0);
+                let holds = [z, c, n, v, c && !z, n == v, !z && n == v, true];
+                let mut i = 0;
+                while i < 8 {
+                    passes[flags] |= if holds[i] { 1 } else { 2 } << (2 * i);
+                    i += 1;
+                }
+                flags += 1;
+            }
+            passes
         };
-        positive_case ^ (cond & 1 != 0)
+        PASSES[(self.cpsr >> 28) as usize] >> cond & 1 != 0
     }
 
     /// The arm64 dispatcher samples FIQ between blocks, not between words.
     pub(crate) fn run_block(&mut self, bus: &mut impl Bus, fiq: bool) -> u32 {
         let mut elapsed = 0;
         for index in 0..32 {
-            let (op, cost) = self.issue(bus, fiq && index == 0);
-            let (clocks, end) = timing::issue(op, cost);
+            let (clocks, end) = self.issue(bus, fiq && index == 0);
             elapsed += clocks;
             if end || self.halted {
                 break;
@@ -155,13 +162,36 @@ impl Arm7 {
 
     /// Sample the latched FIQ line, then execute one instruction. Return ARM clocks.
     pub(crate) fn step(&mut self, bus: &mut impl Bus, fiq: bool) -> u32 {
-        self.issue(bus, fiq).1
+        if self.halted {
+            return 6;
+        }
+        let op = self.fetch(bus, fiq);
+        if self.condition(op >> 28) {
+            6 + self.execute(op, bus)
+        } else {
+            6
+        }
     }
 
-    fn issue(&mut self, bus: &mut impl Bus, fiq: bool) -> (u32, u32) {
+    /// Execute one instruction. Return its clocks within a compiled block,
+    /// and whether it ends one.
+    #[inline(always)]
+    fn issue(&mut self, bus: &mut impl Bus, fiq: bool) -> (u32, bool) {
         if self.halted {
-            return (0, 6);
+            return (6, true);
         }
+        let op = self.fetch(bus, fiq);
+        let decoded = self.decoded.get(self.pc, op);
+        let cost = if self.condition(op >> 28) {
+            6 + self.execute_decoded(&decoded, bus)
+        } else {
+            6
+        };
+        (decoded.clocks(cost), decoded.ends)
+    }
+
+    #[inline(always)]
+    fn fetch(&mut self, bus: &mut impl Bus, fiq: bool) -> u32 {
         if fiq && self.cpsr & F == 0 {
             self.exception(FIQ, 0x1c);
         }
@@ -177,12 +207,7 @@ impl Arm7 {
         };
         self.r[15] = self.pc.wrapping_add(8);
         self.pc = self.pc.wrapping_add(4);
-        let cost = if self.condition(op >> 28) {
-            6 + self.execute(op, bus)
-        } else {
-            6
-        };
-        (op, cost)
+        op
     }
 
     // Handlers return the surcharge above the six clocks charged even for NV.

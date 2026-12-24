@@ -297,6 +297,46 @@ fn effects_delay_memory_ring_and_signed_ports() {
 }
 
 #[test]
+fn a_running_effect_program_sees_new_coefficients_and_addresses() {
+    let mut r = Rig::new();
+    r.wave[1] = 64;
+    r.start(0x200, 1);
+    r.set(0x24, 0);
+    r.set(0x20, 0xf3);
+    r.set(0x3000, 0x4000);
+    r.set(0x3404, 0xa000 | (0x23 << 7));
+    r.set(0x3408, 2);
+    r.set(0x3418, 0x1500);
+    r.set(0x2014, 0xf0f);
+    assert_eq!(r.render(1), [[0, 8192]]);
+    r.set(0x3000, 0x2000);
+    assert_eq!(r.render(1), [[0, 4096]]);
+    r.chip.write(0x3001, 1, 0x40, &mut r.wave);
+    assert_eq!(r.render(1), [[0, 8192]]);
+    // The internal bus reaches the same registers.
+    r.wave[0x100..0x102].copy_from_slice(&0x2000_u16.to_le_bytes());
+    r.set(0x2884, 0x100);
+    r.set(0x2888, 0x3000);
+    r.set(0x288c, 5);
+    assert_eq!(r.render(1), [[0, 4096]]);
+
+    let mut r = Rig::new();
+    r.set(0x3418, 0x4000); // Store TEMP at the first address constant.
+    let mut stored_at = |constant: u32| {
+        r.set(0x3200, constant);
+        r.wave.fill(0);
+        for i in 0..128 {
+            r.set(0x4004 + 8 * i, 0xc000);
+        }
+        r.render(1);
+        r.wave.iter().position(|&byte| byte != 0).unwrap() / 2
+    };
+    // The ring itself moves back a word every sample.
+    let first = stored_at(16);
+    assert_eq!(stored_at(24), first + 7);
+}
+
+#[test]
 fn external_input_routing_and_queue_overflow() {
     let mut r = Rig::new();
     r.set(0x2800, 15);

@@ -347,3 +347,56 @@ fn snapshot_preserves_banked_registers_and_checks_mode() {
             .is_err()
     );
 }
+
+#[test]
+fn a_decoded_instruction_does_what_decoding_it_again_does() {
+    let mut seed = 7_u32;
+    let mut random = move || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        seed.rotate_left(16)
+    };
+    let mut kept = Arm7::default();
+    let mut completed = 0;
+    for _ in 0..400_000 {
+        let mut ram = Ram([0; 512]);
+        ram.0[256..].fill_with(|| random() as u8);
+        let mut cpu = Arm7::default();
+        cpu.set_status(random() & 0xf000_00c0 | [USER, FIQ, IRQ, SVC][random() as usize % 4]);
+        // Close enough together that offsets often stay in memory.
+        cpu.r = std::array::from_fn(|_| 320 + random() % 64);
+        cpu.pc = 4 * (random() % 32);
+        let op = random() & 0x0fff_ffff
+            | if random() & 3 == 0 {
+                random()
+            } else {
+                14 << 28
+            };
+        ram.write32(cpu.pc, op);
+        let mut other = (cpu.clone(), ram.clone());
+        // Accesses outside this memory panic. Both must agree on that too.
+        cpu.decoded = std::mem::take(&mut kept.decoded);
+        let run = |f: &mut dyn FnMut() -> (u32, bool)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+        };
+        let fast = run(&mut || cpu.issue(&mut ram, false));
+        let slow = run(&mut || {
+            let cost = other.0.step(&mut other.1, false);
+            timing::issue(op, cost)
+        });
+        assert_eq!(fast, slow, "{op:08x}");
+        std::mem::swap(&mut cpu.decoded, &mut kept.decoded);
+        if fast.is_some() {
+            completed += 1;
+            let state = |cpu: &Arm7| {
+                let mut bytes = vec![0; cpu.size()];
+                let mut writer = retroflux_state::Writer::new(&mut bytes[..]);
+                cpu.save(&mut writer).unwrap();
+                writer.finish().unwrap();
+                bytes
+            };
+            assert!(state(&cpu) == state(&other.0), "{op:08x}");
+            assert!(ram.0 == other.1.0, "{op:08x}");
+        }
+    }
+    assert!(completed > 300_000, "{completed}");
+}
