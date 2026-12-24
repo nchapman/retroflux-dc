@@ -909,7 +909,7 @@ fn completed_render(overlap: bool) -> Board {
         board.pvr.slow_render();
     }
     assert_eq!(board.pvr.advance(1_500_000, &mut board.vram) & 7, 7);
-    assert_eq!(board.pvr.is_landing(), overlap);
+    assert_eq!(board.vram.is_awaiting(), overlap);
     board
 }
 
@@ -987,7 +987,7 @@ fn only_accesses_to_the_picture_wait_for_a_completed_render() {
                 expected.read32(addr).unwrap(),
                 "{addr:x}"
             );
-            assert_eq!(actual.pvr.is_landing(), !waits, "{addr:x}");
+            assert_eq!(actual.vram.is_awaiting(), !waits, "{addr:x}");
             actual.end_field();
             expected.end_field();
             assert!(actual.vram[..] == expected.vram[..], "{addr:x}");

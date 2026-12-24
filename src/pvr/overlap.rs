@@ -3,7 +3,7 @@
 use super::{
     Pvr, Scanout, Surface, Vram,
     framebuffer::PackedCommit,
-    gpu::Gpu,
+    gpu::{Gpu, PATIENT},
     ta::{Pass, Triangle},
     vram::Mirror,
 };
@@ -70,7 +70,11 @@ impl Awake {
 impl Drop for Awake {
     fn drop(&mut self) {
         if let Some(device) = &self.device {
-            let wait = wgpu::PollType::wait_indefinitely();
+            // The next render reports a GPU that is stuck.
+            let wait = wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(PATIENT),
+            };
             let _ = catch_unwind(AssertUnwindSafe(|| pooled(|| device.poll(wait))));
         }
     }
@@ -190,10 +194,7 @@ pub(super) struct Queue {
     waited: u8,
     // The worker keeps the GPU awake for the next.
     awake: bool,
-    // The guest has been told the render is done, but its pixels have yet to
-    // reach VRAM.
-    landing: bool,
-    // Where they go, in the narrow bus's address space: start and length.
+    // Where its picture goes. See `Vram::awaited`.
     target: (u32, u32),
     mirror: Option<Mirror>,
     regs_buf: Option<Box<[u32]>>,
@@ -453,10 +454,6 @@ impl Pvr {
             output
         }));
     }
-
-    pub(crate) fn is_landing(&self) -> bool {
-        self.queue.landing
-    }
 }
 
 impl Clone for Queue {
@@ -500,7 +497,7 @@ impl Pvr {
     /// can see them.
     pub(super) fn complete_render(&mut self, vram: &mut Vram) {
         self.remaining = None;
-        self.queue.landing = true;
+        vram.set_awaited(Some(self.queue.target));
         if self.queue.is_finished() {
             self.land(vram);
         }
@@ -509,7 +506,7 @@ impl Pvr {
     /// Put a completed render's pixels in VRAM before anything uses it.
     #[inline(always)]
     pub(crate) fn land(&mut self, vram: &mut Vram) {
-        if self.queue.landing {
+        if vram.is_awaiting() {
             self.commit_render(vram);
         }
     }
@@ -518,22 +515,14 @@ impl Pvr {
     /// picture gives the same result before and after, so it need not wait.
     #[inline(always)]
     pub(crate) fn land_at(&mut self, index: usize, vram: &mut Vram) {
-        if self.queue.landing && self.lands_on(index) {
+        if vram.awaits(index) {
             self.commit_render(vram);
         }
     }
 
-    fn lands_on(&self, index: usize) -> bool {
-        // Consecutive longwords alternate between the banks that the narrow
-        // bus selects with bit 22.
-        let narrow = (index >> 1 & 0x3f_fffc) | (index & 4) << 20;
-        let (start, len) = self.queue.target;
-        (narrow as u32).wrapping_sub(start) & 0x7f_ffff < len
-    }
-
     #[inline(never)]
     fn commit_render(&mut self, vram: &mut Vram) {
-        self.queue.landing = false;
+        vram.set_awaited(None);
         self.finish_render();
         let packed = self.queue.take_packed_commit();
         if let Some(surface) = self.pending.take() {

@@ -1294,6 +1294,10 @@ fn a_lost_gpu_is_replaced_without_changing_the_picture() {
     assert_ne!(before[0] & 0xff_ffff, 0);
     p.gpu().lose();
     assert!(render(&mut p) == before);
+    // Another machine's panic may have left anything half updated.
+    p.gpu().poison();
+    assert!(render(&mut p) == before);
+    assert!(p.gpu().is_usable());
 }
 
 #[test]

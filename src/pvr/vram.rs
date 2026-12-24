@@ -80,6 +80,11 @@ pub(crate) struct Vram {
     dirty: Pages,
     /// Matches the one mirror that `dirty` is relative to.
     pairing: u64,
+    /// The guest has been told that a render is done, but its picture has yet
+    /// to get here: where it goes in the narrow bus's address space, as start
+    /// and length. Until `Pvr::land`, what is there depends on the host, so
+    /// every access checks this.
+    awaited: Option<(u32, u32)>,
 }
 
 impl Default for Vram {
@@ -88,6 +93,7 @@ impl Default for Vram {
             bytes: vec![0; SIZE].into(),
             dirty: Pages::ALL,
             pairing: 0,
+            awaited: None,
         }
     }
 }
@@ -95,9 +101,10 @@ impl Default for Vram {
 impl Clone for Vram {
     fn clone(&self) -> Self {
         Self {
-            bytes: self.bytes.clone(),
+            bytes: self[..].into(),
             dirty: Pages::ALL,
             pairing: 0,
+            awaited: None,
         }
     }
 }
@@ -106,28 +113,64 @@ impl Deref for Vram {
     type Target = [u8];
     #[inline(always)]
     fn deref(&self) -> &[u8] {
+        self.assert_landed();
         &self.bytes
     }
 }
 
 impl DerefMut for Vram {
     fn deref_mut(&mut self) -> &mut [u8] {
+        self.assert_landed();
         self.dirty = Pages::ALL;
         &mut self.bytes
     }
 }
 
 impl Vram {
+    pub(crate) fn is_awaiting(&self) -> bool {
+        self.awaited.is_some()
+    }
+
+    pub(super) fn set_awaited(&mut self, picture: Option<(u32, u32)>) {
+        self.awaited = picture;
+    }
+
+    /// Whether the picture on its way covers the longword at `index`. One
+    /// outside it is the same before and after.
+    #[inline(always)]
+    pub(super) fn awaits(&self, index: usize) -> bool {
+        self.awaited.is_some_and(|(start, len)| {
+            // Consecutive longwords alternate between the banks that the
+            // narrow bus selects with bit 22.
+            let narrow = (index >> 1 & 0x3f_fffc) | (index & 4) << 20;
+            (narrow as u32).wrapping_sub(start) & 0x7f_ffff < len
+        })
+    }
+
+    #[inline(always)]
+    fn assert_landed(&self) {
+        assert!(!self.is_awaiting(), "VRAM used before a picture landed");
+    }
+
+    /// Load up to a longword, after `Pvr::land_at`.
+    #[inline(always)]
+    pub(crate) fn get(&self, index: usize, size: usize) -> u32 {
+        debug_assert!(!self.awaits(index), "VRAM read before a picture landed");
+        crate::board::get(&self.bytes, index, size)
+    }
+
     /// All of memory, for a caller that only writes the `len` bytes from
     /// `start`, wrapping at the end.
     pub(crate) fn written(&mut self, start: usize, len: usize) -> &mut [u8] {
+        self.assert_landed();
         self.dirty.cover(start, len);
         &mut self.bytes
     }
 
-    /// Store up to a longword that does not cross a page.
+    /// Store up to a longword that does not cross a page, after `Pvr::land_at`.
     #[inline(always)]
     pub(crate) fn put(&mut self, index: usize, size: usize, value: u32) {
+        debug_assert!(!self.awaits(index), "VRAM written before a picture landed");
         self.dirty.insert(index / PAGE);
         self.bytes[index..index + size].copy_from_slice(&value.to_le_bytes()[..size]);
     }
@@ -138,9 +181,11 @@ impl Field for Vram {
         self.bytes.size()
     }
     fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        self.assert_landed();
         self.bytes.save(w)
     }
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.assert_landed();
         self.dirty = Pages::ALL;
         self.bytes.load(r)
     }
@@ -165,6 +210,7 @@ impl Deref for Mirror {
 
 impl Mirror {
     pub fn update(&mut self, vram: &mut Vram) {
+        vram.assert_landed();
         if vram.pairing != self.pairing || self.pairing == 0 {
             // Either side may have been paired with something else since.
             static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -254,6 +300,24 @@ mod tests {
             [((300 * PAGE) as u64, 8 * PAGE)],
             "small gaps go along"
         );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn only_longwords_outside_an_awaited_picture_are_accessible() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut vram = Vram::default();
+        // On the narrow bus. Its next longword is 8 bytes on.
+        vram.set_awaited(Some((0x100, 8)));
+        for (index, inside) in [(0x200, true), (0x208, true), (0x210, false), (0x204, false)] {
+            assert_eq!(vram.awaits(index), inside, "{index:x}");
+            let access = AssertUnwindSafe(|| vram.put(index, 4, 1));
+            assert_eq!(catch_unwind(access).is_err(), inside, "{index:x}");
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| vram[0])).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| vram.written(0, 4)[0] = 1)).is_err());
+        vram.set_awaited(None);
+        assert_eq!(vram[0x210], 1);
     }
 
     #[test]

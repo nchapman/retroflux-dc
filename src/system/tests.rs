@@ -297,17 +297,27 @@ fn a_machine_whose_execution_panicked_is_unusable_until_reset() {
     // BRA to itself, with a NOP in the slot.
     let mut dc = Dreamcast::from_program(&[0xfe, 0xaf, 9, 0]).unwrap();
     let state = dc.save_state().unwrap();
-    dc.board.pvr.break_render();
-    let run = std::panic::AssertUnwindSafe(|| dc.run_field());
-    assert!(std::panic::catch_unwind(run).is_err());
-    assert!(dc.run_field().is_err());
-    assert!(dc.run_cycles(1).is_err());
-    assert!(dc.save_state().is_err());
-    assert!(dc.restore_state(&state).is_err());
-    dc.reset();
-    dc.run_field().unwrap();
-    dc.restore_state(&state).unwrap();
-    assert_eq!(dc.save_state().unwrap(), state);
+    let mut break_worker: [fn(&mut Dreamcast); 2] = [
+        |dc| dc.board.pvr.break_render(),
+        |dc| dc.board.sound.break_worker(),
+    ];
+    // Work counters keep sound off its worker.
+    let count = if cfg!(feature = "profile") { 1 } else { 2 };
+    for break_worker in &mut break_worker[..count] {
+        break_worker(&mut dc);
+        let run = std::panic::AssertUnwindSafe(|| dc.run_field());
+        assert!(std::panic::catch_unwind(run).is_err());
+        assert!(dc.run_field().is_err());
+        assert!(dc.run_cycles(1).is_err());
+        assert!(dc.save_state().is_err());
+        assert!(dc.restore_state(&state).is_err());
+        // Asking for anything else must not panic, whatever the answer.
+        dc.clone().drain_audio().for_each(drop);
+        dc.reset();
+        dc.run_field().unwrap();
+        dc.restore_state(&state).unwrap();
+        assert_eq!(dc.save_state().unwrap(), state);
+    }
 }
 
 #[test]

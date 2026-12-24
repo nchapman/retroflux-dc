@@ -117,11 +117,14 @@ impl Board {
     }
 
     pub(crate) fn begin_field(&mut self) {
+        self.drive.begin_field();
         self.pvr.begin_field();
         self.sound.begin_field(self.pvr.cycles_to_field_end());
     }
 
+    /// Leave every worker at rest.
     pub(crate) fn end_field(&mut self) {
+        self.drive.end_field();
         // Join the sound worker even if the renderer reports a panic.
         struct Sound<'a>(&'a mut Board);
         impl Drop for Sound<'_> {
@@ -229,7 +232,7 @@ impl Board {
             0x04..=0x07 | 0x11 | 0x13 => {
                 let index = self.video_offset(addr).0;
                 self.pvr.land_at(index, &mut self.vram);
-                get(&self.vram, index, size)
+                self.vram.get(index, size)
             }
             0x00 | 0x02 => match addr & 0xff_ffff {
                 0..=0x1f_ffff if addr < 0x20_0000 => get(&self.boot, off, size),
@@ -377,7 +380,7 @@ impl Board {
     }
 }
 
-fn get(mem: &[u8], i: usize, size: usize) -> u32 {
+pub(crate) fn get(mem: &[u8], i: usize, size: usize) -> u32 {
     match size {
         1 => u32::from(mem[i]),
         2 => u32::from(u16::from_le_bytes([mem[i], mem[i + 1]])),
