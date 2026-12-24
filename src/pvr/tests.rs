@@ -637,6 +637,42 @@ fn paletted_texels_pick_their_entry_of_the_selected_palette() {
     }
 }
 
+/// GPUs may turn a byte into a fraction in more than one way, which shows
+/// where filtering lands halfway between two results.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn filtered_argb8888_palette_colors_round_like_unpacked_bytes() {
+    let mut p = Pvr::default();
+    let mut vram = Vram::default();
+    regs(
+        &mut p,
+        &mut vram,
+        &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16), (0x108, 3)],
+    );
+    // Columns of the texture alternate between two entries.
+    for (i, index) in vram[0x40000..0x40040].iter_mut().enumerate() {
+        *index = (i >> 1 & 1) as u8;
+    }
+    // These land on 137.5, 162.5 and so on.
+    for (entries, pixels) in [
+        ([0, 200], [(44, 137), (52, 162), (60, 187)]),
+        ([15, 31], [(6, 16), (10, 17), (14, 18)]),
+    ] {
+        for (at, entry) in [0x1000, 0x1004].into_iter().zip(entries) {
+            p.write(at, 0xff00_0000 | entry, &mut vram);
+        }
+        // From one column to the next in 64 pixels.
+        let step = [1. / 512., 1. / 2048.];
+        let t = textured_corner(1 << 13, 6 << 27 | 0x8000, [1. / 16.; 2], step);
+        let mut pass = ta::Pass::default();
+        pass.triangles = vec![t];
+        let picture = p.render_now(&mut vram, &[pass]).pixels;
+        for (x, expected) in pixels {
+            assert_eq!(picture[x] & 255, expected, "{entries:?} at {x}");
+        }
+    }
+}
+
 #[test]
 fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
     let mut p = Pvr::default();

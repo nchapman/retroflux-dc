@@ -596,17 +596,16 @@ impl Surface {
         vram: &mut [u8],
         packed: Option<PackedCommit>,
     ) -> Option<Vec<[u8; 4]>> {
-        if let Some(packed) = packed {
-            let applied = packed.apply(vram);
-            let buf = packed.into_buf();
-            if applied {
-                return Some(buf);
-            }
+        // Not packed ahead if it was rendered in another field or on this
+        // thread. Doing it now still beats going pixel by pixel.
+        let Some(packed) = packed.or_else(|| self.prepare_commit(Vec::new()).0) else {
             self.commit(vram);
-            return Some(buf);
+            return None;
+        };
+        if !packed.apply(vram) {
+            self.commit(vram);
         }
-        self.commit(vram);
-        None
+        Some(packed.into_buf())
     }
 
     #[allow(
@@ -740,7 +739,7 @@ fn pack(color: u32, control: u32, x: usize, y: usize) -> u32 {
 #[cfg(test)]
 #[test]
 fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() {
-    let width = 32;
+    let width = 64;
     let height = 8;
     let mut pixels = vec![0u32; width * height];
     for (i, p) in pixels.iter_mut().enumerate() {
@@ -751,13 +750,19 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
     let mut actual = vec![0u8; 0x80_0000];
     let mut buf = Vec::new();
     for format in [0u32, 1, 2, 3, 5, 6] {
-        for dither in [0u32, 8] {
-            let control = format | dither | 0x0080_8000;
+        // Dithering, then the alpha bit or the least alpha that sets it.
+        for options in [0, 8, 0x0080_8000, 0x0080_8008, 0x00ff_0000, 0x00ff_0008] {
+            let control = format | options;
+            // Rows longer and shorter than what is packed at once, and crossing
+            // the end of either bank.
             for (base, clip) in [
-                (0x0001_0000, [0, 0, 32, 8]),
+                (0x0001_0000, [0, 0, 64, 8]),
                 (0x0001_0000, [2, 1, 28, 7]),
-                (0x003f_ff80, [0, 0, 32, 8]),
-                (0x007f_ff80, [0, 0, 32, 8]),
+                (0x0001_0000, [6, 0, 8, 8]),
+                (0x0001_0000, [4, 3, 18, 4]),
+                (0x0001_0000, [2, 0, 64, 8]),
+                (0x003f_ff80, [0, 0, 64, 8]),
+                (0x007f_ff80, [0, 0, 64, 8]),
             ] {
                 let surface = Surface {
                     width,
@@ -785,7 +790,7 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 assert!(untouched.iter().all(|&b| b == 0x5a), "outside the extent");
                 assert_eq!(
                     actual, expected,
-                    "mismatch for format={format} dither={dither} base={base:#x} clip={clip:?}"
+                    "mismatch for control={control:#x} base={base:#x} clip={clip:?}"
                 );
             }
         }
