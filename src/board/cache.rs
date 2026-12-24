@@ -113,6 +113,45 @@ fn array_index(addr: u32) -> usize {
     }
 }
 
+/// Recently used operand cache lines. Each entry pairs the line's virtual
+/// base with its index, so one comparison covers the address range, the tag
+/// and, as the base has no low bits, the access alignment.
+pub(super) struct Hits(Box<[u64; INSTRUCTIONS]>);
+
+impl Default for Hits {
+    fn default() -> Self {
+        Self(Box::new([Self::NONE; INSTRUCTIONS]))
+    }
+}
+
+impl Hits {
+    // An access never compares equal to this: its offset bits are masked off.
+    const NONE: u64 = u32::MAX as u64;
+
+    /// The line and offset of an aligned access of `size` bytes.
+    #[inline(always)]
+    pub(super) fn find(&self, addr: u32, size: u32) -> Option<(usize, usize)> {
+        let entry = self.0[(addr >> 5) as usize & (INSTRUCTIONS - 1)];
+        let offset = addr & (32 - size);
+        (entry as u32 == addr - offset)
+            .then_some(((entry >> 32) as usize & (INSTRUCTIONS - 1), offset as usize))
+    }
+
+    fn insert(&mut self, addr: u32, index: usize) {
+        self.0[(addr >> 5) as usize & (INSTRUCTIONS - 1)] =
+            u64::from(addr & !31) | (index as u64) << 32;
+    }
+
+    /// Forget a line under either value of the address bit that index mode
+    /// replaces.
+    fn remove(&mut self, index: usize) {
+        if index < INSTRUCTIONS {
+            self.0[index] = Self::NONE;
+            self.0[index ^ 256] = Self::NONE;
+        }
+    }
+}
+
 // A one-line shortcut for repeated fetches from directly mapped, cached
 // main RAM, plus per-line I-cache epochs for the static block cache.
 pub(super) struct FetchLine {
@@ -121,6 +160,10 @@ pub(super) struct FetchLine {
     pub(crate) global_epoch: u32,
     pub(crate) icache_epoch: [u32; 256],
     pub(crate) fast_ocache: u8,
+    // Operand cache hits by virtual address, for plain mapped copy-back
+    // accesses. `writes` holds only lines that are already dirty.
+    pub(super) reads: Hits,
+    pub(super) writes: Hits,
     // One bit per aligned longword, grouped by the operand writeback unit.
     code_words: Box<[u8]>,
 }
@@ -133,6 +176,8 @@ impl Default for FetchLine {
             global_epoch: 1,
             icache_epoch: [1; 256],
             fast_ocache: 0,
+            reads: Hits::default(),
+            writes: Hits::default(),
             code_words: vec![0; 0x100_0000 / 32].into_boxed_slice(),
         }
     }
@@ -255,6 +300,25 @@ impl Board {
             0
         };
         self.fetch_line.fast_ocache = mode;
+        self.fetch_line.reads.0.fill(Hits::NONE);
+        self.fetch_line.writes.0.fill(Hits::NONE);
+    }
+
+    /// Let the next access to a present operand line skip the lookup.
+    #[inline]
+    pub(super) fn remember_line(&mut self, index: usize, addr: u32, dirty: bool) {
+        if self.fetch_line.fast_ocache == 0 || (addr >= 0x7c00_0000 && addr >> 29 != 4) {
+            return;
+        }
+        self.fetch_line.reads.insert(addr, index);
+        if dirty {
+            self.fetch_line.writes.insert(addr, index);
+        }
+    }
+
+    fn forget_line(&mut self, index: usize) {
+        self.fetch_line.reads.remove(index);
+        self.fetch_line.writes.remove(index);
     }
 
     /// Fill the I-cache line for `phys` and return its 32 bytes.
@@ -290,6 +354,7 @@ impl Board {
         }
         let base = (tag & TAG) | ((index as u32 & 31) << 5);
         self.caches.tags[index] &= !DIRTY;
+        self.fetch_line.writes.remove(index);
         let data = self.caches.data[index];
         if matches!(base >> 24, 0x0c..=0x0f) {
             // A dirty operand line can contain unchanged instructions alongside
@@ -335,6 +400,7 @@ impl Board {
                 self.fetch_line.icache_epoch[slot].wrapping_add(1).max(1);
             self.fetch_line.base = u32::MAX;
         }
+        self.forget_line(index);
         self.caches.tags[index] = (phys & TAG) | VALID;
         if matches!(phys >> 24, 0x0c..=0x0f) {
             // Aligned lines cannot straddle the 16 MiB RAM mirror.
@@ -371,6 +437,7 @@ impl Board {
             }
             if op != 0xb3 {
                 self.caches.tags[index] &= TAG;
+                self.forget_line(index);
             }
         }
         Ok(())
@@ -409,6 +476,7 @@ impl Board {
         }
         let flags = value & if instruction { 1 } else { 3 };
         self.caches.tags[index] = tag | flags;
+        self.forget_line(index);
         Ok(())
     }
 }

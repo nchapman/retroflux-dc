@@ -355,7 +355,11 @@ impl Board {
         (phys, policy): (u32, u32),
     ) -> u32 {
         if let Some(index) = self.caches.index(self.mmu.ccr(), addr, policy, access) {
-            return self.read_cached(index, phys, size);
+            let value = self.read_cached(index, phys, size);
+            if access == Access::Read {
+                self.remember_line(index, addr, false);
+            }
+            return value;
         }
         self.load(phys, size)
     }
@@ -384,6 +388,7 @@ impl Board {
             if copy_back {
                 self.fill(index, phys);
                 self.caches.write(index, phys, size, value, true);
+                self.remember_line(index, addr, true);
                 return Ok(());
             }
             if self.caches.hit(index, phys) {
@@ -398,36 +403,10 @@ impl Board {
         feature = "profile",
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
-    fn ocache_hit_index(&self, addr: u32) -> Option<usize> {
-        let mode = self.fetch_line.fast_ocache;
-        if mode == 0 || (addr >= 0x7c00_0000 && (addr >> 29) != 4) {
-            return None;
-        }
-        let idx = if mode == 1 {
-            (addr as usize >> 5) & 511
-        } else {
-            ((addr as usize >> 5) & 255) | ((addr as usize >> 17) & 256)
-        };
-        let phys = addr & 0x1fff_ffff;
-        (self.caches.tags[idx] & (cache::TAG | cache::VALID) == (phys & cache::TAG) | cache::VALID)
-            .then_some(idx)
-    }
-
-    #[inline(always)]
-    #[cfg_attr(
-        feature = "profile",
-        allow(dead_code, reason = "used by threaded SH-4 fast paths")
-    )]
     pub(crate) fn try_read32(&self, addr: u32) -> Option<u32> {
-        if (addr & 3) == 0
-            && let Some(idx) = self.ocache_hit_index(addr)
-        {
-            let off = (addr & 31) as usize;
-            return Some(u32::from_le_bytes(
-                self.caches.data[idx][off..off + 4].try_into().unwrap(),
-            ));
-        }
-        None
+        let (line, at) = self.fetch_line.reads.find(addr, 4)?;
+        let bytes = self.caches.data[line][at..at + 4].try_into();
+        Some(u32::from_le_bytes(bytes.unwrap()))
     }
 
     #[inline(always)]
@@ -436,18 +415,14 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write32(&mut self, addr: u32, value: u32) -> bool {
-        if (addr & 3) == 0 {
-            if let Some(idx) = self.ocache_hit_index(addr) {
-                let off = (addr & 31) as usize;
-                self.caches.data[idx][off..off + 4].copy_from_slice(&value.to_le_bytes());
-                self.caches.tags[idx] |= cache::DIRTY;
-                return true;
-            }
-            if addr >> 26 == 0x38 && self.fetch_line.fast_ocache != 0 {
-                let off = (addr & 63) as usize;
-                self.queues[off..off + 4].copy_from_slice(&value.to_le_bytes());
-                return true;
-            }
+        if let Some((line, at)) = self.fetch_line.writes.find(addr, 4) {
+            self.caches.data[line][at..at + 4].copy_from_slice(&value.to_le_bytes());
+            return true;
+        }
+        if addr >> 26 == 0x38 && addr & 3 == 0 && self.fetch_line.fast_ocache != 0 {
+            let off = (addr & 63) as usize;
+            self.queues[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            return true;
         }
         false
     }
@@ -458,15 +433,9 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_read16(&self, addr: u32) -> Option<u16> {
-        if (addr & 1) == 0
-            && let Some(idx) = self.ocache_hit_index(addr)
-        {
-            let off = (addr & 31) as usize;
-            return Some(u16::from_le_bytes(
-                self.caches.data[idx][off..off + 2].try_into().unwrap(),
-            ));
-        }
-        None
+        let (line, at) = self.fetch_line.reads.find(addr, 2)?;
+        let bytes = self.caches.data[line][at..at + 2].try_into();
+        Some(u16::from_le_bytes(bytes.unwrap()))
     }
 
     #[inline(always)]
@@ -475,12 +444,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write16(&mut self, addr: u32, value: u16) -> bool {
-        if (addr & 1) == 0
-            && let Some(idx) = self.ocache_hit_index(addr)
-        {
-            let off = (addr & 31) as usize;
-            self.caches.data[idx][off..off + 2].copy_from_slice(&value.to_le_bytes());
-            self.caches.tags[idx] |= cache::DIRTY;
+        if let Some((line, at)) = self.fetch_line.writes.find(addr, 2) {
+            self.caches.data[line][at..at + 2].copy_from_slice(&value.to_le_bytes());
             return true;
         }
         false
@@ -492,10 +457,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_read8(&self, addr: u32) -> Option<u8> {
-        if let Some(idx) = self.ocache_hit_index(addr) {
-            return Some(self.caches.data[idx][(addr & 31) as usize]);
-        }
-        None
+        let (line, at) = self.fetch_line.reads.find(addr, 1)?;
+        Some(self.caches.data[line][at])
     }
 
     #[inline(always)]
@@ -504,9 +467,8 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write8(&mut self, addr: u32, value: u8) -> bool {
-        if let Some(idx) = self.ocache_hit_index(addr) {
-            self.caches.data[idx][(addr & 31) as usize] = value;
-            self.caches.tags[idx] |= cache::DIRTY;
+        if let Some((line, at)) = self.fetch_line.writes.find(addr, 1) {
+            self.caches.data[line][at..at + 1].copy_from_slice(&value.to_le_bytes());
             return true;
         }
         false
@@ -518,15 +480,9 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_read64(&self, addr: u32) -> Option<u64> {
-        if (addr & 7) == 0
-            && let Some(idx) = self.ocache_hit_index(addr)
-        {
-            let off = (addr & 31) as usize;
-            return Some(u64::from_le_bytes(
-                self.caches.data[idx][off..off + 8].try_into().unwrap(),
-            ));
-        }
-        None
+        let (line, at) = self.fetch_line.reads.find(addr, 8)?;
+        let bytes = self.caches.data[line][at..at + 8].try_into();
+        Some(u64::from_le_bytes(bytes.unwrap()))
     }
 
     #[inline(always)]
@@ -568,18 +524,14 @@ impl Board {
         allow(dead_code, reason = "used by threaded SH-4 fast paths")
     )]
     pub(crate) fn try_write64(&mut self, addr: u32, value: u64) -> bool {
-        if (addr & 7) == 0 {
-            if let Some(idx) = self.ocache_hit_index(addr) {
-                let off = (addr & 31) as usize;
-                self.caches.data[idx][off..off + 8].copy_from_slice(&value.to_le_bytes());
-                self.caches.tags[idx] |= cache::DIRTY;
-                return true;
-            }
-            if addr >> 26 == 0x38 && self.fetch_line.fast_ocache != 0 {
-                let off = (addr & 63) as usize;
-                self.queues[off..off + 8].copy_from_slice(&value.to_le_bytes());
-                return true;
-            }
+        if let Some((line, at)) = self.fetch_line.writes.find(addr, 8) {
+            self.caches.data[line][at..at + 8].copy_from_slice(&value.to_le_bytes());
+            return true;
+        }
+        if addr >> 26 == 0x38 && addr & 7 == 0 && self.fetch_line.fast_ocache != 0 {
+            let off = (addr & 63) as usize;
+            self.queues[off..off + 8].copy_from_slice(&value.to_le_bytes());
+            return true;
         }
         false
     }

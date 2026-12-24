@@ -14,6 +14,8 @@
 //! Static direct-threaded pre-decoded SH-4 basic-block interpreter.
 //! Pure ahead-of-time compiled Rust function pointers (no JIT / no runtime codegen).
 
+mod fused;
+
 use super::control::Flow;
 use super::timing::{self, Handler as Class, Timing};
 use super::{BLOCKED, Bus, Cpu, Fault};
@@ -80,6 +82,21 @@ fn next(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32)
     (op.handler)(cpu, board, arena, ip + 1, cycles, op.data)
 }
 
+/// What a handler goes on to: an indirect jump to whatever the arena holds
+/// next, or in fused code the body of an op known when Rust compiled it.
+trait Follow {
+    fn go(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32) -> i32;
+}
+
+enum Dispatch {}
+
+impl Follow for Dispatch {
+    #[inline(always)]
+    fn go(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32) -> i32 {
+        next(cpu, board, arena, ip, cycles)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn raise_fault(cpu: &mut Cpu, fault: Fault, aux: u16, ip: usize, cycles: i32) -> i32 {
@@ -90,7 +107,7 @@ fn raise_fault(cpu: &mut Cpu, fault: Fault, aux: u16, ip: usize, cycles: i32) ->
 /// Go on to the next op after an access that may have reached RAM or a
 /// control register, unless it changed code that is already decoded.
 #[inline(always)]
-fn next_if_current(
+fn next_if_current<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -102,7 +119,15 @@ fn next_if_current(
         cpu.fault = Some((None, unpack_aux(d), ip, cycles));
         return FAULT_SENTINEL;
     }
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
+}
+
+/// An op whose handler also runs the ops after it. They keep their own
+/// handlers, so execution can still enter or stop between any two.
+struct Fused {
+    at: usize,
+    len: usize,
+    plain: Handler,
 }
 
 /// State before one instruction of a decoded block: the place to stop at a
@@ -162,6 +187,9 @@ pub(crate) struct BlockCache {
     slots: Box<[BlockEntry]>,
     arena: Box<Arena>,
     boundaries: Vec<Boundary>,
+    sequences: fused::Sequences,
+    // Ops replaced by fused code, in address order.
+    fused: Vec<Fused>,
     // Every block in the arena, in address order. A chain can still lead to
     // one whose slot has been reused.
     decoded: Vec<BlockEntry>,
@@ -184,6 +212,8 @@ impl Default for BlockCache {
             slots: vec![BlockEntry::default(); SLOTS].into_boxed_slice(),
             arena: v.into_boxed_slice().try_into().ok().unwrap(),
             boundaries: Vec::new(),
+            sequences: fused::Sequences::default(),
+            fused: Vec::new(),
             decoded: Vec::new(),
             suspended: None,
             // Chain word zero means unlinked, so no block may start there.
@@ -219,6 +249,7 @@ impl BlockCache {
             op.data = u64::MAX;
         }
         self.boundaries.clear();
+        self.fused.clear();
         self.decoded.clear();
         self.suspended = None;
     }
@@ -412,6 +443,18 @@ impl BlockCache {
         let Boundary { timing, ip: at } = rows[stop].clone();
         let pc = entry.pc.wrapping_add(2 * stop as u32);
         let at = at as usize & ARENA_MASK;
+        // Fused code would run past the stop.
+        let covering = self
+            .fused
+            .partition_point(|run| run.at < at)
+            .checked_sub(1)
+            .map(|i| &self.fused[i])
+            .filter(|run| at < run.at + run.len);
+        let whole = covering.map(|run| {
+            let handler = self.arena[run.at].handler;
+            self.arena[run.at].handler = run.plain;
+            (run.at, handler)
+        });
         let saved = self.arena[at];
         self.arena[at] = Op {
             handler: op_end_plain,
@@ -419,6 +462,9 @@ impl BlockCache {
         };
         let res = next(cpu, board, &self.arena, ip, left);
         self.arena[at] = saved;
+        if let Some((start, handler)) = whole {
+            self.arena[start].handler = handler;
+        }
         if res != FAULT_SENTINEL {
             cpu.timing = timing.clone();
             self.suspended = Some(Suspended {
@@ -494,6 +540,21 @@ impl BlockCache {
         Ok(left - (partial + 5))
     }
 
+    /// Replace runs of a new block that have fused code, longest first.
+    fn fuse(&mut self, start: usize, end: usize) {
+        let mut at = start;
+        while at < end {
+            let ops = &self.arena[at..end];
+            let Some((len, handler)) = self.sequences.find(ops) else {
+                at += 1;
+                continue;
+            };
+            let plain = std::mem::replace(&mut self.arena[at].handler, handler);
+            self.fused.push(Fused { at, len, plain });
+            at += len;
+        }
+    }
+
     fn compile(
         &mut self,
         slot_idx: usize,
@@ -557,7 +618,7 @@ impl BlockCache {
                     emit!(
                         &mut self.arena,
                         Op {
-                            handler: op_icache_touch,
+                            handler: op_icache_touch::<Dispatch>,
                             data: pack(0, 0, (pc >> 5 & 0xff) as u16, pc & 0x1fff_ffe0),
                         },
                     );
@@ -621,10 +682,10 @@ impl BlockCache {
                     total_cycles += c1 + c2 + extra;
                     timing = Timing::default();
                     let mode_change = match slot_op {
-                        0xfbfd => Some(op_frchg as Handler),
+                        0xfbfd => Some(op_frchg::<Dispatch> as Handler),
                         0xf3fd => {
                             sz8 = !sz8;
-                            Some(op_fschg as Handler)
+                            Some(op_fschg::<Dispatch> as Handler)
                         }
                         _ => None,
                     };
@@ -648,7 +709,7 @@ impl BlockCache {
                         emit!(
                             &mut self.arena,
                             Op {
-                                handler: op_set_pr,
+                                handler: op_set_pr::<Dispatch>,
                                 data: pack(0, 0, 0, base),
                             },
                         );
@@ -747,15 +808,15 @@ impl BlockCache {
                     emit!(
                         &mut self.arena,
                         Op {
-                            handler: op_save_t,
+                            handler: op_save_t::<Dispatch>,
                             data: 0,
                         },
                     );
                     let mode_change = match slot_op {
-                        0xfbfd => Some(op_frchg as Handler),
+                        0xfbfd => Some(op_frchg::<Dispatch> as Handler),
                         0xf3fd => {
                             sz8 = !sz8;
-                            Some(op_fschg as Handler)
+                            Some(op_fschg::<Dispatch> as Handler)
                         }
                         _ => None,
                     };
@@ -839,7 +900,7 @@ impl BlockCache {
                         emit!(
                             &mut self.arena,
                             Op {
-                                handler: op_save_pr,
+                                handler: op_save_pr::<Dispatch>,
                                 data: 0,
                             },
                         );
@@ -848,7 +909,7 @@ impl BlockCache {
                         emit!(
                             &mut self.arena,
                             Op {
-                                handler: op_save_reg,
+                                handler: op_save_reg::<Dispatch>,
                                 data: pack(rn, 0, call as u16, base),
                             },
                         );
@@ -857,16 +918,16 @@ impl BlockCache {
                         emit!(
                             &mut self.arena,
                             Op {
-                                handler: op_save_rel,
+                                handler: op_save_rel::<Dispatch>,
                                 data: pack(rn, 0, call as u16, base),
                             },
                         );
                     }
                     let mode_change = match slot_op {
-                        0xfbfd => Some(op_frchg as Handler),
+                        0xfbfd => Some(op_frchg::<Dispatch> as Handler),
                         0xf3fd => {
                             sz8 = !sz8;
-                            Some(op_fschg as Handler)
+                            Some(op_fschg::<Dispatch> as Handler)
                         }
                         _ => None,
                     };
@@ -932,7 +993,7 @@ impl BlockCache {
                     emit!(
                         &mut self.arena,
                         Op {
-                            handler: op_frchg,
+                            handler: op_frchg::<Dispatch>,
                             data: 0
                         }
                     );
@@ -941,7 +1002,7 @@ impl BlockCache {
                     emit!(
                         &mut self.arena,
                         Op {
-                            handler: op_fschg,
+                            handler: op_fschg::<Dispatch>,
                             data: 0
                         }
                     );
@@ -1018,17 +1079,7 @@ impl BlockCache {
         // Without a branch, the last boundary is the end of the block. It has
         // nothing left to execute, so it must not be a place to resume.
         self.boundaries.truncate(boundary_start as usize + raw_len);
-        for touch in touches {
-            // A stop can be planted at any boundary, so only absorb an op of
-            // the instruction whose own fetch this is.
-            let rows = &self.boundaries[boundary_start as usize..];
-            let following = touch as u32 + 1;
-            if rows.binary_search_by_key(&following, |row| row.ip).is_err()
-                && let Some(handler) = fetch_with(self.arena[touch + 1].handler)
-            {
-                self.arena[touch].handler = handler;
-            }
-        }
+        self.fuse(op_start, op_start + out_len);
         let s = &mut self.slots[slot_idx];
         let end_is_clean = timing == Timing::default();
         let sz_unchanged = sz8 == ((fpscr_key & SZ) != 0);
@@ -1138,257 +1189,257 @@ fn decode_non_branch(
 
     let decoded = match hi4 {
         0xE => Op {
-            handler: op_mov_imm,
+            handler: op_mov_imm::<Dispatch>,
             data: pack(rn, 0, 0, i32::from(op as i8) as u32),
         },
         0x7 => Op {
-            handler: op_add_imm,
+            handler: op_add_imm::<Dispatch>,
             data: pack(rn, 0, 0, i32::from(op as i8) as u32),
         },
         0xD => Op {
-            handler: op_load_pc_l,
+            handler: op_load_pc_l::<Dispatch>,
             data: pack(rn, 0, idx, (pc4 & !3).wrapping_add(u32::from(op & 255) * 4)),
         },
         0x9 => Op {
-            handler: op_load_pc_w,
+            handler: op_load_pc_w::<Dispatch>,
             data: pack(rn, 0, idx, pc4.wrapping_add(u32::from(op & 255) * 2)),
         },
         0x5 => Op {
-            handler: op_load_disp_l,
+            handler: op_load_disp_l::<Dispatch>,
             data: pack(rn, rm, idx, u32::from(lo4) * 4),
         },
         0x1 => Op {
-            handler: op_store_disp_l,
+            handler: op_store_disp_l::<Dispatch>,
             data: pack(rn, rm, idx, u32::from(lo4) * 4),
         },
         0x6 => match lo4 {
             0x0 => Op {
-                handler: op_load_b,
+                handler: op_load_b::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x1 => Op {
-                handler: op_load_w,
+                handler: op_load_w::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x2 => Op {
-                handler: op_load_l,
+                handler: op_load_l::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x3 => Op {
-                handler: op_mov,
+                handler: op_mov::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x4 => Op {
-                handler: op_load_post_b,
+                handler: op_load_post_b::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x5 => Op {
-                handler: op_load_post_w,
+                handler: op_load_post_w::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x6 => Op {
-                handler: op_load_post_l,
+                handler: op_load_post_l::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x7 => Op {
-                handler: op_not,
+                handler: op_not::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x8 => Op {
-                handler: op_swap_b,
+                handler: op_swap_b::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x9 => Op {
-                handler: op_swap_w,
+                handler: op_swap_w::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xB => Op {
-                handler: op_neg,
+                handler: op_neg::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xC => Op {
-                handler: op_extu_b,
+                handler: op_extu_b::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xD => Op {
-                handler: op_extu_w,
+                handler: op_extu_w::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xE => Op {
-                handler: op_exts_b,
+                handler: op_exts_b::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xF => Op {
-                handler: op_exts_w,
+                handler: op_exts_w::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             _ => Op {
-                handler: op_fallback_alu,
+                handler: op_fallback_alu::<Dispatch>,
                 data: pack(0, 0, op, 0),
             },
         },
         0x2 => match lo4 {
             0x0 => Op {
-                handler: op_store_b,
+                handler: op_store_b::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x1 => Op {
-                handler: op_store_w,
+                handler: op_store_w::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x2 => Op {
-                handler: op_store_l,
+                handler: op_store_l::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x4 => Op {
-                handler: op_store_pre_b,
+                handler: op_store_pre_b::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x5 => Op {
-                handler: op_store_pre_w,
+                handler: op_store_pre_w::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x6 => Op {
-                handler: op_store_pre_l,
+                handler: op_store_pre_l::<Dispatch>,
                 data: pack(rn, rm, idx, 0),
             },
             0x8 => Op {
-                handler: op_tst,
+                handler: op_tst::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x9 => Op {
-                handler: op_and,
+                handler: op_and::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xA => Op {
-                handler: op_xor,
+                handler: op_xor::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xB => Op {
-                handler: op_or,
+                handler: op_or::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x7 => Op {
-                handler: op_div0s,
+                handler: op_div0s::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xD => Op {
-                handler: op_xtrct,
+                handler: op_xtrct::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xE => Op {
-                handler: op_mulu_w,
+                handler: op_mulu_w::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xF => Op {
-                handler: op_muls_w,
+                handler: op_muls_w::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             _ => Op {
-                handler: op_fallback_alu,
+                handler: op_fallback_alu::<Dispatch>,
                 data: pack(0, 0, op, 0),
             },
         },
         0x3 => match lo4 {
             0x0 => Op {
-                handler: op_cmp_eq,
+                handler: op_cmp_eq::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x2 => Op {
-                handler: op_cmp_hs,
+                handler: op_cmp_hs::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x3 => Op {
-                handler: op_cmp_ge,
+                handler: op_cmp_ge::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x4 => Op {
-                handler: op_div1,
+                handler: op_div1::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x5 => Op {
-                handler: op_dmulu_l,
+                handler: op_dmulu_l::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x6 => Op {
-                handler: op_cmp_hi,
+                handler: op_cmp_hi::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x7 => Op {
-                handler: op_cmp_gt,
+                handler: op_cmp_gt::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0x8 => Op {
-                handler: op_sub,
+                handler: op_sub::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xC => Op {
-                handler: op_add,
+                handler: op_add::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xA => Op {
-                handler: op_subc,
+                handler: op_subc::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xD => Op {
-                handler: op_dmuls_l,
+                handler: op_dmuls_l::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             0xE => Op {
-                handler: op_addc,
+                handler: op_addc::<Dispatch>,
                 data: pack(rn, rm, 0, 0),
             },
             _ => Op {
-                handler: op_fallback_alu,
+                handler: op_fallback_alu::<Dispatch>,
                 data: pack(0, 0, op, 0),
             },
         },
         0x8 => match (op >> 8) & 15 {
             0x0 => Op {
-                handler: op_store_disp_b,
+                handler: op_store_disp_b::<Dispatch>,
                 data: pack(rm, 0, idx, u32::from(lo4)),
             },
             0x1 => Op {
-                handler: op_store_disp_w,
+                handler: op_store_disp_w::<Dispatch>,
                 data: pack(rm, 0, idx, u32::from(lo4) * 2),
             },
             0x4 => Op {
-                handler: op_load_disp_b,
+                handler: op_load_disp_b::<Dispatch>,
                 data: pack(0, rm, idx, u32::from(lo4)),
             },
             0x5 => Op {
-                handler: op_load_disp_w,
+                handler: op_load_disp_w::<Dispatch>,
                 data: pack(0, rm, idx, u32::from(lo4) * 2),
             },
             0x8 => Op {
-                handler: op_cmp_eq_imm,
+                handler: op_cmp_eq_imm::<Dispatch>,
                 data: pack(0, 0, 0, i32::from(op as i8) as u32),
             },
             _ => return None,
         },
         0xC => match (op >> 8) & 15 {
             0x7 => Op {
-                handler: op_mov_imm,
+                handler: op_mov_imm::<Dispatch>,
                 data: pack(0, 0, 0, (pc4 & !3).wrapping_add(u32::from(op & 255) * 4)),
             },
             0x8 => Op {
-                handler: op_tst_imm,
+                handler: op_tst_imm::<Dispatch>,
                 data: pack(0, 0, 0, u32::from(op & 255)),
             },
             0x9 => Op {
-                handler: op_and_imm,
+                handler: op_and_imm::<Dispatch>,
                 data: pack(0, 0, 0, u32::from(op & 255)),
             },
             0xA => Op {
-                handler: op_xor_imm,
+                handler: op_xor_imm::<Dispatch>,
                 data: pack(0, 0, 0, u32::from(op & 255)),
             },
             0xB => Op {
-                handler: op_or_imm,
+                handler: op_or_imm::<Dispatch>,
                 data: pack(0, 0, 0, u32::from(op & 255)),
             },
             _ => Op {
-                handler: op_fallback_any,
+                handler: op_fallback_any::<Dispatch>,
                 data: pack(
                     0,
                     0,
@@ -1399,172 +1450,172 @@ fn decode_non_branch(
         },
         0x0 => match op & 0xff {
             0x83 => Op {
-                handler: op_pref,
+                handler: op_pref::<Dispatch>,
                 data: pack(rn, 0, idx, 0),
             },
             0x0A => Op {
-                handler: op_sts_mach,
+                handler: op_sts_mach::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x1A => Op {
-                handler: op_sts_macl,
+                handler: op_sts_macl::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x2A => Op {
-                handler: op_sts_pr,
+                handler: op_sts_pr::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x08 if rn == 0 => Op {
-                handler: op_clrt,
+                handler: op_clrt::<Dispatch>,
                 data: 0,
             },
             0x18 if rn == 0 => Op {
-                handler: op_sett,
+                handler: op_sett::<Dispatch>,
                 data: 0,
             },
             0x19 if rn == 0 => Op {
-                handler: op_div0u,
+                handler: op_div0u::<Dispatch>,
                 data: 0,
             },
             0x28 if rn == 0 => Op {
-                handler: op_clrmac,
+                handler: op_clrmac::<Dispatch>,
                 data: 0,
             },
             0x29 => Op {
-                handler: op_movt,
+                handler: op_movt::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x5A => Op {
-                handler: op_sts_fpul,
+                handler: op_sts_fpul::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x6A => Op {
-                handler: op_sts_fpscr,
+                handler: op_sts_fpscr::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             _ => match lo4 {
                 0x4 => Op {
-                    handler: op_store_idx_b,
+                    handler: op_store_idx_b::<Dispatch>,
                     data: pack(rn, rm, idx, 0),
                 },
                 0x5 => Op {
-                    handler: op_store_idx_w,
+                    handler: op_store_idx_w::<Dispatch>,
                     data: pack(rn, rm, idx, 0),
                 },
                 0x6 => Op {
-                    handler: op_store_idx_l,
+                    handler: op_store_idx_l::<Dispatch>,
                     data: pack(rn, rm, idx, 0),
                 },
                 0x7 => Op {
-                    handler: op_mul_l,
+                    handler: op_mul_l::<Dispatch>,
                     data: pack(rn, rm, 0, 0),
                 },
                 0xC => Op {
-                    handler: op_load_idx_b,
+                    handler: op_load_idx_b::<Dispatch>,
                     data: pack(rn, rm, idx, 0),
                 },
                 0xD => Op {
-                    handler: op_load_idx_w,
+                    handler: op_load_idx_w::<Dispatch>,
                     data: pack(rn, rm, idx, 0),
                 },
                 0xE => Op {
-                    handler: op_load_idx_l,
+                    handler: op_load_idx_l::<Dispatch>,
                     data: pack(rn, rm, idx, 0),
                 },
                 _ => Op {
-                    handler: op_fallback_any,
+                    handler: op_fallback_any::<Dispatch>,
                     data: pack(0, 0, idx, u32::from(op)),
                 },
             },
         },
         0x4 => match op & 0xff {
             0x00 | 0x20 => Op {
-                handler: op_shll,
+                handler: op_shll::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x01 => Op {
-                handler: op_shlr,
+                handler: op_shlr::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x21 => Op {
-                handler: op_shar,
+                handler: op_shar::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x08 => Op {
-                handler: op_shll2,
+                handler: op_shll2::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x18 => Op {
-                handler: op_shll8,
+                handler: op_shll8::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x28 => Op {
-                handler: op_shll16,
+                handler: op_shll16::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x09 => Op {
-                handler: op_shlr2,
+                handler: op_shlr2::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x19 => Op {
-                handler: op_shlr8,
+                handler: op_shlr8::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x29 => Op {
-                handler: op_shlr16,
+                handler: op_shlr16::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x10 => Op {
-                handler: op_dt,
+                handler: op_dt::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x11 => Op {
-                handler: op_cmp_pz,
+                handler: op_cmp_pz::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x15 => Op {
-                handler: op_cmp_pl,
+                handler: op_cmp_pl::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x22 => Op {
-                handler: op_sts_l_pr,
+                handler: op_sts_l_pr::<Dispatch>,
                 data: pack(rn, 0, idx, 0),
             },
             0x04 => Op {
-                handler: op_rotl,
+                handler: op_rotl::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x05 => Op {
-                handler: op_rotr,
+                handler: op_rotr::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x24 => Op {
-                handler: op_rotcl,
+                handler: op_rotcl::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x25 => Op {
-                handler: op_rotcr,
+                handler: op_rotcr::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             0x26 => Op {
-                handler: op_lds_l_pr,
+                handler: op_lds_l_pr::<Dispatch>,
                 data: pack(rn, 0, idx, 0),
             },
             0x5A => Op {
-                handler: op_lds_fpul,
+                handler: op_lds_fpul::<Dispatch>,
                 data: pack(rn, 0, 0, 0),
             },
             _ => match lo4 {
                 0xC => Op {
-                    handler: op_shad,
+                    handler: op_shad::<Dispatch>,
                     data: pack(rn, rm, 0, 0),
                 },
                 0xD => Op {
-                    handler: op_shld,
+                    handler: op_shld::<Dispatch>,
                     data: pack(rn, rm, 0, 0),
                 },
                 _ => Op {
-                    handler: op_fallback_any,
+                    handler: op_fallback_any::<Dispatch>,
                     data: pack(0, 0, idx, u32::from(op)),
                 },
             },
@@ -1573,129 +1624,193 @@ fn decode_non_branch(
             if single_nearest {
                 match lo4 {
                     0x0 => Op {
-                        handler: if dn { op_fadd_dn } else { op_fadd },
+                        handler: if dn {
+                            op_fadd_dn::<Dispatch>
+                        } else {
+                            op_fadd::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0x1 => Op {
-                        handler: if dn { op_fsub_dn } else { op_fsub },
+                        handler: if dn {
+                            op_fsub_dn::<Dispatch>
+                        } else {
+                            op_fsub::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0x2 => Op {
-                        handler: if dn { op_fmul_dn } else { op_fmul },
+                        handler: if dn {
+                            op_fmul_dn::<Dispatch>
+                        } else {
+                            op_fmul::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0x3 => Op {
-                        handler: if dn { op_fdiv_dn } else { op_fdiv },
+                        handler: if dn {
+                            op_fdiv_dn::<Dispatch>
+                        } else {
+                            op_fdiv::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0x4 => Op {
-                        handler: if dn { op_fcmp_eq_dn } else { op_fcmp_eq },
+                        handler: if dn {
+                            op_fcmp_eq_dn::<Dispatch>
+                        } else {
+                            op_fcmp_eq::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0x5 => Op {
-                        handler: if dn { op_fcmp_gt_dn } else { op_fcmp_gt },
+                        handler: if dn {
+                            op_fcmp_gt_dn::<Dispatch>
+                        } else {
+                            op_fcmp_gt::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0x6 => Op {
-                        handler: if sz8 { op_fload_idx64 } else { op_fload_idx32 },
+                        handler: if sz8 {
+                            op_fload_idx64::<Dispatch>
+                        } else {
+                            op_fload_idx32::<Dispatch>
+                        },
                         data: pack(rn, rm, idx, 0),
                     },
                     0x7 => Op {
                         handler: if sz8 {
-                            op_fstore_idx64
+                            op_fstore_idx64::<Dispatch>
                         } else {
-                            op_fstore_idx32
+                            op_fstore_idx32::<Dispatch>
                         },
                         data: pack(rn, rm, idx, 0),
                     },
                     0x8 => Op {
-                        handler: if sz8 { op_fload64 } else { op_fload32 },
+                        handler: if sz8 {
+                            op_fload64::<Dispatch>
+                        } else {
+                            op_fload32::<Dispatch>
+                        },
                         data: pack(rn, rm, idx, 0),
                     },
                     0x9 => Op {
                         handler: if sz8 {
-                            op_fload_post64
+                            op_fload_post64::<Dispatch>
                         } else {
-                            op_fload_post32
+                            op_fload_post32::<Dispatch>
                         },
                         data: pack(rn, rm, idx, 0),
                     },
                     0xA => Op {
-                        handler: if sz8 { op_fstore64 } else { op_fstore32 },
+                        handler: if sz8 {
+                            op_fstore64::<Dispatch>
+                        } else {
+                            op_fstore32::<Dispatch>
+                        },
                         data: pack(rn, rm, idx, 0),
                     },
                     0xB => Op {
                         handler: if sz8 {
-                            op_fstore_pre64
+                            op_fstore_pre64::<Dispatch>
                         } else {
-                            op_fstore_pre32
+                            op_fstore_pre32::<Dispatch>
                         },
                         data: pack(rn, rm, idx, 0),
                     },
                     0xC => Op {
-                        handler: if sz8 { op_fmov64 } else { op_fmov32 },
+                        handler: if sz8 {
+                            op_fmov64::<Dispatch>
+                        } else {
+                            op_fmov32::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0xE => Op {
-                        handler: if dn { op_fmac_dn } else { op_fmac },
+                        handler: if dn {
+                            op_fmac_dn::<Dispatch>
+                        } else {
+                            op_fmac::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0xD => match op & 0xff {
                         0x0D => Op {
-                            handler: op_fsts,
+                            handler: op_fsts::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x1D => Op {
-                            handler: op_flds,
+                            handler: op_flds::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x2D => Op {
-                            handler: op_float_s,
+                            handler: op_float_s::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x3D => Op {
-                            handler: if dn { op_ftrc_dn } else { op_ftrc },
+                            handler: if dn {
+                                op_ftrc_dn::<Dispatch>
+                            } else {
+                                op_ftrc::<Dispatch>
+                            },
                             data: pack(rn, 0, 0, 0),
                         },
                         0x4D => Op {
-                            handler: op_fneg,
+                            handler: op_fneg::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x5D => Op {
-                            handler: op_fabs_s,
+                            handler: op_fabs_s::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x6D => Op {
-                            handler: if dn { op_fsqrt_dn } else { op_fsqrt },
+                            handler: if dn {
+                                op_fsqrt_dn::<Dispatch>
+                            } else {
+                                op_fsqrt::<Dispatch>
+                            },
                             data: pack(rn, 0, 0, 0),
                         },
                         0x7D => Op {
-                            handler: if dn { op_fsrra_dn } else { op_fsrra },
+                            handler: if dn {
+                                op_fsrra_dn::<Dispatch>
+                            } else {
+                                op_fsrra::<Dispatch>
+                            },
                             data: pack(rn, 0, 0, 0),
                         },
                         0x8D => Op {
-                            handler: op_fldi0,
+                            handler: op_fldi0::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x9D => Op {
-                            handler: op_fldi1,
+                            handler: op_fldi1::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0xED => Op {
-                            handler: if dn { op_fipr_dn } else { op_fipr },
+                            handler: if dn {
+                                op_fipr_dn::<Dispatch>
+                            } else {
+                                op_fipr::<Dispatch>
+                            },
                             data: pack(rn & 0xc, (rn & 3) << 2, 0, 0),
                         },
                         0xFD if (rn & 3) == 1 => Op {
-                            handler: if dn { op_ftrv_dn } else { op_ftrv },
+                            handler: if dn {
+                                op_ftrv_dn::<Dispatch>
+                            } else {
+                                op_ftrv::<Dispatch>
+                            },
                             data: pack(rn & 0xc, 0, 0, 0),
                         },
                         _ => Op {
-                            handler: op_fallback_fpu,
+                            handler: op_fallback_fpu::<Dispatch>,
                             data: pack(0, 0, idx, u32::from(op)),
                         },
                     },
                     _ => Op {
-                        handler: op_fallback_fpu,
+                        handler: op_fallback_fpu::<Dispatch>,
                         data: pack(0, 0, idx, u32::from(op)),
                     },
                 }
@@ -1703,69 +1818,85 @@ fn decode_non_branch(
                 // FMOV memory/reg transfers and bit-level ops don't depend on RM (single_chop)!
                 match lo4 {
                     0x6 => Op {
-                        handler: if sz8 { op_fload_idx64 } else { op_fload_idx32 },
+                        handler: if sz8 {
+                            op_fload_idx64::<Dispatch>
+                        } else {
+                            op_fload_idx32::<Dispatch>
+                        },
                         data: pack(rn, rm, idx, 0),
                     },
                     0x7 => Op {
                         handler: if sz8 {
-                            op_fstore_idx64
+                            op_fstore_idx64::<Dispatch>
                         } else {
-                            op_fstore_idx32
+                            op_fstore_idx32::<Dispatch>
                         },
                         data: pack(rn, rm, idx, 0),
                     },
                     0x8 => Op {
-                        handler: if sz8 { op_fload64 } else { op_fload32 },
+                        handler: if sz8 {
+                            op_fload64::<Dispatch>
+                        } else {
+                            op_fload32::<Dispatch>
+                        },
                         data: pack(rn, rm, idx, 0),
                     },
                     0x9 => Op {
                         handler: if sz8 {
-                            op_fload_post64
+                            op_fload_post64::<Dispatch>
                         } else {
-                            op_fload_post32
+                            op_fload_post32::<Dispatch>
                         },
                         data: pack(rn, rm, idx, 0),
                     },
                     0xA => Op {
-                        handler: if sz8 { op_fstore64 } else { op_fstore32 },
+                        handler: if sz8 {
+                            op_fstore64::<Dispatch>
+                        } else {
+                            op_fstore32::<Dispatch>
+                        },
                         data: pack(rn, rm, idx, 0),
                     },
                     0xB => Op {
                         handler: if sz8 {
-                            op_fstore_pre64
+                            op_fstore_pre64::<Dispatch>
                         } else {
-                            op_fstore_pre32
+                            op_fstore_pre32::<Dispatch>
                         },
                         data: pack(rn, rm, idx, 0),
                     },
                     0xC => Op {
-                        handler: if sz8 { op_fmov64 } else { op_fmov32 },
+                        handler: if sz8 {
+                            op_fmov64::<Dispatch>
+                        } else {
+                            op_fmov32::<Dispatch>
+                        },
                         data: pack(rn, rm, 0, 0),
                     },
                     0xD => match op & 0xff {
                         0x0D => Op {
-                            handler: op_fsts,
+                            handler: op_fsts::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x1D => Op {
-                            handler: op_flds,
+                            handler: op_flds::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x8D => Op {
-                            handler: op_fldi0,
+                            handler: op_fldi0::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         0x9D => Op {
-                            handler: op_fldi1,
+                            handler: op_fldi1::<Dispatch>,
                             data: pack(rn, 0, 0, 0),
                         },
                         _ => Op {
-                            handler: op_fallback_fpu,
+                            handler: op_fallback_fpu::<Dispatch>,
                             data: pack(0, 0, idx, u32::from(op)),
                         },
                     },
                     _ => Op {
-                        handler: op_fallback_fpu,
+                        handler: op_fallback_fpu::<Dispatch>,
                         data: pack(0, 0, idx, u32::from(op)),
                     },
                 }
@@ -1803,7 +1934,7 @@ fn slow_icache_touch(
     next(cpu, board, arena, ip, cycles)
 }
 
-fn op_icache_touch(
+fn op_icache_touch<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -1814,51 +1945,7 @@ fn op_icache_touch(
     if !board.icache_tag_matches(unpack_aux(d) as u8, unpack_imm(d)) {
         return slow_icache_touch(cpu, board, arena, ip, cycles, d);
     }
-    next(cpu, board, arena, ip, cycles)
-}
-
-/// Combine an I-cache touch with the op after it, which most touches lead
-/// to directly: a block entry is a touch followed by the first instruction.
-fn fetch_with(handler: Handler) -> Option<Handler> {
-    macro_rules! fused {
-        ($($op:ident)*) => {
-            [$({
-                fn touched(
-                    cpu: &mut Cpu,
-                    board: &mut Board,
-                    arena: &Arena,
-                    ip: usize,
-                    cycles: i32,
-                    d: u64,
-                ) -> i32 {
-                    if !board.icache_tag_matches(unpack_aux(d) as u8, unpack_imm(d)) {
-                        return slow_icache_touch(cpu, board, arena, ip, cycles, d);
-                    }
-                    $op(cpu, board, arena, ip + 1, cycles, arena[ip & ARENA_MASK].data)
-                }
-                ($op as Handler, touched as Handler)
-            }),*]
-        };
-    }
-    let pairs = fused!(
-        op_mov op_mov_imm op_add op_add_imm op_sub op_dt op_and op_and_imm op_or op_tst op_tst_imm
-        op_cmp_eq op_cmp_eq_imm op_cmp_ge op_cmp_gt op_cmp_hs op_cmp_hi op_cmp_pl op_cmp_pz
-        op_extu_b op_extu_w op_exts_b op_exts_w op_shll op_shll2 op_shll8 op_shll16 op_shlr
-        op_shlr2 op_shlr8 op_shlr16 op_shar op_shad op_shld op_sett op_addc op_sts_macl
-        op_load_l op_load_w op_load_b op_load_post_l op_load_post_w op_load_post_b
-        op_load_disp_l op_load_disp_w op_load_disp_b op_load_idx_l op_load_idx_w op_load_idx_b
-        op_load_pc_l op_load_pc_w op_store_l op_store_w op_store_b op_store_pre_l
-        op_store_disp_l op_store_disp_w op_store_disp_b op_store_idx_l op_store_idx_w
-        op_sts_l_pr op_lds_l_pr op_pref op_fldi0 op_fldi1 op_fmov32 op_fmov64
-        op_fload32 op_fload64 op_fload_post32 op_fload_post64 op_fload_idx32
-        op_fstore32 op_fstore64 op_fstore_pre32 op_fstore_pre64 op_fstore_idx32
-        op_fadd op_fadd_dn op_fsub op_fsub_dn op_fmul op_fmul_dn op_fmac op_fmac_dn
-        op_fcmp_gt op_fcmp_gt_dn op_fipr_dn op_ftrv_dn op_ftrc op_sts_fpul op_lds_fpul
-        op_save_t op_save_pr op_save_reg op_save_rel op_set_pr op_end_bt op_end_bf op_end_chain
-    );
-    pairs
-        .into_iter()
-        .find_map(|(op, touched)| std::ptr::fn_addr_eq(op, handler).then_some(touched))
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 fn op_end_plain(
@@ -1893,7 +1980,7 @@ fn op_end_chain(
     left
 }
 
-fn op_set_pr(
+fn op_set_pr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -1902,7 +1989,7 @@ fn op_set_pr(
     d: u64,
 ) -> i32 {
     cpu.pr = unpack_imm(d);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 fn op_end_bt(
@@ -1969,7 +2056,7 @@ fn op_end_bf(
     }
 }
 
-fn op_save_t(
+fn op_save_t<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -1978,7 +2065,7 @@ fn op_save_t(
     _d: u64,
 ) -> i32 {
     cpu.scratch_t = (cpu.sr & 1) as u8;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 fn op_end_saved_bt(
@@ -2045,7 +2132,7 @@ fn op_end_saved_bf(
     }
 }
 
-fn op_save_pr(
+fn op_save_pr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2055,10 +2142,10 @@ fn op_save_pr(
 ) -> i32 {
     cpu.scratch_target = cpu.pr;
     cpu.scratch_link = 0;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_save_reg(
+fn op_save_reg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2068,10 +2155,10 @@ fn op_save_reg(
 ) -> i32 {
     cpu.scratch_target = cpu.r[unpack_rn(d)];
     cpu.scratch_link = if unpack_aux(d) != 0 { unpack_imm(d) } else { 0 };
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_save_rel(
+fn op_save_rel<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2082,7 +2169,7 @@ fn op_save_rel(
     let base = unpack_imm(d);
     cpu.scratch_target = base.wrapping_add(cpu.r[unpack_rn(d)]);
     cpu.scratch_link = if unpack_aux(d) != 0 { base } else { 0 };
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 fn op_end_indirect(
@@ -2136,7 +2223,7 @@ const fn target_key(pc: u32, fpscr_key: u32, epoch: u32) -> u64 {
     pc as u64 | ((fpscr_key | epoch << 21) as u64) << 32
 }
 
-fn op_clrt(
+fn op_clrt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2145,9 +2232,9 @@ fn op_clrt(
     _d: u64,
 ) -> i32 {
     cpu.sr &= !1;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_sett(
+fn op_sett<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2156,9 +2243,9 @@ fn op_sett(
     _d: u64,
 ) -> i32 {
     cpu.sr |= 1;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_clrmac(
+fn op_clrmac<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2168,9 +2255,9 @@ fn op_clrmac(
 ) -> i32 {
     cpu.mach = 0;
     cpu.macl = 0;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_div0u(
+fn op_div0u<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2179,9 +2266,9 @@ fn op_div0u(
     _d: u64,
 ) -> i32 {
     cpu.sr &= !0x301;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_div0s(
+fn op_div0s<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2192,9 +2279,16 @@ fn op_div0s(
     let q = cpu.r[unpack_rn(d)] >> 31;
     let m = cpu.r[unpack_rm(d)] >> 31;
     cpu.sr = (cpu.sr & !0x301) | (q << 8) | (m << 9) | (q ^ m);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_div1(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_div1<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let divisor = cpu.r[unpack_rm(d)];
     let m = (cpu.sr & 0x200) != 0;
@@ -2209,9 +2303,9 @@ fn op_div1(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i
     let q = ((dividend >> 31) != 0) ^ crossed ^ m;
     cpu.r[n] = result;
     cpu.sr = (cpu.sr & !0x101) | ((q as u32) << 8) | u32::from(q == m);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_rotcl(
+fn op_rotcl<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2224,9 +2318,9 @@ fn op_rotcl(
     let t = cpu.sr & 1;
     cpu.r[n] = (x << 1) | t;
     cpu.sr = (cpu.sr & !1) | (x >> 31);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_rotcr(
+fn op_rotcr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2239,30 +2333,58 @@ fn op_rotcr(
     let t = cpu.sr & 1;
     cpu.r[n] = (x >> 1) | (t << 31);
     cpu.sr = (cpu.sr & !1) | (x & 1);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_rotl(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_rotl<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let x = cpu.r[n];
     cpu.r[n] = x.rotate_left(1);
     cpu.sr = (cpu.sr & !1) | (x >> 31);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_rotr(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_rotr<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let x = cpu.r[n];
     cpu.r[n] = x.rotate_right(1);
     cpu.sr = (cpu.sr & !1) | (x & 1);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_addc(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_addc<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let sum = u64::from(cpu.r[n]) + u64::from(cpu.r[unpack_rm(d)]) + u64::from(cpu.sr & 1);
     cpu.r[n] = sum as u32;
     cpu.sr = (cpu.sr & !1) | ((sum >> 32) as u32);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_subc(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_subc<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let a = cpu.r[n];
     let b = cpu.r[unpack_rm(d)];
@@ -2271,9 +2393,9 @@ fn op_subc(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i
     let (r2, o2) = r1.overflowing_sub(c);
     cpu.r[n] = r2;
     cpu.sr = (cpu.sr & !1) | u32::from(o1 || o2);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_xtrct(
+fn op_xtrct<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2283,9 +2405,9 @@ fn op_xtrct(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] = (cpu.r[unpack_rm(d)] << 16) | (cpu.r[n] >> 16);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_lds_fpul(
+fn op_lds_fpul<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2294,9 +2416,9 @@ fn op_lds_fpul(
     d: u64,
 ) -> i32 {
     cpu.fpul = cpu.r[unpack_rn(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_sts_fpul(
+fn op_sts_fpul<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2305,9 +2427,9 @@ fn op_sts_fpul(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.fpul;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
-fn op_sts_fpscr(
+fn op_sts_fpscr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2316,12 +2438,12 @@ fn op_sts_fpscr(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.fpscr;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 // ===== Universal Fallbacks =====
 
-fn op_fallback_alu(
+fn op_fallback_alu<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2330,10 +2452,10 @@ fn op_fallback_alu(
     d: u64,
 ) -> i32 {
     cpu.alu(unpack_aux(d));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fallback_fpu(
+fn op_fallback_fpu<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2344,18 +2466,25 @@ fn op_fallback_fpu(
     if let Err(f) = cpu.fpu(unpack_imm(d) as u16, board) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<N>(cpu, board, arena, ip, cycles, d)
 }
 
-fn op_pref(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_pref<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let addr = cpu.r[unpack_rn(d)];
     if let Err(f) = board.pref_fast(addr) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<N>(cpu, board, arena, ip, cycles, d)
 }
 
-fn op_fallback_any(
+fn op_fallback_any<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2365,7 +2494,7 @@ fn op_fallback_any(
 ) -> i32 {
     let op = unpack_imm(d) as u16;
     match cpu.execute(board, op) {
-        Ok(Flow::Next) => next_if_current(cpu, board, arena, ip, cycles, d),
+        Ok(Flow::Next) => next_if_current::<N>(cpu, board, arena, ip, cycles, d),
         Ok(_) => raise_fault(cpu, Fault::SlotIllegal, unpack_aux(d), ip, cycles),
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -2373,7 +2502,7 @@ fn op_fallback_any(
 
 // ===== Hot ALU Handlers =====
 
-fn op_mov_imm(
+fn op_mov_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2382,20 +2511,34 @@ fn op_mov_imm(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = unpack_imm(d);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_mov(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_mov<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.r[unpack_rm(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_movt(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_movt<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.sr & 1;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_add_imm(
+fn op_add_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2405,58 +2548,114 @@ fn op_add_imm(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] = cpu.r[n].wrapping_add(unpack_imm(d));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_add(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_add<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] = cpu.r[n].wrapping_add(cpu.r[unpack_rm(d)]);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_sub(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_sub<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] = cpu.r[n].wrapping_sub(cpu.r[unpack_rm(d)]);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_dt(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_dt<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let v = cpu.r[n].wrapping_sub(1);
     cpu.r[n] = v;
     cpu.sr = (cpu.sr & !1) | u32::from(v == 0);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_neg(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_neg<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.r[unpack_rm(d)].wrapping_neg();
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_not(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_not<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     cpu.r[unpack_rn(d)] = !cpu.r[unpack_rm(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_and(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_and<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] &= cpu.r[unpack_rm(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_or(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_or<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] |= cpu.r[unpack_rm(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_xor(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_xor<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] ^= cpu.r[unpack_rm(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_and_imm(
+fn op_and_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2465,10 +2664,10 @@ fn op_and_imm(
     d: u64,
 ) -> i32 {
     cpu.r[0] &= unpack_imm(d);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_or_imm(
+fn op_or_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2477,10 +2676,10 @@ fn op_or_imm(
     d: u64,
 ) -> i32 {
     cpu.r[0] |= unpack_imm(d);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_xor_imm(
+fn op_xor_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2489,16 +2688,23 @@ fn op_xor_imm(
     d: u64,
 ) -> i32 {
     cpu.r[0] ^= unpack_imm(d);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_tst(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_tst<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let z = (cpu.r[unpack_rn(d)] & cpu.r[unpack_rm(d)]) == 0;
     cpu.sr = (cpu.sr & !1) | u32::from(z);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_tst_imm(
+fn op_tst_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2508,10 +2714,10 @@ fn op_tst_imm(
 ) -> i32 {
     let z = (cpu.r[0] & unpack_imm(d)) == 0;
     cpu.sr = (cpu.sr & !1) | u32::from(z);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_eq_imm(
+fn op_cmp_eq_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2520,10 +2726,10 @@ fn op_cmp_eq_imm(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[0] == unpack_imm(d));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_eq(
+fn op_cmp_eq<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2532,10 +2738,10 @@ fn op_cmp_eq(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[unpack_rn(d)] == cpu.r[unpack_rm(d)]);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_hs(
+fn op_cmp_hs<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2544,10 +2750,10 @@ fn op_cmp_hs(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[unpack_rn(d)] >= cpu.r[unpack_rm(d)]);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_hi(
+fn op_cmp_hi<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2556,10 +2762,10 @@ fn op_cmp_hi(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[unpack_rn(d)] > cpu.r[unpack_rm(d)]);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_ge(
+fn op_cmp_ge<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2568,10 +2774,10 @@ fn op_cmp_ge(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[unpack_rn(d)] as i32 >= cpu.r[unpack_rm(d)] as i32);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_gt(
+fn op_cmp_gt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2580,10 +2786,10 @@ fn op_cmp_gt(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[unpack_rn(d)] as i32 > cpu.r[unpack_rm(d)] as i32);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_pz(
+fn op_cmp_pz<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2592,10 +2798,10 @@ fn op_cmp_pz(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[unpack_rn(d)] as i32 >= 0);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_cmp_pl(
+fn op_cmp_pl<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2604,10 +2810,10 @@ fn op_cmp_pl(
     d: u64,
 ) -> i32 {
     cpu.sr = (cpu.sr & !1) | u32::from(cpu.r[unpack_rn(d)] as i32 > 0);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_extu_b(
+fn op_extu_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2616,10 +2822,10 @@ fn op_extu_b(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.r[unpack_rm(d)] & 0xff;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_extu_w(
+fn op_extu_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2628,10 +2834,10 @@ fn op_extu_w(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.r[unpack_rm(d)] & 0xffff;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_exts_b(
+fn op_exts_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2640,10 +2846,10 @@ fn op_exts_b(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.r[unpack_rm(d)] as i8 as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_exts_w(
+fn op_exts_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2652,10 +2858,10 @@ fn op_exts_w(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.r[unpack_rm(d)] as i16 as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_swap_b(
+fn op_swap_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2665,10 +2871,10 @@ fn op_swap_b(
 ) -> i32 {
     let x = cpu.r[unpack_rm(d)];
     cpu.r[unpack_rn(d)] = (x & 0xffff_0000) | (x as u16).swap_bytes() as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_swap_w(
+fn op_swap_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2677,34 +2883,55 @@ fn op_swap_w(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.r[unpack_rm(d)].rotate_left(16);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shll(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_shll<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let v = cpu.r[n];
     cpu.sr = (cpu.sr & !1) | (v >> 31);
     cpu.r[n] = v << 1;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shlr(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_shlr<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let v = cpu.r[n];
     cpu.sr = (cpu.sr & !1) | (v & 1);
     cpu.r[n] = v >> 1;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shar(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_shar<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let v = cpu.r[n];
     cpu.sr = (cpu.sr & !1) | (v & 1);
     cpu.r[n] = (v as i32 >> 1) as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shll2(
+fn op_shll2<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2714,10 +2941,10 @@ fn op_shll2(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] <<= 2;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shll8(
+fn op_shll8<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2727,10 +2954,10 @@ fn op_shll8(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] <<= 8;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shll16(
+fn op_shll16<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2740,10 +2967,10 @@ fn op_shll16(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] <<= 16;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shlr2(
+fn op_shlr2<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2753,10 +2980,10 @@ fn op_shlr2(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] >>= 2;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shlr8(
+fn op_shlr8<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2766,10 +2993,10 @@ fn op_shlr8(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] >>= 8;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shlr16(
+fn op_shlr16<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2779,10 +3006,17 @@ fn op_shlr16(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.r[n] >>= 16;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shad(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_shad<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let c = cpu.r[unpack_rm(d)] as i32;
     let v = cpu.r[n];
@@ -2793,10 +3027,17 @@ fn op_shad(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i
     } else {
         (v as i32 >> (32 - (c & 31))) as u32
     };
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_shld(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_shld<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let c = cpu.r[unpack_rm(d)] as i32;
     let v = cpu.r[n];
@@ -2807,10 +3048,10 @@ fn op_shld(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i
     } else {
         v >> (32 - (c & 31))
     };
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_mul_l(
+fn op_mul_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2819,10 +3060,10 @@ fn op_mul_l(
     d: u64,
 ) -> i32 {
     cpu.macl = cpu.r[unpack_rn(d)].wrapping_mul(cpu.r[unpack_rm(d)]);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_mulu_w(
+fn op_mulu_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2831,10 +3072,10 @@ fn op_mulu_w(
     d: u64,
 ) -> i32 {
     cpu.macl = (cpu.r[unpack_rn(d)] & 0xffff) * (cpu.r[unpack_rm(d)] & 0xffff);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_muls_w(
+fn op_muls_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2843,10 +3084,10 @@ fn op_muls_w(
     d: u64,
 ) -> i32 {
     cpu.macl = (cpu.r[unpack_rn(d)] as i16 as i32 * cpu.r[unpack_rm(d)] as i16 as i32) as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_dmulu_l(
+fn op_dmulu_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2857,10 +3098,10 @@ fn op_dmulu_l(
     let p = u64::from(cpu.r[unpack_rn(d)]) * u64::from(cpu.r[unpack_rm(d)]);
     cpu.macl = p as u32;
     cpu.mach = (p >> 32) as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_dmuls_l(
+fn op_dmuls_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2871,10 +3112,10 @@ fn op_dmuls_l(
     let p = (i64::from(cpu.r[unpack_rn(d)] as i32) * i64::from(cpu.r[unpack_rm(d)] as i32)) as u64;
     cpu.macl = p as u32;
     cpu.mach = (p >> 32) as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_sts_mach(
+fn op_sts_mach<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2883,10 +3124,10 @@ fn op_sts_mach(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.mach;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_sts_macl(
+fn op_sts_macl<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2895,10 +3136,10 @@ fn op_sts_macl(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.macl;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_sts_pr(
+fn op_sts_pr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -2907,7 +3148,7 @@ fn op_sts_pr(
     d: u64,
 ) -> i32 {
     cpu.r[unpack_rn(d)] = cpu.pr;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 // ===== Zero-Stack-Frame Cold Slow Paths for Memory Ops =====
@@ -2926,7 +3167,7 @@ fn slow_read32_r(
     match board.read32(addr) {
         Ok(v) => {
             cpu.r[unpack_rn(d)] = v;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -2946,7 +3187,7 @@ fn slow_read16_r(
     match board.read16(addr) {
         Ok(v) => {
             cpu.r[unpack_rn(d)] = v as i16 as u32;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -2966,7 +3207,7 @@ fn slow_read8_r(
     match board.read8(addr) {
         Ok(v) => {
             cpu.r[unpack_rn(d)] = v as i8 as u32;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -2987,7 +3228,7 @@ fn slow_write32(
     if let Err(f) = board.write32(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
 #[cold]
@@ -3005,7 +3246,7 @@ fn slow_write16(
     if let Err(f) = board.write16(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
 #[cold]
@@ -3023,7 +3264,7 @@ fn slow_write8(
     if let Err(f) = board.write8(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
 #[cold]
@@ -3041,7 +3282,7 @@ fn slow_read_post32(
         Ok(v) => {
             cpu.r[unpack_rm(d)] = addr.wrapping_add(4);
             cpu.r[unpack_rn(d)] = v;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3062,7 +3303,7 @@ fn slow_read_post16(
         Ok(v) => {
             cpu.r[unpack_rm(d)] = addr.wrapping_add(2);
             cpu.r[unpack_rn(d)] = v as i16 as u32;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3083,7 +3324,7 @@ fn slow_read_post8(
         Ok(v) => {
             cpu.r[unpack_rm(d)] = addr.wrapping_add(1);
             cpu.r[unpack_rn(d)] = v as i8 as u32;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3105,7 +3346,7 @@ fn slow_write_pre32(
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
 #[cold]
@@ -3124,7 +3365,7 @@ fn slow_write_pre16(
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
 #[cold]
@@ -3143,7 +3384,7 @@ fn slow_write_pre8(
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
 #[cold]
@@ -3161,7 +3402,7 @@ fn slow_lds_l_pr(
         Ok(v) => {
             cpu.r[unpack_rn(d)] = addr.wrapping_add(4);
             cpu.pr = v;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3169,7 +3410,7 @@ fn slow_lds_l_pr(
 
 // ===== Hot Transfer Handlers (zero-stack-frame O-cache hit path!) =====
 
-fn op_load_pc_l(
+fn op_load_pc_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3180,12 +3421,12 @@ fn op_load_pc_l(
     let addr = unpack_imm(d);
     if let Some(v) = board.try_read32(addr) {
         cpu.r[unpack_rn(d)] = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_pc_w(
+fn op_load_pc_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3196,12 +3437,12 @@ fn op_load_pc_w(
     let addr = unpack_imm(d);
     if let Some(v) = board.try_read16(addr) {
         cpu.r[unpack_rn(d)] = v as i16 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_disp_l(
+fn op_load_disp_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3212,12 +3453,12 @@ fn op_load_disp_l(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(unpack_imm(d));
     if let Some(v) = board.try_read32(addr) {
         cpu.r[unpack_rn(d)] = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_store_disp_l(
+fn op_store_disp_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3228,12 +3469,12 @@ fn op_store_disp_l(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(unpack_imm(d));
     let val = cpu.r[unpack_rm(d)];
     if board.try_write32(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_load_disp_w(
+fn op_load_disp_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3244,12 +3485,12 @@ fn op_load_disp_w(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(unpack_imm(d));
     if let Some(v) = board.try_read16(addr) {
         cpu.r[0] = v as i16 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_store_disp_w(
+fn op_store_disp_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3260,12 +3501,12 @@ fn op_store_disp_w(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(unpack_imm(d));
     let val = cpu.r[0] as u16;
     if board.try_write16(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_load_disp_b(
+fn op_load_disp_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3276,12 +3517,12 @@ fn op_load_disp_b(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(unpack_imm(d));
     if let Some(v) = board.try_read8(addr) {
         cpu.r[0] = v as i8 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read8_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_store_disp_b(
+fn op_store_disp_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3292,12 +3533,12 @@ fn op_store_disp_b(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(unpack_imm(d));
     let val = cpu.r[0] as u8;
     if board.try_write8(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write8(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_load_l(
+fn op_load_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3308,12 +3549,12 @@ fn op_load_l(
     let addr = cpu.r[unpack_rm(d)];
     if let Some(v) = board.try_read32(addr) {
         cpu.r[unpack_rn(d)] = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_w(
+fn op_load_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3324,12 +3565,12 @@ fn op_load_w(
     let addr = cpu.r[unpack_rm(d)];
     if let Some(v) = board.try_read16(addr) {
         cpu.r[unpack_rn(d)] = v as i16 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_b(
+fn op_load_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3340,12 +3581,12 @@ fn op_load_b(
     let addr = cpu.r[unpack_rm(d)];
     if let Some(v) = board.try_read8(addr) {
         cpu.r[unpack_rn(d)] = v as i8 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read8_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_store_l(
+fn op_store_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3356,12 +3597,12 @@ fn op_store_l(
     let addr = cpu.r[unpack_rn(d)];
     let val = cpu.r[unpack_rm(d)];
     if board.try_write32(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_store_w(
+fn op_store_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3372,12 +3613,12 @@ fn op_store_w(
     let addr = cpu.r[unpack_rn(d)];
     let val = cpu.r[unpack_rm(d)] as u16;
     if board.try_write16(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_store_b(
+fn op_store_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3388,12 +3629,12 @@ fn op_store_b(
     let addr = cpu.r[unpack_rn(d)];
     let val = cpu.r[unpack_rm(d)] as u8;
     if board.try_write8(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write8(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_load_post_l(
+fn op_load_post_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3406,12 +3647,12 @@ fn op_load_post_l(
     if let Some(v) = board.try_read32(addr) {
         cpu.r[m] = addr.wrapping_add(4);
         cpu.r[unpack_rn(d)] = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read_post32(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_post_w(
+fn op_load_post_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3424,12 +3665,12 @@ fn op_load_post_w(
     if let Some(v) = board.try_read16(addr) {
         cpu.r[m] = addr.wrapping_add(2);
         cpu.r[unpack_rn(d)] = v as i16 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read_post16(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_post_b(
+fn op_load_post_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3442,12 +3683,12 @@ fn op_load_post_b(
     if let Some(v) = board.try_read8(addr) {
         cpu.r[m] = addr.wrapping_add(1);
         cpu.r[unpack_rn(d)] = v as i8 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read_post8(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_store_pre_l(
+fn op_store_pre_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3460,12 +3701,12 @@ fn op_store_pre_l(
     let val = cpu.r[unpack_rm(d)];
     if board.try_write32(addr, val) {
         cpu.r[n] = addr;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write_pre32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_store_pre_w(
+fn op_store_pre_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3478,12 +3719,12 @@ fn op_store_pre_w(
     let val = cpu.r[unpack_rm(d)] as u16;
     if board.try_write16(addr, val) {
         cpu.r[n] = addr;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write_pre16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_store_pre_b(
+fn op_store_pre_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3496,12 +3737,12 @@ fn op_store_pre_b(
     let val = cpu.r[unpack_rm(d)] as u8;
     if board.try_write8(addr, val) {
         cpu.r[n] = addr;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write_pre8(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_load_idx_l(
+fn op_load_idx_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3512,12 +3753,12 @@ fn op_load_idx_l(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(cpu.r[0]);
     if let Some(v) = board.try_read32(addr) {
         cpu.r[unpack_rn(d)] = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_idx_w(
+fn op_load_idx_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3528,12 +3769,12 @@ fn op_load_idx_w(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(cpu.r[0]);
     if let Some(v) = board.try_read16(addr) {
         cpu.r[unpack_rn(d)] = v as i16 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_load_idx_b(
+fn op_load_idx_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3544,12 +3785,12 @@ fn op_load_idx_b(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(cpu.r[0]);
     if let Some(v) = board.try_read8(addr) {
         cpu.r[unpack_rn(d)] = v as i8 as u32;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_read8_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_store_idx_l(
+fn op_store_idx_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3560,12 +3801,12 @@ fn op_store_idx_l(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(cpu.r[0]);
     let val = cpu.r[unpack_rm(d)];
     if board.try_write32(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_store_idx_w(
+fn op_store_idx_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3576,12 +3817,12 @@ fn op_store_idx_w(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(cpu.r[0]);
     let val = cpu.r[unpack_rm(d)] as u16;
     if board.try_write16(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_store_idx_b(
+fn op_store_idx_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3592,12 +3833,12 @@ fn op_store_idx_b(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(cpu.r[0]);
     let val = cpu.r[unpack_rm(d)] as u8;
     if board.try_write8(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write8(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_sts_l_pr(
+fn op_sts_l_pr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3610,12 +3851,12 @@ fn op_sts_l_pr(
     let val = cpu.pr;
     if board.try_write32(addr, val) {
         cpu.r[n] = addr;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write_pre32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_lds_l_pr(
+fn op_lds_l_pr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3628,7 +3869,7 @@ fn op_lds_l_pr(
     if let Some(v) = board.try_read32(addr) {
         cpu.r[n] = addr.wrapping_add(4);
         cpu.pr = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_lds_l_pr(cpu, board, arena, ip, cycles, d, addr)
 }
@@ -3684,13 +3925,20 @@ fn set_pair(cpu: &mut Cpu, reg: usize, value: u64) {
     bank[reg | 1] = (value >> 32) as u32;
 }
 
-fn op_fadd(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fadd<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32(f32::from_bits(cpu.fr[n]) + f32::from_bits(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fadd_dn(
+fn op_fadd_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3700,16 +3948,23 @@ fn op_fadd_dn(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32_dn(in_f32_dn(cpu.fr[n]) + in_f32_dn(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fsub(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fsub<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32(f32::from_bits(cpu.fr[n]) - f32::from_bits(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fsub_dn(
+fn op_fsub_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3719,16 +3974,23 @@ fn op_fsub_dn(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32_dn(in_f32_dn(cpu.fr[n]) - in_f32_dn(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fmul(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fmul<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32(f32::from_bits(cpu.fr[n]) * f32::from_bits(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fmul_dn(
+fn op_fmul_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3738,16 +4000,23 @@ fn op_fmul_dn(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32_dn(in_f32_dn(cpu.fr[n]) * in_f32_dn(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fdiv(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fdiv<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32(f32::from_bits(cpu.fr[n]) / f32::from_bits(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fdiv_dn(
+fn op_fdiv_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3757,20 +4026,27 @@ fn op_fdiv_dn(
 ) -> i32 {
     let n = unpack_rn(d);
     cpu.fr[n] = out_f32_dn(in_f32_dn(cpu.fr[n]) / in_f32_dn(cpu.fr[unpack_rm(d)]));
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fmac(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fmac<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let r = f32::from_bits(cpu.fr[0]).mul_add(
         f32::from_bits(cpu.fr[unpack_rm(d)]),
         f32::from_bits(cpu.fr[n]),
     );
     cpu.fr[n] = out_f32(r);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fmac_dn(
+fn op_fmac_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3781,10 +4057,10 @@ fn op_fmac_dn(
     let n = unpack_rn(d);
     let r = in_f32_dn(cpu.fr[0]).mul_add(in_f32_dn(cpu.fr[unpack_rm(d)]), in_f32_dn(cpu.fr[n]));
     cpu.fr[n] = out_f32_dn(r);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fcmp_eq(
+fn op_fcmp_eq<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3794,10 +4070,10 @@ fn op_fcmp_eq(
 ) -> i32 {
     let eq = f32::from_bits(cpu.fr[unpack_rn(d)]) == f32::from_bits(cpu.fr[unpack_rm(d)]);
     cpu.sr = (cpu.sr & !1) | u32::from(eq);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fcmp_eq_dn(
+fn op_fcmp_eq_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3807,10 +4083,10 @@ fn op_fcmp_eq_dn(
 ) -> i32 {
     let eq = in_f32_dn(cpu.fr[unpack_rn(d)]) == in_f32_dn(cpu.fr[unpack_rm(d)]);
     cpu.sr = (cpu.sr & !1) | u32::from(eq);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fcmp_gt(
+fn op_fcmp_gt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3820,10 +4096,10 @@ fn op_fcmp_gt(
 ) -> i32 {
     let gt = f32::from_bits(cpu.fr[unpack_rn(d)]) > f32::from_bits(cpu.fr[unpack_rm(d)]);
     cpu.sr = (cpu.sr & !1) | u32::from(gt);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fcmp_gt_dn(
+fn op_fcmp_gt_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3833,10 +4109,10 @@ fn op_fcmp_gt_dn(
 ) -> i32 {
     let gt = in_f32_dn(cpu.fr[unpack_rn(d)]) > in_f32_dn(cpu.fr[unpack_rm(d)]);
     cpu.sr = (cpu.sr & !1) | u32::from(gt);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fmov32(
+fn op_fmov32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3845,10 +4121,10 @@ fn op_fmov32(
     d: u64,
 ) -> i32 {
     cpu.fr[unpack_rn(d)] = cpu.fr[unpack_rm(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fmov64(
+fn op_fmov64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3858,7 +4134,7 @@ fn op_fmov64(
 ) -> i32 {
     let v = get_pair(cpu, unpack_rm(d));
     set_pair(cpu, unpack_rn(d), v);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 #[cold]
@@ -3875,7 +4151,7 @@ fn slow_fload32(
     match board.read32(addr) {
         Ok(v) => {
             cpu.fr[unpack_rn(d)] = v;
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3895,7 +4171,7 @@ fn slow_fload64(
     match board.read64(addr) {
         Ok(v) => {
             set_pair(cpu, unpack_rn(d), v);
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3916,7 +4192,7 @@ fn slow_fload_post32(
         Ok(v) => {
             cpu.fr[unpack_rn(d)] = v;
             cpu.r[unpack_rm(d)] = addr.wrapping_add(4);
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3937,7 +4213,7 @@ fn slow_fload_post64(
         Ok(v) => {
             set_pair(cpu, unpack_rn(d), v);
             cpu.r[unpack_rm(d)] = addr.wrapping_add(8);
-            next_if_current(cpu, board, arena, ip, cycles, d)
+            next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
         }
         Err(f) => raise_fault(cpu, f, unpack_aux(d), ip, cycles),
     }
@@ -3958,7 +4234,7 @@ fn slow_fstore64(
     if let Err(f) = board.write64(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
 #[cold]
@@ -3977,10 +4253,10 @@ fn slow_fstore_pre64(
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
-    next_if_current(cpu, board, arena, ip, cycles, d)
+    next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
-fn op_frchg(
+fn op_frchg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -3990,10 +4266,10 @@ fn op_frchg(
 ) -> i32 {
     cpu.fr.swap_with_slice(&mut cpu.xf);
     cpu.fpscr ^= 1 << 21;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fschg(
+fn op_fschg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4002,7 +4278,7 @@ fn op_fschg(
     _d: u64,
 ) -> i32 {
     cpu.fpscr ^= 1 << 20;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 #[inline(always)]
@@ -4023,7 +4299,7 @@ fn narrow_single(v: f64, dn: bool) -> u32 {
     }
 }
 
-fn op_fsqrt(
+fn op_fsqrt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4035,10 +4311,10 @@ fn op_fsqrt(
     let a = f32::from_bits(cpu.fr[n]);
     let r = f64::from(a).sqrt();
     cpu.fr[n] = narrow_single(r, false);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fsqrt_dn(
+fn op_fsqrt_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4050,10 +4326,10 @@ fn op_fsqrt_dn(
     let a = single_in(cpu.fr[n], true);
     let r = a.sqrt();
     cpu.fr[n] = narrow_single(r, true);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fsrra(
+fn op_fsrra<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4066,10 +4342,10 @@ fn op_fsrra(
     let sq = narrow_single(a.sqrt(), false);
     let r = single_in(sq, false).recip();
     cpu.fr[n] = narrow_single(r, false);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fsrra_dn(
+fn op_fsrra_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4082,7 +4358,7 @@ fn op_fsrra_dn(
     let sq = narrow_single(a.sqrt(), true);
     let r = single_in(sq, true).recip();
     cpu.fr[n] = narrow_single(r, true);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
 #[inline(always)]
@@ -4094,14 +4370,21 @@ fn dot4_s(a: &[u32], b: &[u32], dn: bool) -> u32 {
     narrow_single(s, dn)
 }
 
-fn op_fipr(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fipr<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let m = unpack_rm(d);
     cpu.fr[n + 3] = dot4_s(&cpu.fr[n..n + 4], &cpu.fr[m..m + 4], false);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fipr_dn(
+fn op_fipr_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4112,10 +4395,17 @@ fn op_fipr_dn(
     let n = unpack_rn(d);
     let m = unpack_rm(d);
     cpu.fr[n + 3] = dot4_s(&cpu.fr[n..n + 4], &cpu.fr[m..m + 4], true);
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_ftrv(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_ftrv<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let n = unpack_rn(d);
     let v0 = single_in(cpu.fr[n], false);
     let v1 = single_in(cpu.fr[n + 1], false);
@@ -4150,10 +4440,10 @@ fn op_ftrv(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i
     cpu.fr[n + 1] = r1;
     cpu.fr[n + 2] = r2;
     cpu.fr[n + 3] = r3;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_ftrv_dn(
+fn op_ftrv_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4193,10 +4483,10 @@ fn op_ftrv_dn(
     cpu.fr[n + 1] = r1;
     cpu.fr[n + 2] = r2;
     cpu.fr[n + 3] = r3;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fload32(
+fn op_fload32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4207,12 +4497,12 @@ fn op_fload32(
     let addr = cpu.r[unpack_rm(d)];
     if let Some(v) = board.try_read32(addr) {
         cpu.fr[unpack_rn(d)] = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fload32(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_fload64(
+fn op_fload64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4223,12 +4513,12 @@ fn op_fload64(
     let addr = cpu.r[unpack_rm(d)];
     if let Some(v) = board.try_read64(addr) {
         set_pair(cpu, unpack_rn(d), v);
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fload64(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_fload_post32(
+fn op_fload_post32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4241,12 +4531,12 @@ fn op_fload_post32(
     if let Some(v) = board.try_read32(addr) {
         cpu.fr[unpack_rn(d)] = v;
         cpu.r[m] = addr.wrapping_add(4);
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fload_post32(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_fload_post64(
+fn op_fload_post64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4259,12 +4549,12 @@ fn op_fload_post64(
     if let Some(v) = board.try_read64(addr) {
         set_pair(cpu, unpack_rn(d), v);
         cpu.r[m] = addr.wrapping_add(8);
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fload_post64(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_fload_idx32(
+fn op_fload_idx32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4275,12 +4565,12 @@ fn op_fload_idx32(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(cpu.r[0]);
     if let Some(v) = board.try_read32(addr) {
         cpu.fr[unpack_rn(d)] = v;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fload32(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_fload_idx64(
+fn op_fload_idx64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4291,12 +4581,12 @@ fn op_fload_idx64(
     let addr = cpu.r[unpack_rm(d)].wrapping_add(cpu.r[0]);
     if let Some(v) = board.try_read64(addr) {
         set_pair(cpu, unpack_rn(d), v);
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fload64(cpu, board, arena, ip, cycles, d, addr)
 }
 
-fn op_fstore32(
+fn op_fstore32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4307,12 +4597,12 @@ fn op_fstore32(
     let addr = cpu.r[unpack_rn(d)];
     let val = cpu.fr[unpack_rm(d)];
     if board.try_write32(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_fstore64(
+fn op_fstore64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4323,12 +4613,12 @@ fn op_fstore64(
     let addr = cpu.r[unpack_rn(d)];
     let val = get_pair(cpu, unpack_rm(d));
     if board.try_write64(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fstore64(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_fstore_pre32(
+fn op_fstore_pre32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4341,12 +4631,12 @@ fn op_fstore_pre32(
     let val = cpu.fr[unpack_rm(d)];
     if board.try_write32(addr, val) {
         cpu.r[n] = addr;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write_pre32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_fstore_pre64(
+fn op_fstore_pre64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4359,12 +4649,12 @@ fn op_fstore_pre64(
     let val = get_pair(cpu, unpack_rm(d));
     if board.try_write64(addr, val) {
         cpu.r[n] = addr;
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fstore_pre64(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_fstore_idx32(
+fn op_fstore_idx32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4375,12 +4665,12 @@ fn op_fstore_idx32(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(cpu.r[0]);
     let val = cpu.fr[unpack_rm(d)];
     if board.try_write32(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_fstore_idx64(
+fn op_fstore_idx64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4391,22 +4681,36 @@ fn op_fstore_idx64(
     let addr = cpu.r[unpack_rn(d)].wrapping_add(cpu.r[0]);
     let val = get_pair(cpu, unpack_rm(d));
     if board.try_write64(addr, val) {
-        return next(cpu, board, arena, ip, cycles);
+        return N::go(cpu, board, arena, ip, cycles);
     }
     slow_fstore64(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
-fn op_fsts(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fsts<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     cpu.fr[unpack_rn(d)] = cpu.fpul;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_flds(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_flds<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     cpu.fpul = cpu.fr[unpack_rn(d)];
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_float_s(
+fn op_float_s<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4415,16 +4719,23 @@ fn op_float_s(
     d: u64,
 ) -> i32 {
     cpu.fr[unpack_rn(d)] = (cpu.fpul as i32 as f32).to_bits();
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_ftrc(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_ftrc<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     let v = f32::from_bits(cpu.fr[unpack_rn(d)]);
     cpu.fpul = if v.is_nan() { i32::MIN } else { v as i32 } as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_ftrc_dn(
+fn op_ftrc_dn<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4434,15 +4745,22 @@ fn op_ftrc_dn(
 ) -> i32 {
     let v = in_f32_dn(cpu.fr[unpack_rn(d)]);
     cpu.fpul = if v.is_nan() { i32::MIN } else { v as i32 } as u32;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fneg(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32, d: u64) -> i32 {
+fn op_fneg<N: Follow>(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
     cpu.fr[unpack_rn(d)] ^= 1 << 31;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fabs_s(
+fn op_fabs_s<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4451,10 +4769,10 @@ fn op_fabs_s(
     d: u64,
 ) -> i32 {
     cpu.fr[unpack_rn(d)] &= 0x7fff_ffff;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fldi0(
+fn op_fldi0<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4463,10 +4781,10 @@ fn op_fldi0(
     d: u64,
 ) -> i32 {
     cpu.fr[unpack_rn(d)] = 0;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
 
-fn op_fldi1(
+fn op_fldi1<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
     arena: &Arena,
@@ -4475,5 +4793,5 @@ fn op_fldi1(
     d: u64,
 ) -> i32 {
     cpu.fr[unpack_rn(d)] = 0x3f80_0000;
-    next(cpu, board, arena, ip, cycles)
+    N::go(cpu, board, arena, ip, cycles)
 }
