@@ -534,6 +534,42 @@ fn rectangular_twiddle_palette_banks_stride_vq_and_mips() {
     assert_eq!(mip(&p, &v, 0x88000000, 1, [0.125, 0.125]), 0xff0000ff);
 }
 
+/// A corner of the screen showing nothing but a texture, from `uv` in steps of
+/// `step` for each pixel.
+fn textured_corner(tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2]) -> ta::Triangle {
+    let mut t = ta::Triangle::default();
+    t.m.pcw = 8;
+    t.m.isp = 7 << 29;
+    t.m.tsp[0] = REPLACE | tsp;
+    t.m.tcw[0] = tcw;
+    for (v, (x, y)) in t.v.iter_mut().zip([(0f32, 0f32), (128., 0.), (0., 128.)]) {
+        (v.x, v.y, v.z) = (x, y, 1.);
+        v.attr[0].uv = [uv[0] + (x - 0.5) * step[0], uv[1] + (y - 0.5) * step[1]];
+    }
+    t
+}
+
+fn noisy_vram() -> Vram {
+    let mut vram = Vram::default();
+    for (i, b) in vram.iter_mut().enumerate() {
+        *b = ((i as u32).wrapping_mul(0x9e37_79b9) >> 24) as u8;
+    }
+    vram
+}
+
+/// The filter and the steps that reach every texel, or every mip level.
+fn sweep(size: u32, tcw: u32) -> (u32, [f32; 2], [f32; 2]) {
+    let texel = [size >> 3, size & 7].map(|n| 1. / (8u32 << n) as f32);
+    // The first pixel is the last texel, and the rest go around.
+    let uv = texel.map(|n| 1. - n / 2.);
+    // Only a linear filter reads the smaller levels.
+    if tcw >> 31 == 0 {
+        (0, uv, [1. / 64., 1. / 32.])
+    } else {
+        (1 << 13, uv, [texel[0] * 5., texel[1] * 5.])
+    }
+}
+
 #[test]
 fn every_byte_a_texture_reads_reaches_the_gpu() {
     let mut p = Pvr::default();
@@ -543,43 +579,20 @@ fn every_byte_a_texture_reads_reaches_the_gpu() {
         &mut Vram::default(),
         &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16), (0xe4, 31)],
     );
-    let triangle = |tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2]| {
-        let mut t = ta::Triangle::default();
-        t.m.pcw = 8;
-        t.m.isp = 7 << 29;
-        t.m.tsp[0] = REPLACE | tsp;
-        t.m.tcw[0] = tcw;
-        for (v, (x, y)) in t.v.iter_mut().zip([(0f32, 0f32), (128., 0.), (0., 128.)]) {
-            (v.x, v.y, v.z) = (x, y, 1.);
-            v.attr[0].uv = [uv[0] + (x - 0.5) * step[0], uv[1] + (y - 0.5) * step[1]];
-        }
-        t
-    };
     // Drawing these first uploads all of memory.
     let everything = [0, 2, 4, 6].map(|mib: u32| {
         let tcw = 1 << 27 | 1 << 26 | mib << 17;
-        triangle(7 << 3 | 7, tcw, [0.; 2], [0.; 2])
+        textured_corner(7 << 3 | 7, tcw, [0.; 2], [0.; 2])
     });
-    let mut vram = Vram::default();
-    for (i, b) in vram.iter_mut().enumerate() {
-        *b = ((i as u32).wrapping_mul(0x9e37_79b9) >> 24) as u8;
-    }
+    let mut vram = noisy_vram();
     let mut distinct = std::collections::BTreeSet::new();
     for format in [1, 3, 5, 6] {
         for flags in 0..16u32 {
             for size in [7 << 3, 7, 5 << 3 | 5] {
                 // Mipmaps, VQ, planar, stride. The last page wraps to the first.
                 let tcw = flags >> 2 << 30 | format << 27 | (flags & 3) << 25 | 0x1f_fe01;
-                let texel = [size >> 3, size & 7].map(|n| 1. / (8u32 << n) as f32);
-                // The first pixel is the last texel, and the rest go around.
-                let uv = texel.map(|n| 1. - n / 2.);
-                // Only a linear filter reads the smaller levels.
-                let (filter, step) = if tcw >> 31 == 0 {
-                    (0, [1. / 64., 1. / 32.])
-                } else {
-                    (1 << 13, [texel[0] * 5., texel[1] * 5.])
-                };
-                let t = triangle(size | filter, tcw, uv, step);
+                let (filter, uv, step) = sweep(size, tcw);
+                let t = textured_corner(size | filter, tcw, uv, step);
                 let mut draw = |triangles: Vec<ta::Triangle>| {
                     let mut pass = ta::Pass::default();
                     pass.triangles = triangles;
@@ -590,6 +603,95 @@ fn every_byte_a_texture_reads_reaches_the_gpu() {
                 let whole = draw([&everything[..], &[t]].concat());
                 assert!(partial == whole, "tcw {tcw:08x} size {size:02x}");
                 distinct.extend(partial);
+            }
+        }
+    }
+    assert!(distinct.len() > 1000, "{}", distinct.len());
+}
+
+#[test]
+fn paletted_texels_pick_their_entry_of_the_selected_palette() {
+    // The first two texels down are the first bytes, or halves of one.
+    for (format, bank, stored, entries) in [
+        (6u32, 0x20u32, [0xc5, 0x3a], [0x2c5, 0x23a]),
+        (5, 0x2b, [0xc5, 0], [0x2b5, 0x2bc]),
+    ] {
+        let mut p = Pvr::default();
+        let mut vram = Vram::default();
+        regs(
+            &mut p,
+            &mut vram,
+            &[(0x13c, 1), (0x68, 31 << 16), (0x6c, 31 << 16), (0x108, 3)],
+        );
+        for entry in 0..1024 {
+            p.write(0x1000 + entry * 4, 0xff00_0000 | entry, &mut vram);
+        }
+        vram[0x40000..0x40002].copy_from_slice(&stored);
+        let tcw = format << 27 | bank << 21 | 0x8000;
+        let t = textured_corner(0, tcw, [1. / 16.; 2], [1. / 8.; 2]);
+        let mut pass = ta::Pass::default();
+        pass.triangles = vec![t];
+        let picture = p.render_now(&mut vram, &[pass]);
+        let down = [0, picture.width].map(|at| picture.pixels[at] & 0xff_ffff);
+        assert_eq!(down, entries);
+    }
+}
+
+#[test]
+fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
+    let mut p = Pvr::default();
+    let mut vram = noisy_vram();
+    regs(
+        &mut p,
+        &mut vram,
+        &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16), (0xe4, 31)],
+    );
+    for entry in 0..1024u32 {
+        let color = entry.wrapping_mul(0x9e37_79b9);
+        p.write(0x1000 + entry * 4, color, &mut vram);
+    }
+    // The second has no room for decoded textures.
+    let mut machines = [p.clone(), p].map(|mut p| {
+        p.gpu = Some(gpu::Gpu::private());
+        p
+    });
+    machines[1].gpu().limit_textures(1);
+    // A machine keeps track of what the GPU has of its own memory.
+    let mut memories = [vram.clone(), vram];
+    let mut distinct = std::collections::BTreeSet::<u32>::new();
+    for case in 0..8 * 16 * 3 {
+        let (format, flags, size) = (case % 8, case / 8 % 16, case / 128);
+        let size = [6 << 3, 4, 5 << 3 | 5][size as usize];
+        // Any palette, and memory that an earlier texture may have used.
+        let bank = if matches!(format, 5 | 6) {
+            case % 64
+        } else {
+            0
+        };
+        let tcw = flags >> 2 << 30 | format << 27 | (flags & 3) << 25 | bank << 21 | 0x1000;
+        let (_, uv, step) = sweep(size, tcw);
+        for filter in [0, 1 << 13] {
+            let t = textured_corner(size | filter, tcw, uv, step);
+            // Again as it was, with another palette, then with new memory.
+            for change in 0..4u32 {
+                let pictures = [0, 1].map(|i| {
+                    let mut pass = ta::Pass::default();
+                    pass.triangles = vec![t.clone()];
+                    let p = &mut machines[i];
+                    p.write(0x108, (case + change / 2) % 4, &mut memories[i]);
+                    p.render_now(&mut memories[i], &[pass]).pixels
+                });
+                assert!(
+                    pictures[0] == pictures[1],
+                    "tcw {tcw:08x} size {size:02x} filter {filter:x} change {change}"
+                );
+                distinct.extend(&pictures[0]);
+                if change == 2 {
+                    let at = 0x8000 + (case as usize * 977 + 13) % 0x4000;
+                    for vram in &mut memories {
+                        vram.written(at, 256)[at..at + 256].fill(case as u8);
+                    }
+                }
             }
         }
     }

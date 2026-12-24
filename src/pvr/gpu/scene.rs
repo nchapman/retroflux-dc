@@ -3,6 +3,7 @@ use super::super::{
     ta::{Color, Material, Pass, Triangle, Vertex},
     vram::Pages,
 };
+use super::textures::{ABSENT, Texture};
 use std::ops::Range;
 
 /// Far beyond any game, these keep every buffer within the sizes that all GPUs
@@ -62,8 +63,10 @@ enum Side {
     Shadowed,
 }
 
-/// Matches `Material` in the shader.
-type Shading = [u32; 8];
+/// Matches `Material` in the shader. The last two are where its textures are
+/// decoded.
+type Shading = [u32; 10];
+const TEXELS: usize = 8;
 /// Position, two texture coordinates, two base and offset colors, material.
 type Point = [u32; 12];
 
@@ -74,8 +77,12 @@ pub(super) struct Scene {
     pub volumes: Vec<[f32; 16]>,
     pub bins: Vec<u32>,
     pub steps: Vec<Step>,
-    /// Every page of VRAM that a texture in the scene can touch.
-    pub textures: Pages,
+    /// Every texture that a material uses.
+    pub textures: Vec<Texture>,
+    /// The material and its side that each of them belongs to.
+    slots: Vec<(usize, usize)>,
+    /// Every page of VRAM that they can touch.
+    pub pages: Pages,
     order: Vec<(f32, u32)>,
     /// Triangles belong to the first pass of the render.
     first_pass: bool,
@@ -101,6 +108,8 @@ impl Scene {
         self.bins.clear();
         self.steps.clear();
         self.textures.clear();
+        self.slots.clear();
+        self.pages.clear();
         self.full = false;
         for (index, pass) in passes.iter().enumerate() {
             self.first_pass = index == 0;
@@ -111,6 +120,13 @@ impl Scene {
         }
         if self.full {
             eprintln!("PVR: scene too large, some triangles were dropped");
+        }
+    }
+
+    /// Tell the materials where their textures are decoded, given in order.
+    pub fn place(&mut self, at: impl IntoIterator<Item = u32>) {
+        for (&(material, side), at) in self.slots.iter().zip(at) {
+            self.materials[material][TEXELS + side] = at;
         }
     }
 
@@ -208,13 +224,18 @@ impl Scene {
             a | b << 8 | c << 16 | d << 24,
             bins,
             m.list | (side as u32) << 3,
+            ABSENT,
+            ABSENT,
         ];
         if self.materials.last() != Some(&shading) {
             self.materials.push(shading);
             if m.pcw & TEXTURED != 0 {
                 for side in 0..1 + usize::from(state.two_volume) {
-                    let (start, len) = texture(m.tsp[side], m.tcw[side], view.stride);
-                    self.textures.cover(start, len);
+                    let texture = Texture::new(m.tsp[side], m.tcw[side], view.stride);
+                    let (start, len) = texture.extent();
+                    self.pages.cover(start, len);
+                    self.textures.push(texture);
+                    self.slots.push((self.materials.len() - 1, side));
                 }
             }
         }
@@ -327,32 +348,6 @@ fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
     let [a, b, c, d] = m.clip.map(|n| n as usize);
     m.pcw >> 16 & 3 >= 2 && (a, b) != (0, 0)
         || m.pcw >> 16 & 3 >= 2 && ((c + 1) * 32 < width || (d + 1) * 32 < height)
-}
-
-/// The bytes that sampling a texture can read, as a start and a length that
-/// may run past the end of memory. Mirrors `level` and `texel` in the shader.
-fn texture(tsp: u32, tcw: u32, stride: usize) -> (usize, usize) {
-    let bit = |n: u32| tcw >> n & 1 != 0;
-    let paletted = matches!(tcw >> 27 & 7, 5 | 6);
-    let planar = bit(26) && !paletted && !(bit(30) && bit(31));
-    let width = 8usize << (tsp >> 3 & 7);
-    let height = 8usize << (tsp & 7);
-    let texels = if bit(31) && !planar {
-        // The full-size level follows all the smaller ones.
-        3 + (width * width - 1) / 3 + width * width
-    } else if planar && bit(25) && stride != 0 {
-        stride.max(width) * height
-    } else {
-        width * height
-    };
-    let len = if bit(30) {
-        // A codebook, then one index for at least four texels.
-        2048 + 1 + texels.div_ceil(4)
-    } else {
-        // At most two bytes each. YUV reads one more pair of texels.
-        texels * 2 + 4
-    };
-    ((tcw & 0x1f_ffff) as usize * 8, len)
 }
 
 fn drawn(m: &Material, v: &[Vertex; 3], cull: f32) -> bool {

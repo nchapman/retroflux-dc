@@ -107,10 +107,16 @@ polygon once per side when the sides blend differently.
 
 `gpu/pvr.wgsl` shades. Depth is reciprocal W scaled by a power of two in a
 32-bit float buffer. Colors and texture coordinates are multiplied by it and
-divided per pixel. Textures are decoded from a copy of guest VRAM in the shader,
-so **there is no texture cache to invalidate**; VQ, twiddled, planar, stride,
-palette, YUV422 and mipmapped textures share one path. Filtering is trilinear
+divided per pixel. Filtering is trilinear
 with up to two taps along the longer axis, as the reference recordings use.
+
+`gpu/decode.wgsl` turns a texture into one word per texel the first time a
+scene uses it, whether it is VQ, twiddled, planar, strided, paletted, YUV422 or
+mipmapped. The words keep the guest's precision, and paletted ones hold the
+index, so palette writes cost nothing. `gpu/textures.rs` decodes a texture again
+when any page under it has been uploaded since. When a scene has more textures
+than fit, `gpu/pvr.wgsl` reads all of them from VRAM through the same
+`gpu/texture.wgsl`, with the same result.
 
 Shadow volumes are tested per fragment against a list of volume triangles for
 each 32×32 tile. A volume closes with the last triangle of a header whose
@@ -145,8 +151,7 @@ STARTRENDER and keeps a private target. A matched render takes
 `min(450000 + 100 * submitted_bytes, 1500000)` cycles; a missing context
 schedules a 4096-cycle completion without a write. The pending target becomes
 visible at completion before its interrupt is returned. A later render reads
-those bytes directly, so feedback also observes CPU modifications and does
-not depend on a host texture cache.
+those bytes, so feedback also observes CPU modifications.
 
 ## Verification
 
