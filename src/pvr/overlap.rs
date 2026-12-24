@@ -1,9 +1,10 @@
 //! One display render can run alongside the SH-4. Only the CPU
 //! thread changes the guest timeline, presentation state or live VRAM.
 use super::{
-    Pvr, Scanout, Surface,
+    Pvr, Scanout, Surface, Vram,
     framebuffer::PackedCommit,
     ta::{Pass, Triangle},
+    vram::Mirror,
 };
 use std::{sync::Arc, thread};
 
@@ -12,7 +13,7 @@ struct Output {
     packed: Option<PackedCommit>,
     packed_buf: Vec<[u8; 4]>,
     queued: Option<Scanout>,
-    vram_buf: Vec<u8>,
+    mirror: Mirror,
     regs_buf: Box<[u32]>,
     passes: Arc<Vec<Pass>>,
     #[cfg(feature = "profile")]
@@ -28,7 +29,7 @@ pub(super) struct Queue {
     landing: bool,
     // Where they go, in the narrow bus's address space: start and length.
     target: (u32, u32),
-    vram_buf: Option<Vec<u8>>,
+    mirror: Option<Mirror>,
     regs_buf: Option<Box<[u32]>>,
     packed_buf: Option<Vec<[u8; 4]>>,
     packed_commit: Option<PackedCommit>,
@@ -64,7 +65,9 @@ fn failed_render_does_not_leave_an_unrestorable_timer() {
     p.begin_field();
     p.remaining = Some(1_500_000);
     p.queue.active = Some(thread::spawn(|| panic!("render failed")));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.end_field(&mut [])));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        p.end_field(&mut Vram::default())
+    }));
     assert!(result.is_err());
     assert!(p.queue.active.is_none());
     assert!(!p.queue.enabled);
@@ -109,7 +112,7 @@ impl Pvr {
         self.queue.enabled = true;
     }
 
-    pub(crate) fn end_field(&mut self, vram: &mut [u8]) {
+    pub(crate) fn end_field(&mut self, vram: &mut Vram) {
         self.queue.enabled = false;
         self.land(vram);
         self.finish_render();
@@ -122,7 +125,7 @@ impl Pvr {
 
     /// The guest's render time is up. Wait for the pixels only once something
     /// can see them.
-    pub(super) fn complete_render(&mut self, vram: &mut [u8]) {
+    pub(super) fn complete_render(&mut self, vram: &mut Vram) {
         self.remaining = None;
         self.queue.landing = true;
         if self
@@ -137,7 +140,7 @@ impl Pvr {
 
     /// Put a completed render's pixels in VRAM before anything uses it.
     #[inline(always)]
-    pub(crate) fn land(&mut self, vram: &mut [u8]) {
+    pub(crate) fn land(&mut self, vram: &mut Vram) {
         if self.queue.landing {
             self.commit_render(vram);
         }
@@ -146,7 +149,7 @@ impl Pvr {
     /// Like `land`, for an access to one longword of VRAM. One outside the
     /// picture gives the same result before and after, so it need not wait.
     #[inline(always)]
-    pub(crate) fn land_at(&mut self, index: usize, vram: &mut [u8]) {
+    pub(crate) fn land_at(&mut self, index: usize, vram: &mut Vram) {
         if self.queue.landing && self.lands_on(index) {
             self.commit_render(vram);
         }
@@ -161,18 +164,20 @@ impl Pvr {
     }
 
     #[inline(never)]
-    fn commit_render(&mut self, vram: &mut [u8]) {
+    fn commit_render(&mut self, vram: &mut Vram) {
         self.queue.landing = false;
         self.finish_render();
         let packed = self.queue.take_packed_commit();
-        if let Some(surface) = self.pending.take()
-            && let Some(buf) = surface.commit_with_packed(vram, packed)
-        {
-            self.queue.recycle_packed_buf(buf);
+        if let Some(surface) = self.pending.take() {
+            let (start, len) = surface.extent();
+            let vram = vram.written(start, len);
+            if let Some(buf) = surface.commit_with_packed(vram, packed) {
+                self.queue.recycle_packed_buf(buf);
+            }
         }
     }
 
-    pub(super) fn submit(&mut self, vram: &[u8], passes: Vec<Pass>) {
+    pub(super) fn submit(&mut self, vram: &mut Vram, passes: Vec<Pass>) {
         self.pending = None;
         if let Some(packed) = self.queue.packed_commit.take() {
             self.queue.recycle_packed_buf(packed.into_buf());
@@ -182,7 +187,7 @@ impl Pvr {
         }
         // Texture targets leave the previous queued picture untouched.
         if !self.queue.enabled || self.read(0x60) & 0x100_0000 != 0 {
-            self.pending = Some(self.render(vram, &passes));
+            self.pending = Some(self.render_now(vram, &passes));
             for pass in passes {
                 self.queue.recycle_triangle_buf(pass.triangles);
             }
@@ -197,9 +202,8 @@ impl Pvr {
             }
             _ => self.regs.clone(),
         };
-        let mut bytes = self.queue.vram_buf.take().unwrap_or_default();
-        bytes.resize(vram.len(), 0);
-        bytes.copy_from_slice(vram);
+        let mut mirror = self.queue.mirror.take().unwrap_or_default();
+        mirror.update(vram);
         self.queue.target = Surface::footprint(self);
         let packed_buf = self.queue.packed_buf.take().unwrap_or_default();
         let passes = Arc::new(passes);
@@ -213,14 +217,14 @@ impl Pvr {
                 gpu,
                 ..Pvr::default()
             };
-            let surface = renderer.render(&bytes, &submitted);
+            let surface = renderer.render(&mut mirror, &submitted);
             let (packed, packed_buf) = surface.prepare_commit(packed_buf);
             Output {
                 surface,
                 packed,
                 packed_buf,
                 queued: renderer.display.queued,
-                vram_buf: bytes,
+                mirror,
                 regs_buf: renderer.regs,
                 passes: submitted,
                 #[cfg(feature = "profile")]
@@ -229,8 +233,16 @@ impl Pvr {
         });
         match worker {
             Ok(worker) => self.queue.active = Some(worker),
-            Err(_) => self.pending = Some(self.render(vram, &passes)),
+            Err(_) => self.pending = Some(self.render_now(vram, &passes)),
         }
+    }
+
+    pub(super) fn render_now(&mut self, vram: &mut Vram, passes: &[Pass]) -> Surface {
+        let mut mirror = self.queue.mirror.take().unwrap_or_default();
+        mirror.update(vram);
+        let surface = self.render(&mut mirror, passes);
+        self.queue.mirror = Some(mirror);
+        surface
     }
 
     pub(super) fn finish_render(&mut self) {
@@ -249,7 +261,7 @@ impl Pvr {
             };
             #[cfg(feature = "profile")]
             crate::profile::merge(output.work);
-            self.queue.vram_buf = Some(output.vram_buf);
+            self.queue.mirror = Some(output.mirror);
             self.queue.regs_buf = Some(output.regs_buf);
             self.queue.recycle_packed_buf(output.packed_buf);
             if let Ok(passes) = Arc::try_unwrap(output.passes) {

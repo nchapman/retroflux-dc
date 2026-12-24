@@ -6,10 +6,12 @@ mod state;
 mod ta;
 #[cfg(test)]
 mod tests;
+mod vram;
 
 pub(crate) use framebuffer::Scanout;
 use framebuffer::Surface;
 use ta::Ta;
+pub(crate) use vram::Vram;
 
 #[derive(Clone)]
 pub(crate) struct Pvr {
@@ -109,7 +111,7 @@ impl Pvr {
             .get_or_insert_with(|| gpu::Gpu::open().unwrap_or_else(|e| panic!("{e}")))
     }
 
-    fn render(&mut self, vram: &[u8], passes: &[ta::Pass]) -> Surface {
+    fn render(&mut self, vram: &mut vram::Mirror, passes: &[ta::Pass]) -> Surface {
         let mut target = Surface::new(self);
         self.gpu().clone().render(self, vram, passes, &mut target);
         self.queue_display(&target);
@@ -121,7 +123,7 @@ impl Pvr {
         self.regs[(addr as usize & 0x7ffc) / 4]
     }
 
-    pub(crate) fn write(&mut self, addr: u32, mut value: u32, vram: &mut [u8]) {
+    pub(crate) fn write(&mut self, addr: u32, mut value: u32, vram: &mut Vram) {
         let addr = addr & 0x7ffc;
         // Observe STARTRENDER in order with another submission, a swap or
         // a change to the watched display address.
@@ -277,7 +279,7 @@ impl Pvr {
 
     /// Advance in SH-4 cycles. Return the OR of Holly ISTNRM edges encountered.
     #[cfg(test)]
-    pub(crate) fn advance(&mut self, cycles: u32, vram: &mut [u8]) -> u32 {
+    pub(crate) fn advance(&mut self, cycles: u32, vram: &mut Vram) -> u32 {
         self.advance_scheduled(cycles, true, vram)
     }
 
@@ -285,7 +287,7 @@ impl Pvr {
         &mut self,
         cycles: u32,
         dispatch: bool,
-        vram: &mut [u8],
+        vram: &mut Vram,
     ) -> u32 {
         let mut irq = 0;
         if let Some(timer) = &mut self.remaining {
@@ -371,7 +373,7 @@ impl Pvr {
 
     /// TA FIFO (bit 23 clear) or YUV converter (bit 23 set). Partial transfers
     /// are retained so DMA, store queues and CPU writes share the same parser.
-    pub(crate) fn ta(&mut self, addr: u32, data: &[u8], vram: &mut [u8]) -> u32 {
+    pub(crate) fn ta(&mut self, addr: u32, data: &[u8], vram: &mut Vram) -> u32 {
         if addr & 0x800000 == 0 {
             return self.ta.feed(data);
         }
@@ -404,8 +406,9 @@ impl Pvr {
         self.regs[0x150 / 4] = 0;
         self.yuv.clear();
     }
-    fn macroblock(&self, vram: &mut [u8], width: usize, n: usize) {
+    fn macroblock(&self, vram: &mut Vram, width: usize, n: usize) {
         let start = self.read(0x148) as usize + (n / width * 16 * width + n % width) * 32;
+        let vram = vram.written(start, (15 * width + 1) * 32);
         for y in 0..16 {
             for x in 0..16 {
                 let dst = start + y * width * 32 + x * 2;

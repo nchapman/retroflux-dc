@@ -1,5 +1,8 @@
 //! Turn the TA's triangle lists into GPU buffers and as few draws as possible.
-use super::super::ta::{Color, Material, Pass, Triangle, Vertex};
+use super::super::{
+    ta::{Color, Material, Pass, Triangle, Vertex},
+    vram::Pages,
+};
 use std::ops::Range;
 
 /// No shadow volumes reach this material.
@@ -7,6 +10,7 @@ const NO_BINS: u32 = u32::MAX;
 /// Bin entries that end a group of volume triangles.
 const INCLUDE: u32 = u32::MAX - 1;
 const EXCLUDE: u32 = u32::MAX;
+const TEXTURED: u32 = 1 << 3;
 const TWO_VOLUME: u32 = 1 << 6;
 const SHADOW: u32 = 1 << 7;
 /// In a volume's header, the bit that means two volumes in a polygon's.
@@ -61,6 +65,8 @@ pub(super) struct Scene {
     pub volumes: Vec<[f32; 16]>,
     pub bins: Vec<u32>,
     pub steps: Vec<Step>,
+    /// Every page of VRAM that a texture in the scene can touch.
+    pub textures: Pages,
     order: Vec<(f32, u32)>,
 }
 
@@ -70,6 +76,8 @@ pub(super) struct View {
     pub size: [usize; 2],
     /// Smallest doubled area that culling keeps.
     pub cull: f32,
+    /// Texels per row of a texture that takes its stride from a register.
+    pub stride: usize,
 }
 
 impl Scene {
@@ -79,6 +87,7 @@ impl Scene {
         self.volumes.clear();
         self.bins.clear();
         self.steps.clear();
+        self.textures.clear();
         for (index, pass) in passes.iter().enumerate() {
             if index > 0 && !pass.keep_z {
                 self.steps.push(Step::ClearDepth);
@@ -174,6 +183,12 @@ impl Scene {
         ];
         if self.materials.last() != Some(&shading) {
             self.materials.push(shading);
+            if m.pcw & TEXTURED != 0 {
+                for side in 0..1 + usize::from(state.two_volume) {
+                    let (start, len) = texture(m.tsp[side], m.tcw[side], view.stride);
+                    self.textures.cover(start, len);
+                }
+            }
         }
         let material = self.materials.len() as u32 - 1;
         let start = self.vertices.len() as u32;
@@ -213,6 +228,9 @@ impl Scene {
                 };
                 for y in span(|v| v.y, down) {
                     for x in span(|v| v.x, across) {
+                        if !reaches(&volume, [x, y]) {
+                            continue;
+                        }
                         tiles[y * across + x].push(index);
                         open[y * across + x] = true;
                     }
@@ -259,6 +277,32 @@ fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
         || m.pcw >> 16 & 3 >= 2 && ((c + 1) * 32 < width || (d + 1) * 32 < height)
 }
 
+/// The bytes that sampling a texture can read, as a start and a length that
+/// may run past the end of memory. Mirrors `level` and `texel` in the shader.
+fn texture(tsp: u32, tcw: u32, stride: usize) -> (usize, usize) {
+    let bit = |n: u32| tcw >> n & 1 != 0;
+    let paletted = matches!(tcw >> 27 & 7, 5 | 6);
+    let planar = bit(26) && !paletted;
+    let width = 8usize << (tsp >> 3 & 7);
+    let height = 8usize << (tsp & 7);
+    let texels = if bit(31) && !planar {
+        // The full-size level follows all the smaller ones.
+        3 + (width * width - 1) / 3 + width * width
+    } else if planar && bit(25) && stride != 0 {
+        stride.max(width) * height
+    } else {
+        width * height
+    };
+    let len = if bit(30) {
+        // A codebook, then one index for at least four texels.
+        2048 + 1 + texels.div_ceil(4)
+    } else {
+        // At most two bytes each. YUV reads one more pair of texels.
+        texels * 2 + 4
+    };
+    ((tcw & 0x1f_ffff) as usize * 8, len)
+}
+
 fn drawn(m: &Material, v: &[Vertex; 3], cull: f32) -> bool {
     let [a, b, c] = v;
     let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
@@ -289,6 +333,21 @@ fn point(v: &Vertex, shade: &Vertex, material: u32) -> Point {
         color(shade.attr[1].offset),
         material,
     ]
+}
+
+/// Whether any pixel of a tile could be inside a volume triangle. Each edge is
+/// tried at the corner most inside it, with room for the shader's rounding.
+fn reaches(volume: &[f32; 16], tile: [usize; 2]) -> bool {
+    let [x, y] = tile.map(|n| (n * 32) as f32);
+    volume[..12]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&[a, b, c, side]| {
+            let (a, b, c) = (a * side, b * side, c * side);
+            let nearest = a * (x + 16.) + b * (y + 16.) + c;
+            nearest + (a.abs() + b.abs()) * 17. + c.abs() * 1e-5 >= 0.
+        })
 }
 
 /// Edge and depth planes of a volume triangle. Each edge is evaluated from

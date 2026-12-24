@@ -453,7 +453,7 @@ impl Pvr {
         }
         None
     }
-    pub(super) fn start_list(&mut self, cont: bool, vram: &mut [u8]) {
+    pub(super) fn start_list(&mut self, cont: bool, vram: &mut super::Vram) {
         self.ta.pass = if cont { self.ta.pass + 1 } else { 0 };
         self.ta.reset_parser();
         let base = self.read(0x124);
@@ -491,7 +491,8 @@ impl Pvr {
             if list % 2 == 0 && !(list == 0 && empty) {
                 for i in 0..count {
                     for (j, b) in base.to_le_bytes().iter().enumerate() {
-                        vram[narrow(addr + i * block + j)] = *b;
+                        let index = narrow(addr + i * block + j);
+                        vram.written(index, 1)[index] = *b;
                     }
                 }
                 break;

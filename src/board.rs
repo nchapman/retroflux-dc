@@ -37,7 +37,7 @@ pub(crate) struct Board {
     firmware: Option<firmware::Firmware>,
     flash: Flash,
     ram: Box<[u8]>,
-    vram: Box<[u8]>,
+    vram: crate::pvr::Vram,
     pub(crate) sound: crate::sound::Deferred,
     cdda: [i16; 1176],
     cdda_pos: usize,
@@ -77,7 +77,7 @@ impl Board {
             firmware: None,
             flash: Flash::default(),
             ram: vec![0; 16 * MIB].into_boxed_slice(),
-            vram: vec![0; 8 * MIB].into_boxed_slice(),
+            vram: Default::default(),
             sound: crate::sound::Deferred::default(),
             cdda: [0; 1176],
             cdda_pos: 1176,
@@ -276,7 +276,7 @@ impl Board {
                     if banked {
                         self.pvr.framebuffer_write(addr);
                     }
-                    put(&mut self.vram, index, size, value);
+                    self.vram.put(index, size, value);
                 }
             }
             0x00 | 0x02 => match addr & 0xff_ffff {

@@ -509,6 +509,23 @@ impl Surface {
         let start = base & !3;
         (start, (base + rows * pitch).next_multiple_of(4) - start)
     }
+    /// Every byte of VRAM that `commit` can write: the start and length of a
+    /// range that wraps at the end of memory.
+    pub(super) fn extent(&self) -> (usize, usize) {
+        let bpp = [2, 2, 2, 2, 3, 4, 4, 0][(self.control & 7) as usize];
+        let pitch = match self.stride {
+            0 => self.width * bpp,
+            stride => stride,
+        };
+        let [_, top, _, bottom] = self.clip;
+        let start = self.base + top * pitch;
+        let len = bottom.saturating_sub(top) * pitch;
+        if self.base & 0x100_0000 != 0 {
+            return (start & 0x7f_ffff, len);
+        }
+        // Consecutive longwords of one bank are eight bytes apart.
+        ((start & 0x3f_fffc) * 2, len * 2 + 8)
+    }
     // The display scaler runs after tiling and before clipped writeback.
     // Render-to-texture bypasses it. Keep rows padded to the TA grid so
     // that pending renders retain a single in-memory layout.
@@ -878,6 +895,7 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 (0x0001_0000, [0, 0, 32, 8]),
                 (0x0001_0000, [2, 1, 28, 7]),
                 (0x003f_ff80, [0, 0, 32, 8]),
+                (0x007f_ff80, [0, 0, 32, 8]),
             ] {
                 let surface = Surface {
                     width,
@@ -893,10 +911,16 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 let (packed, leftover) = surface.prepare_commit(buf);
                 assert!(packed.is_some());
                 assert!(leftover.is_empty());
+                let (start, len) = surface.extent();
                 surface.clone().commit(&mut expected);
                 buf = surface
                     .commit_with_packed(&mut actual, packed)
                     .expect("packed buffer recycled");
+                let mut untouched = expected.clone();
+                for i in start..start + len {
+                    untouched[i % 0x80_0000] = 0x5a;
+                }
+                assert!(untouched.iter().all(|&b| b == 0x5a), "outside the extent");
                 assert_eq!(
                     actual, expected,
                     "mismatch for format={format} dither={dither} base={base:#x} clip={clip:?}"

@@ -2,14 +2,18 @@
 //! VRAM; the GPU only holds scratch copies that one render uses and drops.
 mod scene;
 
-use super::{Pvr, Surface, ta::Pass, ta::unpack};
+use super::{
+    Pvr, Surface,
+    ta::{Pass, unpack},
+    vram::{self, Mirror},
+};
 use scene::{Scene, State, Step, View};
 use std::{
     collections::HashMap,
     error::Error,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -19,7 +23,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const VRAM: usize = 8 << 20;
 /// Fog table, then palette.
 const TABLES: usize = 128 + 1024;
 const GLOBALS: usize = 24;
@@ -49,7 +52,7 @@ impl Gpu {
     }
 
     /// Draw every pass into `target`, whose size is already set.
-    pub(super) fn render(&self, p: &Pvr, vram: &[u8], passes: &[Pass], target: &mut Surface) {
+    pub(super) fn render(&self, p: &Pvr, vram: &mut Mirror, passes: &[Pass], target: &mut Surface) {
         let mut renderer = self.lock();
         let size = [target.width, target.height];
         let drawn = renderer.render(p, vram, passes, size, &mut target.pixels);
@@ -66,7 +69,15 @@ impl Gpu {
     }
 }
 
+/// One machine's VRAM on the device that `renderer` identifies.
+pub(super) struct Memory {
+    renderer: u64,
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+
 struct Renderer {
+    id: u64,
     device: wgpu::Device,
     queue: wgpu::Queue,
     failed: Arc<AtomicBool>,
@@ -74,9 +85,9 @@ struct Renderer {
     layout: wgpu::PipelineLayout,
     inputs: wgpu::BindGroupLayout,
     accumulation: wgpu::BindGroupLayout,
+    memory: wgpu::BindGroupLayout,
     pipelines: HashMap<State, wgpu::RenderPipeline>,
     globals: wgpu::Buffer,
-    vram: wgpu::Buffer,
     tables: wgpu::Buffer,
     vertices: wgpu::Buffer,
     materials: wgpu::Buffer,
@@ -143,7 +154,6 @@ impl Renderer {
                 entry(2, fragment, storage),
                 entry(3, fragment, storage),
                 entry(4, fragment, storage),
-                entry(5, fragment, storage),
             ],
         });
         let accumulation = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -158,15 +168,20 @@ impl Renderer {
                 },
             )],
         });
+        let memory = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("PVR VRAM"),
+            entries: &[entry(0, fragment, storage)],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("PVR"),
-            bind_group_layouts: &[Some(&inputs), Some(&accumulation)],
+            bind_group_layouts: &[Some(&inputs), Some(&accumulation), Some(&memory)],
             immediate_size: 0,
         });
         let input = |size, usage| create_buffer(&device, size, usage | Usage::COPY_DST);
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             globals: input(GLOBALS * 4, Usage::UNIFORM),
-            vram: input(VRAM, Usage::STORAGE),
             tables: input(TABLES * 4, Usage::STORAGE),
             vertices: input(1 << 20, Usage::VERTEX),
             materials: input(1 << 16, Usage::STORAGE),
@@ -183,13 +198,14 @@ impl Renderer {
             layout,
             inputs,
             accumulation,
+            memory,
         })
     }
 
     fn render(
         &mut self,
         p: &Pvr,
-        vram: &[u8],
+        vram: &mut Mirror,
         passes: &[Pass],
         size: [usize; 2],
         pixels: &mut [u32],
@@ -197,11 +213,13 @@ impl Renderer {
         let view = View {
             size,
             cull: f32::from_bits(p.read(0x78)),
+            stride: stride(p),
         };
         self.scene.build(view, &p.background(vram), passes);
         #[cfg(feature = "profile")]
         self.scene.count();
-        self.upload(p, vram, size);
+        self.upload(p, size);
+        self.upload_vram(vram);
         if self.target.as_ref().is_none_or(|t| t.size != size) {
             self.target = Some(self.create_target(size));
         }
@@ -213,13 +231,13 @@ impl Renderer {
                 self.pipelines.insert(*state, pipeline);
             }
         }
-        let commands = self.encode();
+        let memory = vram.gpu.as_ref().expect("VRAM was just uploaded");
+        let commands = self.encode(memory);
         self.queue.submit([commands]);
         self.read(pixels)
     }
 
-    fn upload(&mut self, p: &Pvr, vram: &[u8], size: [usize; 2]) {
-        self.queue.write_buffer(&self.vram, 0, vram);
+    fn upload(&mut self, p: &Pvr, size: [usize; 2]) {
         let mut tables = [0; TABLES];
         let (fog, palette) = tables.split_at_mut(128);
         fog.copy_from_slice(&p.regs[0x200 / 4..][..128]);
@@ -249,7 +267,6 @@ impl Renderer {
         if moved {
             let buffers = [
                 &self.globals,
-                &self.vram,
                 &self.tables,
                 &self.materials,
                 &self.volumes,
@@ -268,6 +285,31 @@ impl Renderer {
                 entries: &entries,
             }));
         }
+    }
+
+    fn upload_vram(&self, vram: &mut Mirror) {
+        if vram.gpu.as_ref().is_none_or(|m| m.renderer != self.id) {
+            let usage = Usage::STORAGE | Usage::COPY_DST;
+            let buffer = create_buffer(&self.device, vram::SIZE, usage);
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PVR VRAM"),
+                layout: &self.memory,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            vram.gpu = Some(Memory {
+                renderer: self.id,
+                buffer,
+                group,
+            });
+            vram.forget();
+        }
+        let buffer = vram.gpu.as_ref().expect("just created").buffer.clone();
+        vram.refresh(&self.scene.textures, |at, bytes| {
+            self.queue.write_buffer(&buffer, at, bytes)
+        });
     }
 
     fn create_target(&self, size: [usize; 2]) -> Target {
@@ -374,7 +416,7 @@ impl Renderer {
             })
     }
 
-    fn encode(&self) -> wgpu::CommandBuffer {
+    fn encode(&self, memory: &Memory) -> wgpu::CommandBuffer {
         let target = self.target.as_ref().expect("target is sized first");
         let mut commands = self.device.create_command_encoder(&Default::default());
         let views = [&target.color, &target.secondary].map(|t| t.create_view(&Default::default()));
@@ -421,6 +463,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.group, &[]);
             pass.set_bind_group(1, &target.accumulation, &[]);
+            pass.set_bind_group(2, &memory.group, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             while let Some(Step::Draw(state, range)) = steps.next_if(|s| match s {
                 Step::Draw(s, _) => {
@@ -555,6 +598,11 @@ fn blend(tsp: u8) -> Option<wgpu::BlendState> {
     })
 }
 
+/// Texels per row of a texture that takes its stride from a register.
+fn stride(p: &Pvr) -> usize {
+    (p.read(0xe4) & 31) as usize * 32
+}
+
 /// Matches `Globals` in the shader.
 fn globals(p: &Pvr, size: [usize; 2]) -> [f32; GLOBALS] {
     let mut out = [0.; GLOBALS];
@@ -569,6 +617,6 @@ fn globals(p: &Pvr, size: [usize; 2]) -> [f32; GLOBALS] {
     out[20] = (density >> 8 & 255) as f32 / 128. * 2f32.powi(i32::from(density as i8));
     out[21] = (p.read(0x74) & 255) as f32 / 256.;
     out[22] = f32::from_bits(p.read(0x108) & 3);
-    out[23] = f32::from_bits((p.read(0xe4) & 31) * 32);
+    out[23] = f32::from_bits(stride(p) as u32);
     out
 }
