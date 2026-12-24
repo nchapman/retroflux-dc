@@ -7,6 +7,9 @@ const LOG: u32 = 0x8c10_0000;
 const HANDLED: usize = 0x0f_0000;
 const RAM: u32 = 0x8c0f_8000;
 
+/// Stands for a size in the setup: send the store queue at this address.
+const BURST: usize = 0;
+
 #[derive(Clone, Copy)]
 enum Loop {
     Short,
@@ -21,8 +24,12 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
     let mut code = vec![0xde01u16, 0xa003, 9, 9, TABLE as u16, (TABLE >> 16) as u16];
     let mut table = Vec::new();
     for &(addr, value, size) in setup {
-        // MOV.L @R14+,R1; MOV.L @R14+,R2; MOV.x R2,@R1
-        code.extend([0x61e6, 0x62e6, 0x2120 | size.trailing_zeros() as u16]);
+        // MOV.L @R14+,R1; MOV.L @R14+,R2; MOV.x R2,@R1, or PREF @R1
+        let access = match size {
+            BURST => 0x0183,
+            _ => 0x2120 | size.trailing_zeros() as u16,
+        };
+        code.extend([0x61e6, 0x62e6, access]);
         table.extend([addr, value]);
     }
     // R8 to R11 and R14 are ISTNRM, the polled address, the log, the handler's
@@ -157,6 +164,26 @@ fn running_ahead_keeps_device_interrupts_on_their_instruction() {
     // Vertical blank and scanline, then a timed render.
     let video = [(0xa05f_6930, 0x3f, 4), (0xa05f_8014, 1, 4)];
     compare("video", &video, PROGRAM, true);
+    // The same, but the interrupt mask leaves the cache only when another
+    // line takes its place.
+    let written_back = [
+        (0xff00_001c, 5, 4),
+        (0x805f_6930, 0x3f, 4),
+        (0xa05f_8014, 1, 4),
+        (0x8c0f_a920, 0, 4),
+    ];
+    compare("cached mask", &written_back, PROGRAM, true);
+    // A polygon header, then the end of its list.
+    let list_end = [
+        (0xa05f_6930, 1 << 7, 4),
+        (0xa05f_8144, 0x8000_0000, 4),
+        (0xff00_0038, 0x10, 4),
+        (0xe000_0000, 0x8000_0000, 4),
+        (0xe000_0000, 0, BURST),
+        (0xe000_0000, 0, 4),
+        (0xe000_0000, 0, BURST),
+    ];
+    compare("TA list end", &list_end, PROGRAM, true);
     // One controller request, with its reply address and frame.
     let maple = [
         (0xa05f_6930, 1 << 12, 4),

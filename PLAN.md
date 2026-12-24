@@ -72,8 +72,9 @@ Implement behavior in Rust, not a transcription of upstream code.
 
 The [Linux frontend](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/architecture.md#hardware-transfer-and-effects)
 can host hardware cores. The SDK export currently sends software frames.
-These are different tasks. Prove the following with DC before expanding
-the interface for another system:
+These are different tasks. Dreamcast now [draws on the GPU](docs/pvr.md) and
+reads each picture back for the SDK, Lab and libretro; its software renderer is
+gone. Steps 1 and 2 describe what that has to keep proving:
 
 1. Render an original textured triangle and an asymmetric color pattern
    offscreen. Read back the same frame for the SDK, Lab and libretro; test

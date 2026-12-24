@@ -31,28 +31,14 @@ still exposes guest memory regardless of presentation.
   To locate the first difference on each channel with the trusted Mac Lab,
   run `mise run build:export` then
   `RETROFLUX_LAB="$LAB" tools/pilot-diff.sh "$CORE" "$TRIAL" "$DISC" 4920`
-  with the existing Crazy Taxi 2 `drive-05` trial. After [tile interpolation and
-  strip grouping](pvr.md), video matched through 1,777 from power-on.
-  The first difference at 1,778 was (33, 72), #fcf0d7 versus #fbf0d7.
-  Targeted replay counted 21 differing pixels on that frame.
-  After [SH-4 branch timing](sh4-timing.md)
-  was corrected, PCM and AV matched through 4,920, including the former
-  divergence at frame 2,038, sample 538 left.
+  with the existing Crazy Taxi 2 `drive-05` trial. After
+  [SH-4 branch timing](sh4-timing.md) was corrected, PCM matched through 4,920,
+  including the former divergence at frame 2,038, sample 538 left. Video is
+  drawn on the GPU and [close to the reference, not exact](pvr.md#accuracy).
   This diagnostic is not frozen acceptance. See [the GL investigation](gl-investigation.md) for the
   independent reference stability problem.
-- `mise run test:hardware` requires a physical adapter. In addition to
-  [compute tests](pvr-hardware.md), a guest uploads an asymmetric texture,
-  submits a strip via store queue 0 and enters sleep. The direct machine must
-  count one GPU draw. Native software and the compute-configured export must
-  agree on repeated images, VRAM and states through reset and restore.
-  Software remains the default; builds with `hardware` expose startup option
-  `retroflux_dc_renderer=compute`.
 - `cargo run --release --locked --example boot -- "$DISC" 421` checks reset,
   IP and program entry, fresh restore and 421 intervals **after** entry.
-  Add `--features hardware` before `--` to compare VRAM and scanout with a
-  second software machine at every interval. Both local discs matched in
-  this window but recorded **zero compute draws**; those workloads exercised
-  fallback, not GPU equivalence.
 - `mise run bench:sh4` times integer and memory guest loops separately.
   `integer-icache` runs the same integer loop after setting CCR.ICE. Compare
   the same harness in both builds: the uncached timing alone misses the

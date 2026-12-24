@@ -5,6 +5,11 @@ use super::super::{
 };
 use std::ops::Range;
 
+/// Far beyond any game, these keep every buffer within the sizes that all GPUs
+/// allow and the work per pixel finite, whatever the guest submits.
+const MAX_VERTICES: usize = 1 << 22;
+const MAX_BINS: usize = 1 << 20;
+
 /// No shadow volumes reach this material.
 const NO_BINS: u32 = u32::MAX;
 /// Bin entries that end a group of volume triangles.
@@ -37,6 +42,10 @@ impl State {
     pub fn reads_secondary(self) -> bool {
         self.blend & 2 != 0
     }
+    /// Each triangle must see what the one before it wrote.
+    pub fn feeds_itself(self) -> bool {
+        self.writes_secondary() && self.reads_secondary()
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -68,6 +77,8 @@ pub(super) struct Scene {
     /// Every page of VRAM that a texture in the scene can touch.
     pub textures: Pages,
     order: Vec<(f32, u32)>,
+    /// A limit was reached.
+    full: bool,
 }
 
 /// Viewport and thresholds that apply to every pass of a render.
@@ -88,11 +99,15 @@ impl Scene {
         self.bins.clear();
         self.steps.clear();
         self.textures.clear();
+        self.full = false;
         for (index, pass) in passes.iter().enumerate() {
             if index > 0 && !pass.keep_z {
                 self.steps.push(Step::ClearDepth);
             }
             self.pass(view, if index == 0 { background } else { &[] }, pass);
+        }
+        if self.full {
+            eprintln!("PVR: scene too large, some triangles were dropped");
         }
     }
 
@@ -162,6 +177,10 @@ impl Scene {
         if depth == 0 {
             return;
         }
+        if self.vertices.len() + 3 > MAX_VERTICES {
+            self.full = true;
+            return;
+        }
         let state = State {
             blend: (m.tsp[usize::from(side == Side::Shadowed)] >> 24) as u8,
             depth: depth as u8,
@@ -198,7 +217,9 @@ impl Scene {
             .extend(t.v.iter().map(|v| point(v, flat.unwrap_or(v), material)));
         let end = start + 3;
         match self.steps.last_mut() {
-            Some(Step::Draw(last, range)) if *last == state => range.end = end,
+            Some(Step::Draw(last, range)) if *last == state && !state.feeds_itself() => {
+                range.end = end;
+            }
             _ => self.steps.push(Step::Draw(state, start..end)),
         }
     }
@@ -213,27 +234,38 @@ impl Scene {
         let mut tiles = vec![Vec::new(); across * down];
         // Tiles the open group reaches. Others would only combine nothing.
         let mut open = vec![false; tiles.len()];
+        let mut listed = self.bins.len() + tiles.len();
         let mut faces = triangles.iter().filter(|t| t.m.list == list).peekable();
         while let Some(t) = faces.next() {
-            if drawn(&t.m, &t.v, view.cull)
+            // Small faces still count: without one, its volume is open.
+            if drawn(&t.m, &t.v, 0.)
                 && let Some(volume) = volume(t)
             {
                 let index = self.volumes.len() as u32;
-                self.volumes.push(volume);
                 let span = |axis: fn(&Vertex) -> f32, count: usize| {
                     let low = t.v.iter().map(axis).fold(f32::INFINITY, f32::min);
                     let high = t.v.iter().map(axis).fold(f32::NEG_INFINITY, f32::max);
                     // Saturating casts bound offscreen positions.
                     (low / 32.) as usize..((high / 32.) as usize).saturating_add(1).min(count)
                 };
+                let before = listed;
                 for y in span(|v| v.y, down) {
                     for x in span(|v| v.x, across) {
                         if !reaches(&volume, [x, y]) {
                             continue;
                         }
+                        // Leave room for the mark that ends the group.
+                        if listed + 2 > MAX_BINS {
+                            self.full = true;
+                            continue;
+                        }
+                        listed += 1 + usize::from(!open[y * across + x]);
                         tiles[y * across + x].push(index);
                         open[y * across + x] = true;
                     }
+                }
+                if listed != before {
+                    self.volumes.push(volume);
                 }
             }
             // A volume ends with the last triangle of the header that says so.
@@ -376,4 +408,52 @@ fn volume(t: &Triangle) -> Option<[f32; 16]> {
     let sets = t.m.pcw & VOLUME_LAST == 0 && t.m.isp >> 29 > 0;
     out[15] = f32::from(u8::from(sets));
     out.iter().all(|n| n.is_finite()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_is_listed_in_every_tile_it_touches() {
+        let mut seed = 1u32;
+        let mut random = |scale: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * scale
+        };
+        let (mut listed, mut skipped) = (0, 0);
+        for round in 0..3000 {
+            // From slivers inside one tile to corners far off the screen.
+            let scale = [8., 100., 1000., 1e6][round % 4];
+            let mut t = Triangle::default();
+            for v in &mut t.v {
+                (v.x, v.y, v.z) = (64. + random(scale), 64. + random(scale), 1.);
+            }
+            let Some(planes) = volume(&t) else { continue };
+            for tile in (0..16).map(|n| [n % 4, n / 4]) {
+                // The shader's test, in the precision it runs at.
+                let touched = (0..1024).any(|n| {
+                    let [x, y] = [n % 32, n / 32];
+                    let (x, y) = (
+                        (tile[0] * 32 + x) as f32 + 0.5,
+                        (tile[1] * 32 + y) as f32 + 0.5,
+                    );
+                    planes[..12]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|[a, b, c, side]| (a * x + b * y + c >= 0.) == (*side > 0.))
+                });
+                let listing = reaches(&planes, tile);
+                assert!(
+                    listing || !touched,
+                    "{:?} {tile:?}",
+                    t.v.map(|v| (v.x, v.y))
+                );
+                listed += u32::from(listing);
+                skipped += u32::from(!listing);
+            }
+        }
+        assert!(listed > 1000 && skipped > 1000, "{listed} {skipped}");
+    }
 }

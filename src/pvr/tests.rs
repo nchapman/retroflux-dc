@@ -943,6 +943,11 @@ fn volumes_close_with_their_last_header() {
             true,
         ),
         (
+            "small face with small culling",
+            &[(LAST, INCLUDE | 1 << 27, &[near])],
+            true,
+        ),
+        (
             "both faces in front",
             &[(LAST, INCLUDE, &[near, near])],
             false,
@@ -969,6 +974,8 @@ fn volumes_close_with_their_last_header() {
         let (mut p, mut v) = setup();
         init(&mut p, &mut v);
         p.write(0x74, 128, &mut v);
+        // Losing a small face would leave the volume open.
+        p.write(0x78, 1e9f32.to_bits(), &mut v);
         let receiver = [0x80000080, 7 << 29, REPLACE, 0];
         strip(&mut p, &mut v, receiver, 0xffffffff, 1.);
         for &(control, mode, faces) in headers {
@@ -989,6 +996,116 @@ fn volumes_close_with_their_last_header() {
         );
         assert_eq!(out[2047], 0xfff8fcf8, "{name}");
     }
+}
+
+const ONE_ZERO: u32 = 1 << 29 | 2 << 22 | 1 << 20;
+const ONE_ONE: u32 = ONE_ZERO | 1 << 26;
+const FROM_SECONDARY: u32 = 1 << 25;
+const TO_SECONDARY: u32 = 1 << 24;
+
+/// A flat, always visible triangle over the top left of the target.
+fn flat(list: u32, tsp: u32, gray: f32, side: f32) -> ta::Triangle {
+    let mut t = ta::Triangle::default();
+    t.m.list = list;
+    t.m.isp = 7 << 29;
+    t.m.tsp = [tsp; 2];
+    for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (side, 0.), (0., side)]) {
+        (v.x, v.y, v.z) = (x, y, 1.);
+        for attr in &mut v.attr {
+            attr.color = [gray, gray, gray, 1.];
+        }
+    }
+    t
+}
+
+/// A face that puts everything behind it, up to `side`, in shadow.
+fn face(side: f32) -> ta::Triangle {
+    let mut t = flat(1, 0, 0., side);
+    t.m.isp = 1 << 29;
+    for v in &mut t.v {
+        v.z = 2.;
+    }
+    t
+}
+
+fn draw(p: &mut Pvr, triangles: Vec<ta::Triangle>) -> Surface {
+    let mut pass = ta::Pass::default();
+    pass.triangles = triangles;
+    p.render_now(&mut Vram::default(), &[pass])
+}
+
+fn sized(tiles: [u32; 2]) -> Pvr {
+    let mut p = Pvr::default();
+    let clip = tiles.map(|n| (n * 32 - 1) << 16);
+    regs(
+        &mut p,
+        &mut Vram::default(),
+        &[
+            (0x13c, (tiles[1] - 1) << 16 | (tiles[0] - 1)),
+            (0x68, clip[0]),
+            (0x6c, clip[1]),
+            (0x74, 128),
+        ],
+    );
+    p
+}
+
+#[test]
+fn each_triangle_reads_what_the_last_one_left_in_the_secondary_buffer() {
+    let doubled = ONE_ONE | FROM_SECONDARY | TO_SECONDARY;
+    let triangles = vec![
+        flat(0, ONE_ZERO | TO_SECONDARY, 32. / 255., 60.),
+        flat(0, doubled, 1., 60.),
+        flat(0, doubled, 1., 60.),
+        flat(0, ONE_ZERO | FROM_SECONDARY, 1., 60.),
+    ];
+    let surface = draw(&mut sized([2, 2]), triangles);
+    assert_eq!(surface.pixels[0] & 0xff_ffff, 0x80_8080);
+}
+
+#[test]
+fn a_two_volume_polygon_blends_each_side_its_own_way() {
+    let ground = flat(0, ONE_ZERO, 32. / 255., 64.);
+    let mut receiver = flat(0, ONE_ZERO, 64. / 255., 64.);
+    receiver.m.pcw = 0xc0;
+    receiver.m.tsp[1] = ONE_ONE;
+    for v in &mut receiver.v {
+        v.attr[1].color = [16. / 255.; 4];
+    }
+    // The volume ends inside a tile, and its box covers more than it does.
+    let surface = draw(&mut sized([2, 2]), vec![ground, receiver, face(40.)]);
+    let at = |x: usize, y: usize| surface.pixels[y * 64 + x] & 0xff;
+    assert_eq!([at(0, 0), at(34, 2), at(2, 34)], [0x30; 3]);
+    assert_eq!([at(42, 2), at(20, 30), at(2, 42)], [0x40; 3]);
+}
+
+#[test]
+fn a_flood_of_volume_faces_is_drawn_within_the_limits_of_a_gpu() {
+    let mut receiver = flat(0, ONE_ZERO, 1., 4096.);
+    receiver.m.pcw = 0x80;
+    let mut triangles = vec![receiver];
+    triangles.resize_with(40_000, || face(4096.));
+    let surface = draw(&mut sized([64, 16]), triangles);
+    assert_eq!(surface.pixels[0] & 0xff_ffff, 0x80_8080);
+}
+
+#[test]
+fn a_lost_gpu_is_replaced_without_changing_the_picture() {
+    let (mut p, mut vram) = (sized([2, 2]), Vram::default());
+    vram[..2048].fill(0x55);
+    p.gpu = Some(gpu::Gpu::private());
+    let mut render = |p: &mut Pvr| {
+        let mut t = flat(0, REPLACE, 0., 64.);
+        t.m.pcw = 8;
+        t.m.tcw[0] = 1 << 27;
+        let mut pass = ta::Pass::default();
+        pass.triangles = vec![t];
+        p.render_now(&mut vram, &[pass]).pixels
+    };
+    let before = render(&mut p);
+    assert_ne!(before[0] & 0xff_ffff, 0);
+    p.gpu().lose();
+    assert!(render(&mut p) == before);
 }
 
 #[test]
