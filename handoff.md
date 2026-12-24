@@ -29,6 +29,11 @@ Machine load moves absolute times by several percent between runs, so compare ra
 
 Rendering no longer limits driving: the main thread waits about 0.01 ms per frame for the GPU. About two thirds of its time is SH-4 instruction handlers, and 12% is sound in lighter scenes.
 
+Known differences from Flycast in the diagnostic recordings:
+
+- Power Stone's map diamond is solid in Flycast and see-through here. The game composes it in the PVR's secondary accumulation buffer. Flycast's basic OpenGL renderer, the one used on macOS, ignores the bits that select it (`core/rend/gles/gldraw.cpp`). Its per-pixel renderers honor them (`core/rend/gl4/abuffer.cpp`), as this core does. Leave it.
+- Sampled audio of Power Stone, Virtua Tennis and Dynamite Cop mostly matches once shifted by up to four samples. Soulcalibur and Marvel vs. Capcom 2 drift further apart, and Soulcalibur's fight goes differently from about frame 2,100. The cause is not known yet.
+
 **Build the export and the profiled program together**, as `tools/build-pgo.sh` does. Built separately, the crate hash changes, LLVM silently ignores the whole profile, and the export loses 12% while driving.
 
 ### Caches are not emulated
