@@ -6,7 +6,13 @@ use super::{
     ta::{Pass, Triangle},
     vram::Mirror,
 };
-use std::{sync::Arc, thread};
+use std::{
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
+    thread,
+};
 
 struct Output {
     surface: Surface,
@@ -20,10 +26,68 @@ struct Output {
     work: crate::profile::Work,
 }
 
+type Job = Box<dyn FnOnce() -> Output + Send>;
+
+/// A thread that outlives its renders, since starting one takes a noticeable
+/// part of the time that the CPU thread may have to wait.
+struct Worker {
+    jobs: Option<Sender<Job>>,
+    outputs: Receiver<Output>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn() -> std::io::Result<Self> {
+        let (jobs, theirs) = channel::<Job>();
+        let (done, outputs) = channel();
+        let thread = thread::Builder::new()
+            .name("dc-render".into())
+            .spawn(move || {
+                // A panic ends the thread, and `finish` finds out why.
+                while let Ok(job) = theirs.recv() {
+                    if done.send(job()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            jobs: Some(jobs),
+            outputs,
+            thread: Some(thread),
+        })
+    }
+
+    fn start(&self, job: Job) {
+        // If the thread is gone, so is the output that `finish` waits for.
+        let _ = self.jobs.as_ref().expect("open until dropped").send(job);
+    }
+
+    fn join(&mut self) -> thread::Result<()> {
+        self.jobs = None;
+        self.thread.take().map_or(Ok(()), thread::JoinHandle::join)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Also drain on unwind: an export may be unloaded after destruction.
+        let _ = self.join();
+    }
+}
+
+#[derive(Default)]
+enum Render {
+    #[default]
+    Idle,
+    Running,
+    Done(Box<Output>),
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
     enabled: bool,
-    active: Option<thread::JoinHandle<Output>>,
+    worker: Option<Worker>,
+    active: Render,
     // The guest has been told the render is done, but its pixels have yet to
     // reach VRAM.
     landing: bool,
@@ -37,6 +101,41 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    fn start(&mut self, job: Job) {
+        let worker = self.worker.as_ref().expect("a worker to start on");
+        worker.start(job);
+        self.active = Render::Running;
+    }
+
+    /// Whether `finish` would return without waiting.
+    fn is_finished(&mut self) -> bool {
+        if let (Render::Running, Some(worker)) = (&self.active, &self.worker) {
+            match worker.outputs.try_recv() {
+                Ok(output) => self.active = Render::Done(Box::new(output)),
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => (),
+            }
+        }
+        true
+    }
+
+    /// Wait for the render in flight, if any, or for what it panicked with.
+    fn finish(&mut self) -> thread::Result<Option<Output>> {
+        match std::mem::take(&mut self.active) {
+            Render::Idle => Ok(None),
+            Render::Done(output) => Ok(Some(*output)),
+            Render::Running => {
+                let worker = self.worker.as_mut().expect("running a render");
+                if let Ok(output) = worker.outputs.recv() {
+                    return Ok(Some(output));
+                }
+                let result = worker.join();
+                self.worker = None;
+                result.map(|()| None)
+            }
+        }
+    }
+
     pub(super) fn take_packed_commit(&mut self) -> Option<PackedCommit> {
         self.packed_commit.take()
     }
@@ -68,7 +167,8 @@ fn failed_render_does_not_leave_an_unrestorable_timer() {
         p.end_field(&mut Vram::default())
     }));
     assert!(result.is_err());
-    assert!(p.queue.active.is_none());
+    assert!(matches!(p.queue.active, Render::Idle));
+    assert!(p.queue.worker.is_none());
     assert!(!p.queue.enabled);
     assert_eq!(p.remaining, None);
 }
@@ -78,15 +178,16 @@ impl Pvr {
     /// Have the worker fail as it does when the GPU cannot be recovered.
     pub(crate) fn break_render(&mut self) {
         self.remaining = Some(1_500_000);
-        self.queue.active = Some(thread::spawn(|| panic!("render failed")));
+        self.queue.worker = Some(Worker::spawn().unwrap());
+        self.queue.start(Box::new(|| panic!("render failed")));
     }
 
     /// Keep the worker busy well past the guest's render time.
     pub(crate) fn slow_render(&mut self) {
-        let render = self.queue.active.take().expect("render in flight");
-        self.queue.active = Some(thread::spawn(|| {
+        let output = self.queue.finish().unwrap().expect("render in flight");
+        self.queue.start(Box::new(|| {
             thread::sleep(std::time::Duration::from_millis(20));
-            render.join().unwrap()
+            output
         }));
     }
 
@@ -98,17 +199,8 @@ impl Pvr {
 impl Clone for Queue {
     fn clone(&self) -> Self {
         // The machine is only cloned between public execution calls.
-        assert!(self.active.is_none());
+        assert!(matches!(self.active, Render::Idle));
         Self::default()
-    }
-}
-
-impl Drop for Queue {
-    fn drop(&mut self) {
-        // Also drain on unwind: an export may be unloaded after destruction.
-        if let Some(worker) = self.active.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -133,12 +225,7 @@ impl Pvr {
     pub(super) fn complete_render(&mut self, vram: &mut Vram) {
         self.remaining = None;
         self.queue.landing = true;
-        if self
-            .queue
-            .active
-            .as_ref()
-            .is_none_or(thread::JoinHandle::is_finished)
-        {
+        if self.queue.is_finished() {
             self.land(vram);
         }
     }
@@ -191,7 +278,11 @@ impl Pvr {
             return;
         }
         // Texture targets leave the previous queued picture untouched.
-        if !self.queue.enabled || self.read(0x60) & 0x100_0000 != 0 {
+        let overlap = self.queue.enabled && self.read(0x60) & 0x100_0000 == 0;
+        if overlap && self.queue.worker.is_none() {
+            self.queue.worker = Worker::spawn().ok();
+        }
+        if !overlap || self.queue.worker.is_none() {
             self.pending = Some(self.render_now(vram, &passes));
             for pass in passes {
                 self.queue.recycle_triangle_buf(pass.triangles);
@@ -214,7 +305,7 @@ impl Pvr {
         let passes = Arc::new(passes);
         let submitted = Arc::clone(&passes);
         let gpu = Some(self.gpu().clone());
-        let worker = thread::Builder::new().spawn(move || {
+        self.queue.start(Box::new(move || {
             // No display write address: leave the picture queued for the
             // stepping thread to swap against its original display state.
             let mut renderer = Pvr {
@@ -235,11 +326,7 @@ impl Pvr {
                 #[cfg(feature = "profile")]
                 work: crate::profile::take_work(),
             }
-        });
-        match worker {
-            Ok(worker) => self.queue.active = Some(worker),
-            Err(_) => self.pending = Some(self.render_now(vram, &passes)),
-        }
+        }));
     }
 
     pub(super) fn render_now(&mut self, vram: &mut Vram, passes: &[Pass]) -> Surface {
@@ -251,19 +338,19 @@ impl Pvr {
     }
 
     pub(super) fn finish_render(&mut self) {
-        if let Some(worker) = self.queue.active.take() {
-            let output = match worker.join() {
-                Ok(output) => output,
-                Err(panic) => {
-                    self.remaining = None;
-                    // Preserve the original panic if the field guard is
-                    // already unwinding from a different failure.
-                    if thread::panicking() {
-                        return;
-                    }
-                    std::panic::resume_unwind(panic);
+        let output = match self.queue.finish() {
+            Ok(output) => output,
+            Err(panic) => {
+                self.remaining = None;
+                // Preserve the original panic if the field guard is already
+                // unwinding from a different failure.
+                if thread::panicking() {
+                    return;
                 }
-            };
+                std::panic::resume_unwind(panic);
+            }
+        };
+        if let Some(output) = output {
             #[cfg(feature = "profile")]
             crate::profile::merge(output.work);
             self.queue.mirror = Some(output.mirror);
