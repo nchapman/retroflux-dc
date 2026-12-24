@@ -250,18 +250,7 @@ impl Dreamcast {
                 // the field mid-step. Observe the final mode of each slice.
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemSlices, 1);
-                let field_end = self.board.advance_slice(SLICE as u32);
-                self.board
-                    .clock_bios(SLICE as u32)
-                    .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
-                self.cpu.poll_interrupt(&mut self.board);
-                let deadline = self.next_slice;
-                self.next_slice = self
-                    .next_slice
-                    .checked_add(SLICE)
-                    .ok_or("guest clock exhausted")?;
-                if stop_at_field && field_end {
-                    self.requested = deadline;
+                if self.cross_deadline(stop_at_field)? {
                     return Ok(());
                 }
                 quiet = self.board.quiet_slices(SLICE as u32);
@@ -285,6 +274,12 @@ impl Dreamcast {
                             0
                         };
                         self.poll_wait = (1 << self.poll_misses) - 1;
+                        if skipped > 0 {
+                            if self.hold(stop_at_field)? {
+                                return Ok(());
+                            }
+                            quiet = self.board.quiet_slices(SLICE as u32);
+                        }
                     }
                 }
             }
@@ -293,6 +288,58 @@ impl Dreamcast {
             return Err("SPG did not complete a field before the audio deadline".into());
         }
         Ok(())
+    }
+
+    /// Update the devices at a deadline the CPU has reached, then let it take
+    /// an interrupt. Returns whether the request ended there with the field.
+    fn cross_deadline(&mut self, stop_at_field: bool) -> Result<bool, String> {
+        let field_end = self.board.advance_slice(SLICE as u32);
+        self.board
+            .clock_bios(SLICE as u32)
+            .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
+        self.cpu.poll_interrupt(&mut self.board);
+        let deadline = self.next_slice;
+        self.next_slice = deadline.checked_add(SLICE).ok_or("guest clock exhausted")?;
+        if stop_at_field && field_end {
+            self.requested = deadline;
+        }
+        Ok(stop_at_field && field_end)
+    }
+
+    /// Carry the idle loop the CPU is in over as many deadlines as leave it
+    /// unaffected: it takes no interrupt and what it reads stays the same.
+    /// Returns whether the request ended with the field.
+    fn hold(&mut self, stop_at_field: bool) -> Result<bool, String> {
+        #[cfg(test)]
+        if crate::board::ahead::LOCKSTEP.get() {
+            return Ok(false);
+        }
+        if cfg!(feature = "profile") {
+            return Ok(false);
+        }
+        let Some(lap) = self.board.trace_lap(&self.cpu) else {
+            return Ok(false);
+        };
+        let start = self.ticks;
+        loop {
+            let quiet = self.board.quiet_slices(SLICE as u32);
+            let deadline = self.next_slice + u64::from(quiet) * SLICE;
+            if deadline > self.requested {
+                return Ok(false);
+            }
+            let (elapsed, cpu) = lap.after(deadline - start);
+            self.ticks = start + elapsed;
+            self.cpu.clone_from(cpu);
+            self.catch_up(quiet)?;
+            if self.cross_deadline(stop_at_field)? {
+                return Ok(true);
+            }
+            if self.cpu != *cpu || !self.board.repeats(&lap) {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            crate::board::ahead::HELD.set(crate::board::ahead::HELD.get() + 1);
+        }
     }
 
     /// Bring the devices up to the CPU, over at most `quiet` slices.

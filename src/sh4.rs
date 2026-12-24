@@ -206,11 +206,15 @@ impl Cpu {
         self.sleeping = false;
     }
 
+    /// The pending interrupt that the CPU would take now.
+    pub(crate) fn accepted(&self, bus: &impl Bus) -> Option<u32> {
+        let (level, event) = bus.interrupt()?;
+        let open = self.sr & BLOCKED == 0 && u32::from(level) > (self.sr >> 4) & 15;
+        open.then_some(event)
+    }
+
     pub(crate) fn poll_interrupt(&mut self, bus: &mut impl Bus) {
-        if let Some((level, event)) = bus.interrupt()
-            && self.sr & BLOCKED == 0
-            && u32::from(level) > (self.sr >> 4) & 15
-        {
+        if let Some(event) = self.accepted(bus) {
             bus.event(0x28, event);
             self.enter(bus, self.pc, 0x600);
         }

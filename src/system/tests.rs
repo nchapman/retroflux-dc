@@ -1,5 +1,5 @@
 use super::{Dreamcast, ENTRY};
-use crate::board::ahead::{LOCKSTEP, PASSED};
+use crate::board::ahead::{HELD, LOCKSTEP, PASSED};
 
 const TABLE: u32 = ENTRY + 0x800;
 const VECTORS: u32 = ENTRY + 0x1000;
@@ -15,6 +15,8 @@ enum Loop {
     Short,
     ReadInSlot,
     Critical,
+    /// Log only when the polled value changes, with the time from TCNT0.
+    Wait,
 }
 
 /// Store the setup values, then log `polled` between short delay loops. The
@@ -63,6 +65,14 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
             code.extend(long);
             code.extend([0x6d92, 0x2ad2, 0xaff2, 0x7a04]);
         }
+        // MOV #0,R12; wait: MOV.L @R9,R13; CMP/EQ R12,R13; BT wait;
+        // MOV R13,R12; MOV.L R13,@R10; ADD #4,R10; MOV R14,R1; ADD #-4,R1;
+        // MOV.L @R1,R1; MOV.L R1,@R10; BRA wait; ADD #4,R10
+        Loop::Wait => {
+            code.extend([0xec00, 0x6d92, 0x3dc0, 0x89fc]);
+            code.extend([0x6cd3, 0x2ad2, 0x7a04, 0x61e3, 0x71fc]);
+            code.extend([0x6112, 0x2a12, 0xaff4, 0x7a04]);
+        }
     }
     // ADD #1,R11; MOV.L R10,@R10; ADD #4,R10; MOV #-1,R15; MOV.L R15,@R8;
     // MOV #32,R15; MOV.W R15,@R14; MOV.L @(1,PC),R1; MOV.L R11,@R1; RTE; NOP
@@ -103,7 +113,8 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
 /// Run the same uneven requests with and without running ahead.
 fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) {
     PASSED.set(0);
-    for shape in [Loop::Short, Loop::ReadInSlot, Loop::Critical] {
+    HELD.set(0);
+    for shape in [Loop::Short, Loop::ReadInSlot, Loop::Critical, Loop::Wait] {
         let bytes = program(setup, polled, shape);
         let mut ahead = Dreamcast::from_program(&bytes).unwrap();
         let mut lockstep = ahead.clone();
@@ -125,7 +136,7 @@ fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) 
             "{name}: state"
         );
         assert!(
-            ahead.ram()[0x10_0000..0x10_0800].iter().any(|&b| b != 0),
+            ahead.ram()[0x10_0000..0x18_0000].iter().any(|&b| b != 0),
             "{name}: nothing logged"
         );
         let handled = ahead.ram()[HANDLED..HANDLED + 4] != [0; 4];
@@ -134,6 +145,11 @@ fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) 
     assert!(
         cfg!(feature = "profile") || PASSED.get() > 100,
         "{name}: never ahead"
+    );
+    let waits_on_ram = polled >> 24 == 0x8c;
+    assert!(
+        cfg!(feature = "profile") || !waits_on_ram || HELD.get() > 100,
+        "{name}: never held"
     );
 }
 
@@ -150,6 +166,25 @@ const PROGRAM: u32 = ENTRY;
 #[test]
 fn running_ahead_keeps_timer_interrupts_on_their_instruction() {
     compare("timer", &TIMER, PROGRAM, true);
+}
+
+#[test]
+fn waiting_for_ram_ends_when_an_interrupt_handler_or_a_device_writes_it() {
+    compare("handler count", &TIMER, 0x8c00_0000 | HANDLED as u32, true);
+    // A controller's reply, with its interrupt masked. Vertical blank
+    // requests it, well into the wait.
+    let maple = [
+        (0xffd0_0004, 0, 2),
+        (0xffd8_0010, 0, 2),
+        (0xffd8_0004, 1, 1),
+        (RAM, 0x8000_0000, 4),
+        (RAM + 4, 0x0c0f_9000, 4),
+        (RAM + 8, 0x2001, 4),
+        (0xa05f_6c04, RAM & 0x1fff_ffff, 4),
+        (0xa05f_6c14, 1, 4),
+        (0xa05f_6c10, 1, 4),
+    ];
+    compare("maple reply", &maple, 0x8c0f_9000, false);
 }
 
 #[test]
