@@ -14,7 +14,7 @@ const CASES: [(&str, u32, u32); 7] = [
 
 fn observe(r: &mut Rig) -> [u16; 4] {
     let [left, right] = {
-        let mut audio = r.chip.drain_audio();
+        let mut audio = r.chip.drain_audio(usize::MAX);
         let pair = audio.next().unwrap();
         assert_eq!(audio.next(), None);
         pair

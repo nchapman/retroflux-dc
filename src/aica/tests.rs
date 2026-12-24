@@ -23,7 +23,7 @@ impl Rig {
     }
     fn render(&mut self, count: usize) -> Vec<[i16; 2]> {
         self.chip.advance(count, &mut self.wave);
-        self.chip.drain_audio().collect()
+        self.chip.drain_audio(usize::MAX).collect()
     }
     fn start(&mut self, flags: u32, end: u32) {
         self.set(0x2800, 15);
@@ -348,7 +348,7 @@ fn external_input_routing_and_queue_overflow() {
     assert_eq!(r.get(0x45c4), (-4098_i16) as u16 as u32);
     let mut restored = restore(&snapshot(&r.chip));
     let out = r.render(0);
-    assert_eq!(restored.drain_audio().collect::<Vec<_>>(), out);
+    assert_eq!(restored.drain_audio(usize::MAX).collect::<Vec<_>>(), out);
     assert_eq!(out.len(), 4096);
     assert_eq!(out[0], [3, -3]);
     assert_eq!(out[4095], [4098, -4098]);

@@ -69,11 +69,12 @@ impl Sound {
         mark.stores = self.wave.stores();
     }
 
-    fn rewind(&mut self, mark: &Mark) {
+    /// Go back to the mark, with this many frames of audio left in the queue.
+    fn rewind(&mut self, mark: &Mark, queued: usize) {
         self.aica.copy_state(&mark.aica);
         self.arm.copy_state(&mark.arm);
         self.overshoot = mark.overshoot;
-        self.aica.keep_queued(mark.queued);
+        self.aica.keep_queued(queued);
         self.wave.undo(mark.stores);
     }
 
@@ -177,8 +178,9 @@ impl Sound {
         self.overshoot = elapsed.saturating_sub(budget);
     }
 
-    pub(crate) fn drain_audio(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
-        self.aica.drain_audio()
+    #[cfg(test)]
+    pub(crate) fn drain_audio(&mut self, count: usize) -> impl Iterator<Item = [i16; 2]> + '_ {
+        self.aica.drain_audio(count)
     }
 }
 

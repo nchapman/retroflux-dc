@@ -407,9 +407,10 @@ impl Aica {
         }));
     }
 
-    /// Oldest to newest, [left, right]. Dropping the drain consumes the batch.
-    pub(crate) fn drain_audio(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
-        self.output.drain(usize::MAX)
+    /// The `count` oldest frames, or all if fewer, oldest to newest, as [left,
+    /// right]. Dropping the drain consumes them.
+    pub(crate) fn drain_audio(&mut self, count: usize) -> impl Iterator<Item = [i16; 2]> + '_ {
+        self.output.drain(count)
     }
 }
 

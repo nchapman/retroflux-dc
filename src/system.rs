@@ -405,7 +405,7 @@ impl Dreamcast {
 
     /// Consume completed AICA samples in guest order, left then right.
     pub fn drain_audio(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
-        self.board.sound.settle().drain_audio()
+        self.board.sound.drain_audio()
     }
 
     /// Address of the next instruction.

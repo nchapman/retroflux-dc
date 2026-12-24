@@ -4,10 +4,14 @@
 //! as if there were none, and is taken back to the exact tick of one. While CD
 //! audio plays it follows the clock in batches instead. The guest sees the
 //! same order of events whatever the host timing.
+//!
+//! The worker may get into the next field while the CPU is busy with this one,
+//! as guests often start a field by waiting. It stops when the field ends, and
+//! its lead is kept. The state at the end is worked out if anything asks.
 use super::{Mark, SAMPLE_CLOCKS, Sound};
 use crate::snapshot::Field;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 // Ticks per hand-off when following. A register read can wait for one batch.
@@ -18,6 +22,10 @@ const SPINS: usize = 4000;
 const STRIDE: u32 = 32;
 // Stores that a job may have to take back. Far more than real programs make.
 const JOURNAL: usize = 1 << 16;
+// Ticks to run past the end of the field, about one more.
+const REACH: u32 = 735;
+// Ticks that one job may run ahead in all, which bounds its marks.
+const LONGEST: u32 = 64 * STRIDE;
 const SILENCE: [i16; 2] = [0; 2];
 
 /// Run the `inputs`, then up to `Shared::limit` silent ticks ahead.
@@ -27,6 +35,8 @@ struct Job {
     /// Silent ticks run so far, and the state before every `STRIDE`th.
     ran: u32,
     marks: Vec<Mark>,
+    /// Audio drained since running ahead. Marks count it as still queued.
+    drained: usize,
 }
 
 impl Job {
@@ -41,9 +51,12 @@ impl Job {
         if shared.limit.load(Ordering::Relaxed) == 0 {
             return;
         }
-        self.sound.wave.journal(true);
+        // One that goes on where it stopped has not seen the line change.
         let line = self.sound.irq();
-        shared.publish(0, line, false);
+        if self.ran == 0 {
+            self.sound.wave.journal(true);
+            shared.publish(0, line, false);
+        }
         while self.ran < shared.limit.load(Ordering::Relaxed) {
             if self.ran.is_multiple_of(STRIDE) {
                 let index = (self.ran / STRIDE) as usize;
@@ -51,6 +64,7 @@ impl Job {
                     self.marks.push(Mark::default());
                 }
                 self.sound.mark(&mut self.marks[index]);
+                self.marks[index].queued += self.drained;
             }
             self.sound.tick::<true>(SILENCE);
             self.ran += 1;
@@ -66,15 +80,60 @@ impl Job {
     /// Bring the state to exactly `ticks` silent ticks after the inputs.
     fn settle(&mut self, ticks: u32) {
         self.follow();
-        if self.ran > ticks {
-            self.ran = ticks / STRIDE * STRIDE;
-            self.sound.rewind(&self.marks[(ticks / STRIDE) as usize]);
-        }
-        self.sound.wave.journal(false);
-        for _ in self.ran..ticks {
-            self.sound.tick::<true>(SILENCE);
-        }
+        let marks = &self.marks;
+        settle(&mut self.sound, marks, self.ran, self.drained, ticks);
         self.ran = 0;
+        self.drained = 0;
+    }
+}
+
+/// Bring `sound` from `ran` silent ticks after the start of a job to `ticks`.
+fn settle(sound: &mut Sound, marks: &[Mark], ran: u32, drained: usize, ticks: u32) {
+    let mut at = ran;
+    let mut again = 0;
+    if ran > ticks {
+        at = ticks / STRIDE * STRIDE;
+        let mark = &marks[(ticks / STRIDE) as usize];
+        sound.rewind(mark, mark.queued.saturating_sub(drained));
+        // Ticks from the mark on repeat audio that was drained already.
+        again = drained.saturating_sub(mark.queued);
+    }
+    sound.wave.journal(false);
+    for _ in at..ticks {
+        sound.tick::<true>(SILENCE);
+    }
+    if again > 0 {
+        sound.aica.drain_audio(again).for_each(drop);
+    }
+}
+
+/// A job that ran past the end of a field, stopped until the next begins.
+struct Held {
+    job: Job,
+    /// The state at the end, for snapshots and clones.
+    end: OnceLock<Box<Sound>>,
+}
+
+impl Held {
+    fn new(job: Job) -> Self {
+        let end = OnceLock::new();
+        Self { job, end }
+    }
+
+    fn end(&self, ticks: u32, phase: u32) -> &Sound {
+        self.end.get_or_init(|| {
+            let Job {
+                sound,
+                ran,
+                marks,
+                drained,
+                ..
+            } = &self.job;
+            let mut sound = sound.clone();
+            settle(&mut sound, marks, *ran, *drained, ticks);
+            sound.phase = phase;
+            sound
+        })
     }
 }
 
@@ -138,6 +197,11 @@ impl Shared {
         let ran = progress & !(STARTED | LINE | CHANGED);
         (progress & STARTED != 0 && ran >= ticks)
             .then_some((progress & LINE != 0) != (progress & CHANGED != 0 && ran > ticks))
+    }
+
+    /// Whether the line changed on the last tick run, which ends the job.
+    fn line_changed(&self) -> bool {
+        self.progress.load(Ordering::Acquire) & CHANGED != 0
     }
 
     fn post(&self, slot: &mut Slot, message: Slot) {
@@ -222,7 +286,9 @@ impl Worker {
     fn submit(&self, job: Job, limit: u32) {
         // Published by the lock that hands over the job.
         self.shared.limit.store(limit, Ordering::Relaxed);
-        self.shared.progress.store(0, Ordering::Relaxed);
+        if job.ran == 0 {
+            self.shared.progress.store(0, Ordering::Relaxed);
+        }
         self.shared.post(&mut self.shared.lock(), Slot::Ready(job));
         if let Some(thread) = &self.thread {
             thread.thread().unpark();
@@ -288,6 +354,8 @@ pub(crate) struct Deferred {
     pending: Vec<[i16; 2]>,
     /// Describes a job that may run ahead. None for one that follows.
     ahead: Option<Ahead>,
+    /// That job between fields, or if there is no use in it going on.
+    held: Option<Held>,
     /// Ticks until the field is expected to end.
     left: u32,
     /// Ticks to follow before running ahead again. Marking, going back and
@@ -333,6 +401,7 @@ impl Deferred {
             sound: Some(sound),
             pending: Vec::new(),
             ahead: None,
+            held: None,
             left: 0,
             wary: 0,
             spare: Vec::new(),
@@ -345,6 +414,9 @@ impl Deferred {
     /// Snapshots and clones are taken only between public execution calls.
     fn home(&self) -> &Sound {
         assert!(self.pending.is_empty(), "sound backlog outside a field");
+        if let (Some(held), Some(ahead)) = (&self.held, self.ahead) {
+            return held.end(ahead.elapsed, self.phase);
+        }
         self.sound.as_ref().expect("sound worker outside a field")
     }
 
@@ -354,6 +426,27 @@ impl Deferred {
         self.wary = 0;
         // Work counters belong to the stepping thread.
         self.enabled = !cfg!(feature = "profile");
+        self.resume();
+    }
+
+    /// Let the job held since the last field go on.
+    fn resume(&mut self) {
+        let (Some(held), Some(ahead), Some(worker)) =
+            (self.held.take(), &mut self.ahead, &self.worker)
+        else {
+            return;
+        };
+        let job = held.job;
+        let room = job.sound.aica.queue_room() as u32;
+        ahead.limit = (ahead.elapsed + self.left + REACH)
+            .min(job.ran + room)
+            .min(LONGEST);
+        if ahead.limit > job.ran && !worker.shared.line_changed() {
+            worker.submit(job, ahead.limit);
+        } else {
+            ahead.limit = job.ran;
+            self.held = Some(Held::new(job));
+        }
     }
 
     /// Whether elapsed ticks may still be outstanding between slices.
@@ -365,13 +458,49 @@ impl Deferred {
     /// is lost, which is only possible while unwinding.
     pub(crate) fn end_field(&mut self) -> bool {
         self.enabled = false;
-        if let Err(failure) = self.catch_up() {
+        if let Err(failure) = self.stop() {
             // A second panic would abort instead of reporting the first.
             assert!(thread::panicking(), "sound worker: {failure:?}");
             return false;
         }
-        self.settle();
         true
+    }
+
+    /// Leave nothing running. Keep a job that got past now.
+    fn stop(&mut self) -> Result<(), Failed> {
+        if let (Some(ahead), None) = (self.ahead, &self.held) {
+            let job = self.recall()?;
+            if job.ran > ahead.elapsed {
+                self.held = Some(Held::new(job));
+            } else {
+                self.finish(job);
+            }
+        }
+        if self.held.is_none() {
+            self.catch_up()?;
+            self.settle();
+        }
+        Ok(())
+    }
+
+    /// Consume completed audio, oldest first.
+    pub(crate) fn drain_audio(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
+        if self.held.is_none() {
+            self.settle();
+        }
+        let elapsed = self.ahead.map_or(0, |ahead| ahead.elapsed);
+        let (sound, count) = match (&mut self.held, &mut self.sound) {
+            (Some(held), _) => {
+                // Each tick queued one frame. Leave those of the next field.
+                let job = &mut held.job;
+                let count = job.sound.aica.queued() - (job.ran - elapsed) as usize;
+                job.drained += count;
+                held.end = OnceLock::new();
+                (&mut job.sound, count)
+            }
+            (None, sound) => (sound.as_mut().expect("settled sound"), usize::MAX),
+        };
+        sound.aica.drain_audio(count)
     }
 
     /// Finish every elapsed tick before the caller observes sound state.
@@ -409,28 +538,42 @@ impl Deferred {
     #[inline(never)]
     fn catch_up(&mut self) -> Result<(), Failed> {
         if self.sound.is_none() {
-            let worker = self.worker.as_ref().expect("sound worker");
-            let ahead = self.ahead.take();
-            let elapsed = ahead.map_or(0, |ahead| ahead.elapsed);
-            if ahead.is_some() && elapsed < STRIDE {
-                self.wary = STRIDE;
-            }
-            worker.shared.limit.store(elapsed, Ordering::Relaxed);
-            let mut polls = 0;
-            let mut job = loop {
-                if let Some(job) = worker.reclaim()? {
-                    break job;
-                }
-                pause(&mut polls);
+            let job = match self.held.take() {
+                Some(held) => held.job,
+                None => self.recall()?,
             };
-            job.settle(elapsed);
-            self.accept(job);
+            self.finish(job);
         }
         let sound = self.sound.as_mut().expect("returned sound");
         for input in self.pending.drain(..) {
             sound.tick::<true>(input);
         }
         Ok(())
+    }
+
+    /// Have the worker's job back as soon as it can stop.
+    fn recall(&mut self) -> Result<Job, Failed> {
+        let worker = self.worker.as_ref().expect("sound worker");
+        let elapsed = self.ahead.map_or(0, |ahead| ahead.elapsed);
+        worker.shared.limit.store(elapsed, Ordering::Relaxed);
+        let mut polls = 0;
+        loop {
+            if let Some(job) = worker.reclaim()? {
+                return Ok(job);
+            }
+            pause(&mut polls);
+        }
+    }
+
+    /// Take the sound state out of a job, as of now.
+    fn finish(&mut self, mut job: Job) {
+        let ahead = self.ahead.take();
+        let elapsed = ahead.map_or(0, |ahead| ahead.elapsed);
+        if ahead.is_some() && elapsed < STRIDE {
+            self.wary = STRIDE;
+        }
+        job.settle(elapsed);
+        self.accept(job);
     }
 
     fn accept(&mut self, job: Job) {
@@ -509,7 +652,7 @@ impl Deferred {
                 .as_ref()
                 .map_or(0, |sound| sound.aica.queue_room())
                 .saturating_sub(self.pending.len());
-            limit = self.left.min(room as u32);
+            limit = (self.left + REACH).min(room as u32).min(LONGEST);
             if limit == 0 {
                 self.wary = STRIDE;
                 if self.pending.len() < BATCH {
@@ -543,6 +686,7 @@ impl Deferred {
             inputs: std::mem::replace(&mut self.pending, std::mem::take(&mut self.spare)),
             ran: 0,
             marks: std::mem::take(&mut self.marks),
+            drained: 0,
         };
         worker.submit(job, limit);
     }
@@ -673,6 +817,31 @@ mod tests {
         }
     }
 
+    /// Some of what a host may do between fields.
+    fn host_steps_in(lagging: &mut Deferred, direct: &mut Sound, actions: u32, drain: bool) {
+        if actions & 1 != 0 {
+            assert!(bytes(lagging) == bytes(direct));
+        }
+        // Otherwise the queue fills up.
+        if drain {
+            let audio: Vec<_> = direct.drain_audio(usize::MAX).collect();
+            assert!(audio.iter().any(|frame| *frame != SILENCE));
+            assert!(lagging.drain_audio().eq(audio));
+            assert_eq!(lagging.drain_audio().count(), 0);
+        }
+        if actions & 2 != 0 {
+            assert!(bytes(lagging) == bytes(direct));
+        }
+        assert_eq!(lagging.irq(), direct.irq());
+        if actions & 28 == 0 {
+            *lagging = lagging.clone();
+        }
+        if actions & 28 == 4 {
+            direct.write(0x28bc, 4, 32);
+            lagging.settle().write(0x28bc, 4, 32);
+        }
+    }
+
     #[test]
     fn running_ahead_is_never_seen_by_any_access() {
         let mut direct = signalling();
@@ -684,8 +853,8 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        let (mut rises, mut rewinds, mut watch) = (0, 0, 0);
-        for field in 0..80 {
+        let (mut rises, mut rewinds, mut watch, mut carried) = (0, 0, 0, 0);
+        for field in 0..240 {
             // Expect the end too early, too late or not at all.
             let slices = 7000 + random() % 1000;
             lagging.begin_field([slices * 448, 0, 20_000 * 448, 90 * 448][field % 4]);
@@ -749,18 +918,49 @@ mod tests {
                     _ => (),
                 }
             }
-            lagging.end_field();
-            assert!(bytes(&lagging) == bytes(&direct), "field {field}");
-            // Now and then let the queue fill up.
-            if field % 10 < 4 {
-                let audio: Vec<_> = direct.drain_audio().collect();
-                assert!(audio.iter().any(|frame| *frame != SILENCE));
-                assert!(lagging.settle().drain_audio().eq(audio));
+            if random() % 2 == 0 {
+                wait_for_worker(&lagging);
             }
+            lagging.end_field();
+            carried += u32::from(lagging.held.is_some());
+            host_steps_in(&mut lagging, &mut direct, random(), field % 10 < 4);
         }
         assert!(direct.wave[0x3000..0x3040].iter().any(|&b| b != 0));
         assert!(rises > 50, "{rises}");
         assert!(rewinds > 50 || cfg!(feature = "profile"), "{rewinds}");
+        assert!(carried > 20 || cfg!(feature = "profile"), "{carried}");
+    }
+
+    #[test]
+    fn an_undisturbed_worker_stays_ahead_from_field_to_field() {
+        let mut direct = signalling();
+        // Nothing that would end a job.
+        direct.write(0x28b4, 4, 0);
+        let mut lagging = Deferred::new(Box::new(direct.clone()));
+        let mut held = 0;
+        for field in 0..12 {
+            lagging.begin_field(REACH * SAMPLE_CLOCKS);
+            for tick in 0..REACH {
+                direct.advance_scheduled(SAMPLE_CLOCKS, true, || SILENCE);
+                lagging.advance_scheduled(SAMPLE_CLOCKS, true, || SILENCE);
+                // Go back to marks from this field or the one before, with
+                // the worker well past both.
+                if tick == 300 && [1, 3, 4, 6].contains(&field) {
+                    wait_for_worker(&lagging);
+                    assert!(lagging.settle().wave[..] == direct.wave[..]);
+                }
+            }
+            wait_for_worker(&lagging);
+            lagging.end_field();
+            if let Some(held_job) = &lagging.held {
+                assert!(held_job.job.marks.len() as u32 <= LONGEST / STRIDE);
+                held += 1;
+            }
+            let audio: Vec<_> = direct.drain_audio(usize::MAX).collect();
+            assert!(lagging.drain_audio().eq(audio), "field {field}");
+        }
+        assert!(bytes(&lagging) == bytes(&direct));
+        assert!(held > 6 || cfg!(feature = "profile"), "{held}");
     }
 
     #[test]

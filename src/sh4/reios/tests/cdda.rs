@@ -42,7 +42,7 @@ fn bios_play_feeds_aica_and_restores_mid_sector() {
     b.sound.settle().write(0x2044, 4, 0xf0f);
     command(&mut b, 0x15, [151, 152, 0x12346, 0]);
     b.advance(TICK);
-    assert_eq!(b.sound.settle().drain_audio().next(), Some([0x202; 2]));
+    assert_eq!(b.sound.drain_audio().next(), Some([0x202; 2]));
     b.clock_bios(200_000_000).unwrap();
     assert_eq!(status(&mut b), [0x1234503, 2, 0x1000_0097, 1]);
     let mut bytes = vec![0; b.size()];
@@ -56,12 +56,12 @@ fn bios_play_feeds_aica_and_restores_mid_sector() {
     r.finish().unwrap();
     b.advance(587 * TICK);
     assert_eq!(
-        b.sound.settle().drain_audio().collect::<Vec<_>>(),
+        b.sound.drain_audio().collect::<Vec<_>>(),
         vec![[0x202; 2]; 587]
     );
     assert_eq!(status(&mut b)[0], 0x1234503);
     b.advance(TICK);
-    assert_eq!(b.sound.settle().drain_audio().next(), Some([0x202; 2]));
+    assert_eq!(b.sound.drain_audio().next(), Some([0x202; 2]));
     assert_eq!(status(&mut b)[0], 0x1234403);
 }
 

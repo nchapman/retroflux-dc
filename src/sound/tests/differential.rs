@@ -60,7 +60,7 @@ fn checkpoint(mut s: Sound) -> Sound {
 
 fn observe(s: &mut Sound, tick: u32) -> String {
     let [left, right] = {
-        let mut pairs = s.drain_audio();
+        let mut pairs = s.drain_audio(usize::MAX);
         let pair = pairs
             .next()
             .unwrap_or_else(|| panic!("tick {tick}: missing PCM"));
