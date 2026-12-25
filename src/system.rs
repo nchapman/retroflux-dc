@@ -19,7 +19,7 @@ struct Probes(Box<[Probe; 1024]>);
 #[derive(Clone, Copy, Default)]
 struct Probe {
     /// How many more times not to look.
-    wait: u8,
+    wait: u16,
     misses: u8,
 }
 
@@ -43,7 +43,9 @@ impl Probes {
 
     fn note(&mut self, pc: u32, found: bool) {
         let probe = self.at(pc);
-        probe.misses = if found { 0 } else { (probe.misses + 1).min(6) };
+        // Looking costs about as much as a short wait does, so it pauses for
+        // up to 255 of the stops at which this address could be looked at.
+        probe.misses = if found { 0 } else { (probe.misses + 1).min(8) };
         probe.wait = (1 << probe.misses) - 1;
     }
 }

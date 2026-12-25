@@ -1139,6 +1139,42 @@ fn blocks_continue_in_the_mode_a_status_load_selects() {
 }
 
 #[test]
+fn a_branch_continues_in_the_mode_its_slot_selects() {
+    // ADD #1,R2; ADD #1,R2; BSR or BRA +4 with LDS R1,FPSCR in the slot; NOP;
+    // NOP; then, perhaps after another BRA and NOP: FMUL FR2,FR3;
+    // LDS R4,FPSCR; FADD FR3,FR4; STS PR,R5; BRA back; NOP
+    let body = [0xf322, 0x446a, 0xf430, 0x052a];
+    for (branch, trampoline) in [
+        (0xb002, false),
+        (0xa002, false),
+        (0xb002, true),
+        (0xa002, true),
+    ] {
+        let mut words = vec![0x7201, 0x7201, branch, 0x416a, 9, 9];
+        if trampoline {
+            words.extend([0xa002, 9, 9, 9]);
+        }
+        words.extend(body);
+        words.extend([0xa000 | (0xffe - words.len() as u16), 9]);
+        let (mut cpu, board) = program_at(CODE, &words);
+        (cpu.fr[2], cpu.fr[3], cpu.fr[4]) = (0x3f80_0001, 0x3f80_0001, 0x3f80_0000);
+        for (first, second) in [(0, 1), (1 << 19, 0), (1 << 21, 0x4_0001)] {
+            (cpu.r[1], cpu.r[4]) = (first, second);
+            assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+        }
+        // All of that is decoded, so none of it stops the CPU while ahead.
+        #[cfg(not(feature = "profile"))]
+        {
+            let mut board = board.clone();
+            board.refresh_direct_ram();
+            board.set_ahead(true, -448, 448);
+            let cycles = BlockCache::default().run(&mut cpu, &mut board, 400);
+            assert!(cycles.unwrap() >= 400);
+        }
+    }
+}
+
+#[test]
 fn a_constant_that_keeps_changing_is_read_again_but_drops_no_more_code() {
     // MOV.L of the longwords at +12 and +16; ADD R2,R1; BRA self; NOP
     let words = [0xd102, 0xd203, 0x312c, 0xaffe, 9, 9, 1, 0, 2, 0];

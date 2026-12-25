@@ -76,6 +76,10 @@ impl Board {
     pub(super) fn bios_answer(&self, cpu: &Cpu) -> Option<Answer> {
         self.firmware.as_ref()?.bios.answer(cpu)
     }
+    /// The same for a call at `cpu.pc` that has not been fetched yet.
+    pub(super) fn next_bios_answer(&self, cpu: &Cpu) -> Option<Answer> {
+        self.firmware.as_ref()?.bios.answer_at(cpu.pc, cpu)
+    }
     pub(super) fn cycles_to_bios(&self) -> u32 {
         self.firmware
             .as_ref()

@@ -4,7 +4,8 @@
 //! down, so any number of them can be made at once, later, as long as the CPU
 //! observes nothing in between. An access that could, or that could start or
 //! finish something, stops with `Fault::Clock` before it has any effect.
-use super::{Board, Bus, Fault};
+use super::{Access, Board, Bus, Fault};
+use crate::sh4::{Cpu, Still, reios};
 
 /// Whether an access depends on the devices' clock, or can change when they
 /// next act. `value` is what a write stores.
@@ -61,6 +62,8 @@ thread_local! {
     pub(crate) static CARRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How often the CPU has stopped to ask for the time.
     pub(crate) static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// BIOS calls made while ahead of the devices.
+    pub(crate) static ANSWERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -179,6 +182,28 @@ impl Board {
     #[inline(always)]
     pub(crate) fn is_ahead(&self) -> bool {
         self.ahead
+    }
+
+    /// Whether the next instruction is a BIOS call that changes nothing, and
+    /// stores its answer to RAM. What the answer depends on only changes when
+    /// the devices act.
+    pub(crate) fn answers_ahead(&self, cpu: &Cpu) -> bool {
+        let next = self.look(cpu.pc, 2, Access::Fetch);
+        if !next.is_ok_and(|(_, word)| word == u32::from(reios::OPCODE)) {
+            return false;
+        }
+        let Some(answer) = self.next_bios_answer(cpu) else {
+            return false;
+        };
+        let stores = answer.result.is_none_or(|(addr, words)| {
+            (0..words.len() as u32).all(|i| {
+                let addr = addr.wrapping_add(4 * i);
+                self.look(addr, 4, Access::Write).is_ok()
+            })
+        });
+        #[cfg(test)]
+        ANSWERED.set(ANSWERED.get() + u32::from(stores));
+        stores
     }
 
     /// Stop an access that has to wait for the devices to catch up.

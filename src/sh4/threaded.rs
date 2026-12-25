@@ -375,7 +375,7 @@ impl BlockCache {
                         };
                     }
                     cpu.timing = timing;
-                    if ahead {
+                    if ahead && !board.answers_ahead(cpu) {
                         break;
                     }
                     prev_chain = 0;
@@ -392,7 +392,7 @@ impl BlockCache {
             };
             if op_start == 0 {
                 cpu.timing = timing;
-                if ahead {
+                if ahead && !board.answers_ahead(cpu) {
                     break;
                 }
                 prev_chain = 0;
@@ -793,6 +793,7 @@ impl Mode {
 
 const RTS: u16 = 0x000b;
 const RTE: u16 = 0x002b;
+const LDS_FPSCR: u16 = 0x406a;
 
 fn is_delayed(op: u16) -> bool {
     op >> 13 == 5
@@ -875,6 +876,9 @@ fn decode_exit(
     let mut slot_word = None;
     if delayed {
         let word = board.fetch_ram_word(pc.wrapping_add(2))?;
+        if op >> 13 == 5 && word & 0xf0ff == LDS_FPSCR {
+            return decode_mode_branch(board, code, timing, op, word, pc);
+        }
         if is_exit(word) {
             return None;
         }
@@ -975,7 +979,7 @@ fn decode_exit(
             let handler: Handler = match op & 0xf0ff {
                 0x400e => alone::<fused::op_end_ldc_sr>,
                 0x4007 => op_end_ldc_l_sr,
-                0x406a => op_end_lds_fpscr,
+                LDS_FPSCR => op_end_lds_fpscr,
                 0x4066 => op_end_lds_l_fpscr,
                 // Traps, SLEEP and the BIOS calls are rare.
                 _ => {
@@ -991,6 +995,40 @@ fn decode_exit(
         }
     }
     Some((1 + usize::from(delayed), cycles))
+}
+
+/// BRA or BSR with LDS Rn,FPSCR in its slot, as code has that switches between
+/// tasks. The slot cannot fault, and the branch goes on in the new mode.
+fn decode_mode_branch(
+    board: &mut Board,
+    code: &mut Vec<Op>,
+    timing: &mut Timing,
+    op: u16,
+    slot: u16,
+    pc: u32,
+) -> Option<(usize, u32)> {
+    let start = timing.clone();
+    let base = pc.wrapping_add(4);
+    let target = base.wrapping_add_signed(i32::from((op << 4) as i16) >> 3);
+    let cycles = timing.charge(op) + timing.charge(slot);
+    let (target, extra, _) = fold_trampoline(board, timing, pc, target, true);
+    let cycles = cycles + extra;
+    let Ok(total) = u8::try_from(cycles_at(&start, cycles)) else {
+        *timing = start;
+        return None;
+    };
+    if op & 0x1000 != 0 {
+        code.push(Op {
+            handler: alone::<fused::op_set_pr>,
+            data: pack(0, 0, 0, base),
+        });
+    }
+    code.push(Op {
+        handler: op_end_lds_fpscr,
+        data: pack((slot >> 8 & 15) as u8, total, 0, target),
+    });
+    code.extend([LINK, NO_TARGET]);
+    Some((2, cycles))
 }
 
 /// What a block has issued in all, once its exit has.
