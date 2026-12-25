@@ -187,8 +187,6 @@ fn arithmetic_matches_in_every_mode_and_at_every_edge() {
     }
 }
 
-/// Runs are found by the addresses of their handlers, which only works while
-/// each handler has a single one.
 #[test]
 fn a_load_can_tell_when_it_starts_and_keeps_its_operands() {
     let plain = Op {
@@ -206,6 +204,8 @@ fn a_load_can_tell_when_it_starts_and_keeps_its_operands() {
     }
 }
 
+/// Runs are found by the addresses of their handlers, which only works while
+/// each handler has a single one.
 #[test]
 fn common_runs_and_divisions_are_found_in_decoded_code() {
     let mut board = Board::default();
@@ -316,11 +316,62 @@ fn branches_know_what_their_slots_may_change() {
 }
 
 #[test]
+fn vectors_with_denormal_lanes_match() {
+    // Games leave small integers in lanes that they do not use.
+    const MINUS: u32 = 0x8000_0001;
+    let ordinary = [0x3f80_0000, 0xc049_0fdb, 0x3dcc_cccd, 0x4316_0000];
+    let mut random = generator();
+    let mut pair = Pair::new();
+    for dn in [0, 1 << 18] {
+        for chop in [0, 1] {
+            // Minus zero stays that only if every term is, so all lanes of
+            // one operand or one lane of it. Then results that are too small
+            // to be ordinary, and infinite.
+            for (lanes, other) in [
+                ([MINUS; 4], [0x3f80_0000; 4]),
+                ([MINUS, 0, 0, 0], ordinary),
+                ([0x7f, 0x3f75_2358, 0, 0], ordinary),
+                ([0x3f80_0000, 0x4040_0000, MINUS, 0x7f], ordinary),
+                ([0x7f, 0x0080_0000, 0, 0], [0x3f00_0000; 4]),
+                ([MINUS, 0x7f7f_ffff, 0x7f7f_ffff, 0], [0x4000_0000; 4]),
+            ] {
+                for (first, second) in [(lanes, other), (other, lanes)] {
+                    let mut cpu = state(&mut random, dn | chop);
+                    let vectors = cpu.fr.as_chunks_mut().0;
+                    (vectors[1], vectors[2]) = (first, second);
+                    pair.check(0xf6ed, &cpu); // FIPR FV8,FV4
+                    cpu.xf.as_chunks_mut().0.fill(second);
+                    pair.check(0xf5fd, &cpu); // FTRV XMTRX,FV4
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn integers_become_floats_as_they_do_alone() {
+    let mut random = generator();
+    let mut pair = Pair::new();
+    for rounding in [0, 1] {
+        let mut cpu = state(&mut random, rounding);
+        for around in [0, 1 << 24, 1 << 25, i32::MIN, i32::MAX] {
+            for near in -3..=3 {
+                for v in [around.wrapping_add(near), around.wrapping_neg() ^ near] {
+                    cpu.fpul = v as u32;
+                    pair.check(0xf12d, &cpu);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn shortcuts_past_denormal_numbers_hold_at_their_limits() {
     // Both sides of 2^-126, 2^-101, 2^-100, 1, 2^25 and 2^26, with zero,
-    // the smallest denormals and the largest numbers.
+    // the smallest denormals and the largest numbers. With 2^103, these give
+    // sums between the largest number and 2^128.
     let mut edges = vec![0, 1, 2, 3, 0x40_0000, 0x7f7f_ffff, 0x7f80_0000, 0x7fc0_0000];
-    for power in [1, 26, 27, 127, 152, 153] {
+    for power in [1, 26, 27, 127, 152, 153, 230] {
         let bits = power << 23;
         edges.extend([bits - 1, bits, bits + 1]);
     }
