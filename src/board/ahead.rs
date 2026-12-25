@@ -29,10 +29,24 @@ pub(super) fn needs_clock(phys: u32, value: Option<u32>) -> bool {
 pub(super) struct Timer {
     past: i64,
     slice: u32,
+    /// The cycles from `set_ahead` to the end of the part now running.
+    end: u32,
+    /// Those to the start of the current instruction, while known.
+    now: Option<i64>,
     /// The cycles of the slices that the CPU has passed, while known.
     passed: Option<u32>,
     /// The CPU has stopped to find that out.
     asked: bool,
+}
+
+impl Timer {
+    /// The cycles of the slices that the CPU has passed some time after
+    /// `set_ahead`.
+    fn passed_at(&self, elapsed: i64) -> u32 {
+        // An instruction that starts at a deadline comes after it.
+        let passed = (self.past + elapsed).div_euclid(self.slice.into()) + 1;
+        passed.max(0) as u32 * self.slice
+    }
 }
 
 #[cfg(test)]
@@ -45,6 +59,8 @@ thread_local! {
     pub(crate) static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Cycles of loops that were passed over, unless in lockstep.
     pub(crate) static CARRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How often the CPU has stopped to ask for the time.
+    pub(crate) static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -100,6 +116,8 @@ impl Board {
         self.timer = Timer {
             past,
             slice,
+            end: 0,
+            now: None,
             passed: None,
             asked: false,
         };
@@ -112,12 +130,24 @@ impl Board {
         if !std::mem::take(&mut self.timer.asked) {
             return None;
         }
-        let Timer { past, slice, .. } = self.timer;
-        // An instruction that starts at a deadline comes after it.
-        let passed = (past + i64::from(elapsed)).div_euclid(slice.into()) + 1;
-        self.timer.passed = Some(passed.max(0) as u32 * slice);
-        let next = passed.max(0) * i64::from(slice) - past;
+        let passed = self.timer.passed_at(elapsed.into());
+        self.timer.passed = Some(passed);
+        let next = i64::from(passed) - self.timer.past;
         Some(u32::try_from(next).unwrap_or(u32::MAX))
+    }
+
+    /// The CPU is about to run until `end` cycles after `set_ahead`.
+    pub(crate) fn set_end(&mut self, end: u32) {
+        self.timer.end = end;
+    }
+
+    /// Read a longword in an instruction that starts `left` cycles before
+    /// that end. If it is a timer, there is no need to stop and ask.
+    pub(crate) fn read_at(&mut self, addr: u32, left: i32) -> Result<u32, Fault> {
+        self.timer.now = Some(i64::from(self.timer.end) - i64::from(left));
+        let value = self.read32(addr);
+        self.timer.now = None;
+        value
     }
 
     /// The CPU has got to the deadline `asks_time` told.
@@ -132,11 +162,15 @@ impl Board {
     }
 
     /// Read a timer counter as it will be once the devices have caught up.
-    /// Only its caller knows how far the CPU has got, so stop to ask, but
-    /// stay ahead: no other device has to act.
+    /// Unless this comes from `read_at`, only the interpreter's loop knows how
+    /// far the CPU has got. Then stop to ask, but stay ahead: no other device
+    /// has to act.
     pub(super) fn count_ahead(&mut self, addr: u32) -> Result<u32, Fault> {
-        let Some(passed) = self.timer.passed else {
+        let now = self.timer.now.map(|now| self.timer.passed_at(now));
+        let Some(passed) = now.or(self.timer.passed) else {
             self.timer.asked = true;
+            #[cfg(test)]
+            ASKED.set(ASKED.get() + 1);
             return Err(Fault::Clock);
         };
         Ok(self.chip.count_after(addr, passed))

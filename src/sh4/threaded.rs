@@ -20,6 +20,7 @@ mod tests;
 
 use self::fused::alone;
 use super::control::Flow;
+use super::lap::is_long_load;
 use super::timing::{self, Handler as Class, Timing};
 use super::{BLOCKED, Bus, Cpu, Fault};
 use crate::board::Board;
@@ -66,6 +67,19 @@ const fn unpack_rn(d: u64) -> usize {
 #[inline(always)]
 const fn unpack_rm(d: u64) -> usize {
     ((d >> 8) & 15) as usize
+}
+
+/// Note in the spare bits by the registers how many cycles after its block a
+/// load starts, plus one. Zero, as in a slot, says that it is unknown.
+fn stamp(op: &mut Op, start: u32) {
+    debug_assert!(start < 224, "a block is no longer");
+    let later = u64::from(start + 1);
+    op.data |= (later & 15) << 4 | (later >> 4) << 12;
+}
+
+#[inline(always)]
+const fn unpack_start(d: u64) -> Option<u32> {
+    ((d >> 4 & 15 | d >> 8 & 0xf0) as u32).checked_sub(1)
 }
 
 #[inline(always)]
@@ -278,6 +292,7 @@ impl BlockCache {
         let mut until = budget;
         loop {
             let part = most.min(until - elapsed);
+            board.set_end(elapsed + part);
             let cost = self
                 .run_part(cpu, board, part)
                 .map_err(|(fault, consumed)| (fault, elapsed + consumed))?;
@@ -699,9 +714,12 @@ impl BlockCache {
                 timing = Timing::default();
                 break true;
             }
-            let Some(decoded) = decode(board, op, pc, len as u16, &mut mode) else {
+            let Some(mut decoded) = decode(board, op, pc, len as u16, &mut mode) else {
                 break false;
             };
+            if let Some(load) = decoded.as_mut().filter(|_| is_long_load(op)) {
+                stamp(load, timing.elapsed());
+            }
             code.extend(decoded);
             len += 1;
             pc = pc.wrapping_add(2);
@@ -2858,6 +2876,16 @@ fn op_dmuls_l<N: Follow>(
 
 // ===== Zero-Stack-Frame Cold Slow Paths for Memory Ops =====
 
+/// Read a longword that may be a timer. Knowing when, that does not have to
+/// stop to ask.
+#[inline(always)]
+fn read_long(board: &mut Board, addr: u32, left: i32, d: u64) -> Result<u32, Fault> {
+    match unpack_start(d) {
+        Some(start) if board.is_ahead() => board.read_at(addr, left - start as i32),
+        _ => board.read32(addr),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn slow_read32_r(
@@ -2869,7 +2897,7 @@ fn slow_read32_r(
     d: u64,
     addr: u32,
 ) -> i32 {
-    match board.read32(addr) {
+    match read_long(board, addr, cycles, d) {
         Ok(v) => {
             cpu.r[unpack_rn(d)] = v;
             next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
@@ -2983,7 +3011,7 @@ fn slow_read_post32(
     d: u64,
     addr: u32,
 ) -> i32 {
-    match board.read32(addr) {
+    match read_long(board, addr, cycles, d) {
         Ok(v) => {
             cpu.r[unpack_rm(d)] = addr.wrapping_add(4);
             cpu.r[unpack_rn(d)] = v;
