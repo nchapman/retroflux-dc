@@ -1,5 +1,5 @@
 use super::{Dreamcast, ENTRY};
-use crate::board::ahead::{CARRIED, HELD, LOCKSTEP, PASSED};
+use crate::board::ahead::{ASKED, CARRIED, HELD, LOCKSTEP, PASSED};
 use crate::gdrom::tests::{Image, packet};
 use crate::sh4::Bus;
 
@@ -18,6 +18,8 @@ const BURST: usize = 0;
 enum Loop {
     Short,
     ReadInSlot,
+    /// Read long after the start of a block.
+    ReadLate,
     Critical,
     /// Log only when the polled value changes, with the time from TCNT0.
     Wait,
@@ -123,6 +125,12 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
             code.extend(long);
             code.extend([0x2ad2, 0x7a04, 0xaff8, 0x6d92]);
         }
+        // ADD #1,R12, 120 times; MOV.L @R9,R13; MOV.L R13,@R10; BRA loop;
+        // ADD #4,R10
+        Loop::ReadLate => {
+            code.extend([0x7c01; 120]);
+            code.extend([0x6d92, 0x2ad2, 0xaf84, 0x7a04]);
+        }
         // LDC R6,SR; delay; LDC R7,SR; delay; then as `Short`
         Loop::Critical => {
             code.push(0x460e);
@@ -206,7 +214,13 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
 fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) {
     PASSED.set(0);
     HELD.set(0);
-    let shapes = [Loop::Short, Loop::ReadInSlot, Loop::Critical, Loop::Wait];
+    let shapes = [
+        Loop::Short,
+        Loop::ReadInSlot,
+        Loop::ReadLate,
+        Loop::Critical,
+        Loop::Wait,
+    ];
     compare_shapes(name, setup, polled, handles, &shapes);
     let waits_on_ram = polled >> 24 == 0x8c;
     assert!(
@@ -327,6 +341,18 @@ fn running_ahead_stops_for_every_read_of_a_running_clock() {
     }
     compare("scanline", &[], 0xa05f_810c, false);
     compare("AICA interrupts", &[], 0xa070_28b8, false);
+}
+
+#[test]
+fn loading_a_timer_stops_the_cpu_in_a_slot_but_not_elsewhere() {
+    PASSED.set(0);
+    ASKED.set(0);
+    let shapes = [Loop::Short, Loop::ReadLate, Loop::Critical, Loop::Timeout];
+    compare_shapes("timer count", &TIMER, 0xffd8_000c, true, &shapes);
+    assert_eq!(ASKED.get(), 0);
+    PASSED.set(0);
+    compare_shapes("in a slot", &TIMER, 0xffd8_000c, true, &[Loop::ReadInSlot]);
+    assert!(cfg!(feature = "profile") || ASKED.get() > 100);
 }
 
 #[test]

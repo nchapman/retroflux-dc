@@ -246,7 +246,7 @@ impl<M: Still> Bus for Trial<'_, M> {
 }
 
 /// MOV.L from memory at a general register into another.
-fn is_long_load(op: u16) -> bool {
+pub(super) fn is_long_load(op: u16) -> bool {
     op >> 12 == 5 || matches!(op & 0xf00f, 0x6002 | 0x6006 | 0x000e)
 }
 

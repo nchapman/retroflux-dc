@@ -190,6 +190,23 @@ fn arithmetic_matches_in_every_mode_and_at_every_edge() {
 /// Runs are found by the addresses of their handlers, which only works while
 /// each handler has a single one.
 #[test]
+fn a_load_can_tell_when_it_starts_and_keeps_its_operands() {
+    let plain = Op {
+        handler: op_nop_end,
+        data: pack(15, 9, 0x8123, 0xfedc_ba98),
+    };
+    assert_eq!(unpack_start(plain.data), None);
+    for start in 0..224 {
+        let mut op = plain;
+        stamp(&mut op, start);
+        assert_eq!(unpack_start(op.data), Some(start));
+        assert_eq!((unpack_rn(op.data), unpack_rm(op.data)), (15, 9));
+        assert_eq!(unpack_aux(op.data), 0x8123);
+        assert_eq!(unpack_imm(op.data), 0xfedc_ba98);
+    }
+}
+
+#[test]
 fn common_runs_and_divisions_are_found_in_decoded_code() {
     let mut board = Board::default();
     // MOV.L @(4,R1),R2; ADD #1,R2; CMP/GE R3,R2; BF; then ROTCL R1 and
