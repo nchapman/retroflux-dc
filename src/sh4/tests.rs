@@ -404,6 +404,13 @@ fn counted_loop_rejects_advancing_loads() {
     assert_eq!(fold(&mut cpu, &mut board, 448), 0);
 }
 
+/// Where a lap gets to some cycles from its start: when, what it leaves, and
+/// the place.
+fn reach(lap: &Lap, board: &Board, cycles: u64) -> Option<(u64, lap::Settled, Place)> {
+    let place = lap.after(cycles)?;
+    Some((lap.elapsed(place), lap.settle(board, place), place))
+}
+
 /// Compare a lap from here with stepping, at every boundary for a while and
 /// as far as it says that it goes. Returns how many whole laps it vouched for.
 /// The devices of the reference catch up at the deadlines.
@@ -425,8 +432,8 @@ pub(super) fn check_lap(cpu: &Cpu, board: &Board, mut deadlines: Deadlines) -> O
             elapsed += u64::from(stepped.step_decoded(&mut reference).unwrap());
             catch_up(&mut reference, elapsed);
         }
-        let Some((end, after, place)) = lap.after(cycles) else {
-            // A loop that waits for a timer is only sure of its second lap.
+        let Some((end, (after, stored), place)) = reach(&lap, board, cycles) else {
+            // A loop that waits for a timer only starts where it reads that.
             if reached {
                 break;
             }
@@ -437,6 +444,7 @@ pub(super) fn check_lap(cpu: &Cpu, board: &Board, mut deadlines: Deadlines) -> O
         // Unless the timer has started again since the loop read it.
         let counts = lap.count(place).is_none_or(|(_, count)| count != u32::MAX);
         assert_eq!(reference.undisturbed(&lap, place), counts, "{cycles}");
+        assert!(reference.untouched(&lap, &stored), "{cycles}");
     }
     Some(lap.whole(1 << 40))
 }
@@ -445,24 +453,24 @@ pub(super) fn check_lap(cpu: &Cpu, board: &Board, mut deadlines: Deadlines) -> O
 /// noticed, the loop has to go on as if nothing had happened.
 fn check_write(cpu: &Cpu, board: &Board, cycles: u64, addr: u32) {
     let lap = board.lap(cpu, Deadlines::NEVER).unwrap();
-    let Some((mut elapsed, _, place)) = lap.after(cycles) else {
+    let Some((mut elapsed, (_, stored), place)) = reach(&lap, board, cycles) else {
         return;
     };
-    let (mut stepped, mut board) = (cpu.clone(), board.clone());
+    let (mut stepped, start, mut board) = (cpu.clone(), board, board.clone());
     let mut passed = 0;
     while passed < elapsed {
         passed += u64::from(stepped.step_decoded(&mut board).unwrap());
     }
     let now = board.read32(addr).unwrap();
     board.write32(addr, now ^ 0x0101_0101).unwrap();
-    if !board.undisturbed(&lap, place) {
+    if !(board.undisturbed(&lap, place) && board.untouched(&lap, &stored)) {
         return;
     }
     for _ in 0..40 {
         let cycles = u64::from(stepped.step_decoded(&mut board).unwrap());
         elapsed += cycles;
         if cycles > 0
-            && let Some((end, after, _)) = lap.after(elapsed)
+            && let Some((end, (after, _), _)) = reach(&lap, start, elapsed)
         {
             assert_eq!((end, &after), (elapsed, &stepped));
         }
@@ -498,6 +506,31 @@ fn a_loop_that_calls_out_while_it_counts_down_is_passed_over() {
 }
 
 #[test]
+fn a_wait_keeps_what_it_stores_before_it_reads_the_timer() {
+    // MOV.L R3,@R5; MOV.L @R7,R3; SUB R1,R3; MOV.L @R6,R0; MOV #-1,R3;
+    // MOV.L @R5+,R0; MOV.L R2,@-R5; CMP/HI R3,R2; BF
+    let words = [
+        0x2532, 0x6372, 0x3318, 0x6062, 0xe3ff, 0x6056, 0x2526, 0x3236, 0x8bf6,
+    ];
+    let mut board = board_with_timer(Some(0));
+    for (at, word) in (CODE..).step_by(2).zip(words) {
+        board.write16(at, word).unwrap();
+    }
+    board.write32(TMU + 12, 0x7000_000a).unwrap();
+    let mut cpu = Cpu {
+        pc: CODE,
+        ..Cpu::default()
+    };
+    cpu.set_sr(0x4000_0000);
+    cpu.r[1..8].copy_from_slice(&[7, 0x28, u32::MAX, 0, SCRATCH + 4, SCRATCH, TMU + 12]);
+    let deadlines = Deadlines {
+        next: 135,
+        every: 448,
+    };
+    assert!(check_lap(&cpu, &board, deadlines).is_some_and(|laps| laps > 100));
+}
+
+#[test]
 fn random_loops_get_to_where_stepping_does() {
     let [found, counted, limited, _] = random_loops(None);
     assert!(
@@ -529,6 +562,35 @@ fn board_with_timer(timer: Option<u32>) -> Board {
     board.write16(TMU + 16 + 12 * i, i as u16).unwrap();
     board.write8(TMU + 4, 1 << i).unwrap();
     board
+}
+
+/// Read the timer at R7 somewhere in a loop, and do something with it.
+fn use_timer(words: &mut Vec<u16>, random: &mut impl FnMut(usize) -> usize) {
+    // NOT, XOR, EXTU.W, EXTS.B; SHLR2, SHLR8, SHAR, ROTCL; SHAD, SHLD; MUL.L,
+    // MULU.W, MULS.W, DMULU.L; STS MACH and MACL
+    const BEND: [u16; 16] = [
+        0x6007, 0x200a, 0x600d, 0x600e, 0x4009, 0x4019, 0x4021, 0x4024, 0x400c, 0x400d, 0x0007,
+        0x200e, 0x200f, 0x3005, 0x000a, 0x001a,
+    ];
+    // MOV.L @R7,Rn, often to see how long ago something was.
+    let n = random(4) as u16;
+    let at = random(words.len());
+    let float = random(8) == 0;
+    words.insert(at, if float { 0xf078 } else { 0x6072 } | n << 8);
+    if random(8) == 0 {
+        // Read another timer from the next lap on.
+        words.push(0x6783);
+    }
+    if random(2) == 0 {
+        words.insert(at + 1, 0x3008 | n << 8 | (random(4) as u16) << 4);
+    }
+    for _ in 0..random(4) {
+        let op = BEND[random(BEND.len())];
+        let binary = !matches!(op & 0xf0ff, 0x4009..=0x4024 | 0x000a | 0x001a);
+        let m = if binary { (random(4) as u16) << 4 } else { 0 };
+        let at = at + 1 + random(words.len() - at);
+        words.insert(at, op | (random(4) as u16) << 8 | m);
+    }
 }
 
 /// Compare random loops with stepping. Returns how many were sure to go on,
@@ -577,18 +639,7 @@ fn random_loops(timer: Option<u32>) -> [u32; 4] {
             });
         }
         if timer.is_some() {
-            // MOV.L @R7,Rn, often to see how long ago something was.
-            let n = random(4) as u16;
-            let at = random(words.len());
-            let float = random(8) == 0;
-            words.insert(at, if float { 0xf078 } else { 0x6072 } | n << 8);
-            if random(8) == 0 {
-                // Read another timer from the next lap on.
-                words.push(0x6783);
-            }
-            if random(2) == 0 {
-                words.insert(at + 1, 0x3008 | n << 8 | (random(4) as u16) << 4);
-            }
+            use_timer(&mut words, &mut random);
         }
         let test = TEST[random(TEST.len())] | (random(4) as u16) << 8;
         let binary = test >> 12 != 4;
@@ -644,7 +695,8 @@ fn random_loops(timer: Option<u32>) -> [u32; 4] {
                 let at = cpu.r[4 + random(3)];
                 check_write(&cpu, &board, 1 + random(20) as u64, at);
             }
-            let ends = |laps| board.lap(&cpu, deadlines).unwrap().turns(laps).1;
+            let lap = board.lap(&cpu, deadlines).unwrap();
+            let ends = |laps| lap.settle(&board, (laps, 0)).0;
             varied += u32::from(laps > 100 && ends(1) != ends(100));
             if found % 64 == 0 {
                 fold(&mut cpu.clone(), &mut board.clone(), 448);
@@ -698,16 +750,17 @@ fn waiting() -> (Cpu, Board) {
 fn a_lap_repeats_until_its_data_or_its_code_changes() {
     let (cpu, mut board) = waiting();
     let lap = board.lap(&cpu, Deadlines::NEVER).unwrap();
-    assert!(board.undisturbed(&lap, (0, 0)));
+    let stored = lap.settle(&board, (0, 0)).1;
+    assert!(board.untouched(&lap, &stored));
     for at in [0, 2, 4, 8, 10].map(|offset| CODE + offset) {
         let old = board.read16(at).unwrap();
         board.write16(at, old ^ 1).unwrap();
-        assert!(!board.undisturbed(&lap, (0, 0)), "{at:x}");
+        assert!(!board.untouched(&lap, &stored), "{at:x}");
         board.write16(at, old).unwrap();
-        assert!(board.undisturbed(&lap, (0, 0)));
+        assert!(board.untouched(&lap, &stored));
     }
     board.write32(SCRATCH, 1).unwrap();
-    assert!(!board.undisturbed(&lap, (0, 0)));
+    assert!(!board.untouched(&lap, &stored));
 }
 
 #[test]
@@ -1192,10 +1245,10 @@ fn a_write_before_the_first_lap_loads_is_noticed() {
     let (mut cpu, mut board) = program_at(CODE, &[9, 0x6212, 0x7201, 0x2122, 0xaffa, 9]);
     cpu.r[1] = CODE + 64;
     let lap = lap_of(&mut cpu, &mut board, 10).unwrap();
-    let (_, _, place) = lap.after(1).unwrap();
+    let place = lap.after(1).unwrap();
     assert_eq!(place, (0, 1));
-    board.leave(&lap, place);
-    assert!(board.undisturbed(&lap, place));
+    let stored = board.arrive(&mut cpu, &lap, place);
+    assert!(board.untouched(&lap, &stored));
     board.write32(CODE + 64, 1000).unwrap();
-    assert!(!board.undisturbed(&lap, place));
+    assert!(!board.untouched(&lap, &stored));
 }

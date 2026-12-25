@@ -3,7 +3,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 use crate::board::Board;
-use crate::sh4::{Bus, Cpu, Deadlines};
+use crate::sh4::{Bus, Cpu, Deadlines, Lap};
 use crate::timeline::{Span, span};
 
 // Flycast 6c97987, core/hw/sh4/sh4_sched.h and interpr/sh4_interpreter.cpp.
@@ -322,11 +322,17 @@ impl Dreamcast {
                     let pc = self.cpu.pc;
                     if self.probes.due(pc) {
                         let start = self.ticks;
-                        if self.pass_loop(left, stop_at_field)? {
+                        let lap = self.find_loop();
+                        if let Some(lap) = &lap
+                            && self.pass_loop(lap, left, stop_at_field)?
+                        {
                             return Ok(());
                         }
                         let skipped = self.ticks - start;
-                        self.probes.note(pc, skipped > 0);
+                        #[cfg(test)]
+                        crate::board::ahead::note_carried(skipped);
+                        self.probes
+                            .note(pc, lap.is_some_and(|lap| lap.pays(skipped)));
                         if skipped > 0 {
                             quiet = self.board.quiet_slices(SLICE as u32);
                         }
@@ -343,11 +349,17 @@ impl Dreamcast {
     /// Update the devices at a deadline the CPU has reached, then let it take
     /// an interrupt. Returns whether the request ended there with the field.
     fn cross_deadline(&mut self, stop_at_field: bool) -> Result<bool, String> {
+        let ended = self.reach_deadline(stop_at_field)?;
+        self.cpu.poll_interrupt(&mut self.board);
+        Ok(ended)
+    }
+
+    /// The same without the interrupt.
+    fn reach_deadline(&mut self, stop_at_field: bool) -> Result<bool, String> {
         let field_end = self.board.advance_slice(SLICE as u32);
         self.board
             .clock_bios(SLICE as u32)
             .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
-        self.cpu.poll_interrupt(&mut self.board);
         let deadline = self.next_slice;
         self.next_slice = deadline.checked_add(SLICE).ok_or("guest clock exhausted")?;
         if stop_at_field && field_end {
@@ -356,49 +368,76 @@ impl Dreamcast {
         Ok(stop_at_field && field_end)
     }
 
-    /// If the CPU is in a loop that only waits or counts, carry it over as
-    /// many deadlines as leave it unaffected: it takes no interrupt and what
-    /// it reads stays the same. Then pass over whole laps before the next,
-    /// or, where deadlines are not to be passed, in the `left` cycles there.
-    /// Returns whether the request ended with the field.
-    fn pass_loop(&mut self, left: u64, stop_at_field: bool) -> Result<bool, String> {
+    /// The loop that the CPU is in, if it only waits or counts.
+    fn find_loop(&self) -> Option<Lap> {
         let deadlines = Deadlines {
             next: self.next_slice as i64 - self.ticks as i64,
             every: SLICE as u32,
         };
-        let Some(lap) = self.board.lap(&self.cpu, deadlines) else {
-            return Ok(false);
-        };
+        self.board.lap(&self.cpu, deadlines)
+    }
+
+    /// Carry the CPU over in a loop that only waits or counts, past as
+    /// many deadlines as leave it unaffected: it takes no interrupt and what
+    /// it reads stays the same. Then pass over whole laps before the next,
+    /// or, where deadlines are not to be passed, in the `left` cycles there.
+    /// Returns whether the request ended with the field.
+    fn pass_loop(&mut self, lap: &Lap, left: u64, stop_at_field: bool) -> Result<bool, String> {
         let held = !cfg!(feature = "profile");
         #[cfg(test)]
         let held = held && !crate::board::ahead::LOCKSTEP.get();
         if !held {
-            self.ticks += self.board.turn(&mut self.cpu, &lap, 0, left);
+            self.ticks += self.board.turn(&mut self.cpu, lap, left);
             return Ok(false);
         }
         let start = self.ticks;
+        // How far the loop has got, if not even the CPU has been told yet.
+        let mut reached = None;
         loop {
             let quiet = self.board.quiet_slices(SLICE as u32);
             let deadline = self.next_slice + u64::from(quiet) * SLICE;
-            let next = (deadline <= self.requested)
+            // Where a device looks at memory every slice, running is faster
+            // than to work out what a wait leaves there each time.
+            let used = self.board.uses_memory((quiet + 1) * SLICE as u32);
+            let goes = !used || lap.settles_within(deadline.saturating_sub(self.ticks));
+            let next = (goes && deadline <= self.requested)
                 .then(|| lap.after(deadline - start))
                 .flatten();
-            let Some((elapsed, cpu, place)) = next else {
-                let since = self.ticks - start;
-                let budget = deadline.min(self.requested).saturating_sub(start);
-                self.ticks += self.board.turn(&mut self.cpu, &lap, since, budget);
+            let Some(place) = next else {
+                let whole = lap.whole(deadline.min(self.requested).saturating_sub(start));
+                if whole > 0 && start + lap.elapsed((whole, 0)) > self.ticks {
+                    reached = Some((whole, 0));
+                }
+                if let Some(place) = reached {
+                    self.board.arrive(&mut self.cpu, lap, place);
+                    self.ticks = start + lap.elapsed(place);
+                }
                 return Ok(false);
             };
-            self.ticks = start + elapsed;
-            self.cpu.clone_from(&cpu);
-            self.board.leave(&lap, place);
-            self.catch_up(quiet)?;
-            if self.cross_deadline(stop_at_field)? {
-                return Ok(true);
+            self.ticks = start + lap.elapsed(place);
+            // Nothing sees what the loop has done before a device looks at
+            // memory or the CPU takes an interrupt. Its status register is
+            // the same throughout, save for the results of comparisons.
+            let stored = used.then(|| self.board.arrive(&mut self.cpu, lap, place));
+            let ended = self
+                .catch_up(quiet)
+                .and_then(|()| self.reach_deadline(stop_at_field));
+            let goes_on = ended == Ok(false)
+                && self.cpu.accepted(&self.board).is_none()
+                && self.board.undisturbed(lap, place)
+                && stored
+                    .as_deref()
+                    .is_none_or(|stored| self.board.untouched(lap, stored));
+            if !goes_on {
+                if stored.is_none() {
+                    self.board.arrive(&mut self.cpu, lap, place);
+                }
+                if ended.is_ok() {
+                    self.cpu.poll_interrupt(&mut self.board);
+                }
+                return ended;
             }
-            if self.cpu != cpu || !self.board.undisturbed(&lap, place) {
-                return Ok(false);
-            }
+            reached = stored.is_none().then_some(place);
             #[cfg(test)]
             crate::board::ahead::HELD.set(crate::board::ahead::HELD.get() + 1);
         }

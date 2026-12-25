@@ -43,6 +43,15 @@ thread_local! {
     pub(crate) static PASSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Deadlines that an idle loop was carried over.
     pub(crate) static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Cycles of loops that were passed over, unless in lockstep.
+    pub(crate) static CARRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn note_carried(cycles: u64) {
+    if !LOCKSTEP.get() {
+        CARRIED.set(CARRIED.get() + cycles);
+    }
 }
 
 impl Board {
@@ -66,12 +75,8 @@ impl Board {
             .sound
             .cycles_to_sample()
             .min(self.pvr.cycles_to_callback());
-        let maple = if self.holly.reg(0x6c18) == 0 {
-            u32::MAX
-        } else {
-            self.maple_delay
-        };
-        let within = maple
+        let within = self
+            .cycles_to_maple()
             .min(self.chip.cycles_to_underflow())
             .min(self.holly.cycles_to_sound_end())
             .min(self.cycles_to_bios());

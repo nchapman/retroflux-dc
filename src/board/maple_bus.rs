@@ -77,6 +77,14 @@ impl Board {
         self.maple_delay = delay.unwrap_or_default();
     }
 
+    pub(super) fn cycles_to_maple(&self) -> u32 {
+        if self.holly.reg(0x6c18) == 0 {
+            u32::MAX
+        } else {
+            self.maple_delay
+        }
+    }
+
     pub(super) fn advance_maple(&mut self, cycles: u32) {
         if self.holly.reg(0x6c18) == 0 {
             return;

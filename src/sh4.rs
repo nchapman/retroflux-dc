@@ -14,7 +14,7 @@ mod threaded;
 mod timing;
 mod transfer;
 
-pub(crate) use lap::{Counter, Deadlines, Lap, Still};
+pub(crate) use lap::{Counter, Deadlines, Lap, Place, Still};
 pub(crate) use threaded::BlockCache;
 
 use control::Flow;

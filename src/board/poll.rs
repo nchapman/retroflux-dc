@@ -3,7 +3,7 @@
 //! checks scheduled devices and interrupts at the slice boundary. This is
 //! an interpreter optimization, not a change to the guest issue model.
 use super::{Access, Board, Bus, Fault, get, onchip::is_count};
-use crate::sh4::{Counter, Cpu, Deadlines, Lap, Still, reios::Answer};
+use crate::sh4::{Counter, Cpu, Deadlines, Lap, Place, Still, reios::Answer};
 
 // Only main and on-chip RAM, without a TLB walk. Nothing but the CPU touches
 // them between deadlines, and loads and stores there do nothing else.
@@ -48,7 +48,7 @@ impl Board {
     #[cfg(test)]
     pub(crate) fn fold_poll(&mut self, cpu: &mut Cpu, budget: u64) -> u64 {
         self.lap(cpu, Deadlines::NEVER)
-            .map_or(0, |lap| self.turn(cpu, &lap, 0, budget))
+            .map_or(0, |lap| self.turn(cpu, &lap, budget))
     }
 
     /// The loop the CPU is in, if it is one to pass over.
@@ -61,28 +61,35 @@ impl Board {
         Lap::find(cpu, self, deadlines)
     }
 
-    /// Pass over whole laps, `since` cycles from the start of the first, as
-    /// many as end within `budget` from there. Returns the cycles that takes.
-    pub(crate) fn turn(&mut self, cpu: &mut Cpu, lap: &Lap, since: u64, budget: u64) -> u64 {
-        let laps = lap.whole(budget);
-        let (end, after) = lap.turns(laps);
-        if end <= since {
+    /// Pass over as many whole laps as end within `budget`. Returns the cycles
+    /// that takes.
+    pub(crate) fn turn(&mut self, cpu: &mut Cpu, lap: &Lap, budget: u64) -> u64 {
+        let place = (lap.whole(budget), 0);
+        if place.0 == 0 {
             return 0;
         }
-        *cpu = after;
-        self.leave(lap, (laps, 0));
+        self.arrive(cpu, lap, place);
+        let cycles = lap.elapsed(place);
         #[cfg(feature = "profile")]
         {
             use crate::profile::{Counter, add};
-            add(Counter::PollTurns, laps);
-            add(Counter::PollCycles, end);
+            add(Counter::PollTurns, place.0);
+            add(Counter::PollCycles, cycles);
         }
-        end - since
+        cycles
     }
 
-    /// Leave memory as the loop has by some place in a lap.
-    pub(crate) fn leave(&mut self, lap: &Lap, at: (u64, usize)) {
-        for (addr, size, value) in lap.stored(at) {
+    /// Leave the CPU and memory as the loop has them somewhere. Returns what
+    /// is in the places it stores to.
+    pub(crate) fn arrive(
+        &mut self,
+        cpu: &mut Cpu,
+        lap: &Lap,
+        place: Place,
+    ) -> Vec<(u32, usize, u32)> {
+        let (after, stored) = lap.settle(self, place);
+        *cpu = after;
+        for &(addr, size, value) in &stored {
             let done = match size {
                 1 => self.write8(addr, value as u8),
                 2 => self.write16(addr, value as u16),
@@ -90,22 +97,37 @@ impl Board {
             };
             done.expect("the loop stores to plain memory only");
         }
+        stored
     }
 
-    /// Whether memory still is as the loop left it and reads it, and the BIOS
-    /// would answer the same. The timer it reads has only counted on.
-    pub(crate) fn undisturbed(&self, lap: &Lap, at: (u64, usize)) -> bool {
-        let holds = |(addr, size, value): (u32, usize, u32)| {
-            let now = self.look(addr, size, Access::Read);
-            now.is_ok_and(|(_, now)| now == value)
-        };
-        lap.count(at)
+    /// Whether a device may use main memory within some cycles.
+    pub(crate) fn uses_memory(&self, cycles: u32) -> bool {
+        self.drive.dma_active()
+            || self.cycles_to_bios() <= cycles
+            || self.cycles_to_maple() <= cycles
+            // Vertical blank can start a request, which is read at once.
+            || self.holly.reg(0x6c14) != 0 && self.pvr.cycles_to_callback() <= cycles
+    }
+
+    /// Whether the loop would still do the same: the BIOS would answer as it
+    /// did, and the timer has only counted on.
+    pub(crate) fn undisturbed(&self, lap: &Lap, place: Place) -> bool {
+        lap.count(place)
             .is_none_or(|(addr, count)| self.chip.read(addr) == count)
-            && lap.reads().iter().copied().all(holds)
-            && lap.stored(at).all(holds)
             && lap
                 .calls()
                 .iter()
                 .all(|(cpu, answer)| self.answer(cpu).as_ref() == Some(answer))
+    }
+
+    /// Whether memory still is as the loop left it and reads it.
+    pub(crate) fn untouched(&self, lap: &Lap, stored: &[(u32, usize, u32)]) -> bool {
+        lap.reads()
+            .iter()
+            .chain(stored)
+            .all(|&(addr, size, value)| {
+                let now = self.look(addr, size, Access::Read);
+                now.is_ok_and(|(_, now)| now == value)
+            })
     }
 }

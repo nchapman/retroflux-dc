@@ -1,16 +1,20 @@
 use super::{Dreamcast, ENTRY};
-use crate::board::ahead::{HELD, LOCKSTEP, PASSED};
+use crate::board::ahead::{CARRIED, HELD, LOCKSTEP, PASSED};
+use crate::gdrom::tests::{Image, packet};
+use crate::sh4::Bus;
 
+const ROUTINES: u32 = ENTRY + 0x400;
 const TABLE: u32 = ENTRY + 0x800;
 const VECTORS: u32 = ENTRY + 0x1000;
 const LOG: u32 = 0x8c10_0000;
+const STACK: u32 = 0x8c0e_0000;
 const HANDLED: usize = 0x0f_0000;
 const RAM: u32 = 0x8c0f_8000;
 
 /// Stands for a size in the setup: send the store queue at this address.
 const BURST: usize = 0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Loop {
     Short,
     ReadInSlot,
@@ -19,6 +23,64 @@ enum Loop {
     Wait,
     /// Wait until the polled timer has counted for a while, then log it.
     Timeout,
+    /// The same with calls, to get the time by a shift and a product.
+    Scaled,
+    /// The same with calls, to get it by divisions.
+    Divided,
+    /// Add to the polled word for ever.
+    Count,
+}
+
+/// BSR from one address to another.
+fn call(from: u32, to: u32) -> u16 {
+    0xb000 | (to.wrapping_sub(from + 4) / 2) as u16 & 0xfff
+}
+
+/// What `Scaled` or `Divided` calls: where to read the timer that R9 points
+/// to, subtract R4 from R5, and make R4 a time. Each leaves its result in R0.
+fn routines(shape: Loop) -> (Vec<u16>, [u32; 3]) {
+    // MOV #-1,R0; MOV.L @R9,R3; RTS; SUB R3,R0
+    let mut code = vec![0xe0ff, 0x6392, 0x000b, 0x3038];
+    let here = |code: &Vec<u16>| ROUTINES + 2 * code.len() as u32;
+    let subtract = here(&code);
+    // MOV R5,R0; RTS; SUB R4,R0
+    code.extend([0x6053, 0x000b, 0x3048]);
+    if !matches!(shape, Loop::Divided) {
+        let scale = here(&code);
+        // MOV #127,R0; MOV R4,R2; AND R4,R0; MOV #100,R5; MUL.L R5,R0;
+        // MOV #-7,R3; SHLD R3,R2; STS MACL,R0; MUL.L R5,R2; SHLD R3,R0;
+        // STS MACL,R2; RTS; ADD R2,R0
+        code.extend([0xe07f, 0x6243, 0x2049, 0xe564, 0x0057, 0xe3f9, 0x423d]);
+        code.extend([0x001a, 0x0257, 0x403d, 0x021a, 0x000b, 0x302c]);
+        return (code, [ROUTINES, subtract, scale]);
+    }
+    // R1 / R0: TST R0,R0; MOV.L R2,@-R15; BT 0; MOV #0,R2; DIV0U; then
+    // ROTCL R1; DIV1 R0,R2 for each bit; ROTCL R1; MOV R1,R0; RTS;
+    // MOV.L @R15+,R2
+    let divide = here(&code);
+    code.extend([0x2008, 0x2f26, 0x8945, 0xe200, 0x0019]);
+    code.extend([0x4124, 0x3204].repeat(32));
+    code.extend([0x4124, 0x6013, 0x000b, 0x62f6]);
+    // What is left of that: TST R0,R0; BT 0; MOV.L R3,@-R15; MOV #0,R3;
+    // MOV.L R4,@-R15; MOV R0,R4; DIV0U; then ROTCL R1; DIV1 R4,R3 for each
+    // bit; BF 1; MOV R3,R0; MOV.L @R15+,R4; RTS; MOV.L @R15+,R3;
+    // 1: ADD R3,R0; MOV.L @R15+,R4; RTS; MOV.L @R15+,R3
+    let remain = here(&code);
+    code.extend([0x2008, 0x894d, 0x2f36, 0xe300, 0x2f46, 0x6403, 0x0019]);
+    code.extend([0x4124, 0x3344].repeat(32));
+    code.extend([0x8b03, 0x6033, 0x64f6, 0x000b, 0x63f6]);
+    code.extend([0x303c, 0x64f6, 0x000b, 0x63f6]);
+    // STS.L PR,@-R15; MOV R4,R1; MOV #100,R5; BSR divide; MOV R5,R0;
+    // MOV R0,R1; SHLL2 R1, three times; SHLL R1; MOV R1,R3; BSR divide;
+    // MOV R5,R0; MOV R4,R1; BSR remain; MOV R5,R0; LDS.L @R15+,PR; RTS;
+    // ADD R3,R0
+    let scale = here(&code);
+    code.extend([0x4f22, 0x6143, 0xe564]);
+    code.extend([call(here(&code), divide), 0x6053]);
+    code.extend([0x6103, 0x4108, 0x4108, 0x4108, 0x4100, 0x6313]);
+    code.extend([call(here(&code), divide), 0x6053, 0x6143]);
+    code.extend([call(here(&code), remain), 0x6053, 0x4f26, 0x000b, 0x303c]);
+    (code, [ROUTINES, subtract, scale])
 }
 
 /// Store the setup values, then log `polled` between short delay loops. The
@@ -36,13 +98,15 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
         code.extend([0x61e6, 0x62e6, access]);
         table.extend([addr, value]);
     }
-    // R8 to R11 and R14 are ISTNRM, the polled address, the log, the handler's
+    // R15 is the stack. R8 to R11 and R14 are ISTNRM, the polled address, the log, the handler's
     // count and TCR0; R6 and R7 are SR with interrupts blocked and open. SR
     // selects the bank of the last two, so load it before them.
-    code.extend([0x68e6, 0x69e6, 0x6ae6, 0x62e6, 0x422e, 0x62e6, 0x420e]);
+    code.extend([
+        0x6fe6, 0x68e6, 0x69e6, 0x6ae6, 0x62e6, 0x422e, 0x62e6, 0x420e,
+    ]);
     code.extend([0xeb00, 0x66e6, 0x67e6, 0x6ee6]);
-    table.extend([0xa05f_6900, polled, LOG, VECTORS, 0x7000_0000]);
-    table.extend([0x7000_0000, 0x6000_0000, 0xffd8_0010]);
+    table.extend([STACK, 0xa05f_6900, polled, LOG, VECTORS, 0x5000_0000]);
+    table.extend([0x5000_0000, 0x4000_0000, 0xffd8_0010]);
     // MOV #125,R12; SHLL2 R12; DT R12; BF: longer than a slice. Without the
     // shift, a fraction of one.
     let long = [0xec7du16, 0x4c08, 0x4c10, 0x8bfd];
@@ -84,17 +148,34 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
             ]);
             code.extend([0x2a32, 0x7a04, 0x3c3c, 0x2ac2, 0xaff2, 0x7a04]);
         }
+        // MOV.L @R9,R1; ADD #4,R1; MOV.L R1,@R9; BRA loop; NOP
+        Loop::Count => code.extend([0x6192, 0x7104, 0x2912, 0xaffb, 9]),
+        // BSR read; NOP; MOV R0,R12; wait: BSR read; NOP; MOV R0,R5;
+        // BSR subtract; MOV R12,R4; BSR scale; MOV R0,R4; MOV #120,R2;
+        // SHLL2 R2; CMP/HI R2,R0; BF wait; MOV.L R0,@R10; BRA loop; ADD #4,R10
+        Loop::Scaled | Loop::Divided => {
+            let (routines, [read, subtract, scale]) = routines(shape);
+            let here = |code: &Vec<u16>| ENTRY + 2 * code.len() as u32;
+            code.extend([call(here(&code), read), 9, 0x6c03]);
+            code.extend([call(here(&code), read), 9, 0x6503]);
+            code.extend([call(here(&code), subtract), 0x64c3]);
+            code.extend([call(here(&code), scale), 0x6403, 0xe278, 0x4208]);
+            code.extend([0x3026, 0x8bf4, 0x2a02, 0xafee, 0x7a04]);
+            assert!(here(&code) <= ROUTINES);
+            code.resize((ROUTINES - ENTRY) as usize / 2, 9);
+            code.extend(routines);
+        }
     }
-    // ADD #1,R11; MOV.L R10,@R10; ADD #4,R10; MOV #-1,R15; MOV.L R15,@R8;
-    // MOV #32,R15; MOV.W R15,@R14; MOV.L @(1,PC),R1; MOV.L R11,@R1; RTE; NOP
+    // ADD #1,R11; MOV.L R10,@R10; ADD #4,R10; MOV #-1,R2; MOV.L R2,@R8;
+    // MOV #32,R2; MOV.W R2,@R14; MOV.L @(1,PC),R1; MOV.L R11,@R1; RTE; NOP
     let handler = [
         0x7b01u16,
         0x2aa2,
         0x7a04,
-        0xefff,
-        0x28f2,
-        0xef20,
-        0x2ef1,
+        0xe2ff,
+        0x2822,
+        0xe220,
+        0x2e21,
         0xd102,
         0x21b2,
         0x002b,
@@ -134,6 +215,34 @@ fn compare(name: &str, setup: &[(u32, u32, usize)], polled: u32, handles: bool) 
     );
 }
 
+/// Run a machine with and without running ahead.
+fn compare_machine(name: &str, mut ahead: Dreamcast, handles: bool) {
+    let mut lockstep = ahead.clone();
+    for (i, cycles) in [1_009u32, 40_507, 448, 1_300_003, 700_001]
+        .into_iter()
+        .enumerate()
+    {
+        ahead.run_cycles(cycles).unwrap();
+        LOCKSTEP.set(true);
+        let result = lockstep.run_cycles(cycles);
+        LOCKSTEP.set(false);
+        result.unwrap();
+        assert_eq!(ahead.ticks(), lockstep.ticks(), "{name} {i}");
+        assert!(ahead.ram() == lockstep.ram(), "{name} {i}: RAM");
+        assert!(ahead.vram() == lockstep.vram(), "{name} {i}: VRAM");
+    }
+    assert!(
+        ahead.save_state().unwrap() == lockstep.save_state().unwrap(),
+        "{name}: state"
+    );
+    assert!(
+        ahead.ram()[0x10_0000..0x18_0000].iter().any(|&b| b != 0),
+        "{name}: nothing logged"
+    );
+    let handled = ahead.ram()[HANDLED..HANDLED + 4] != [0; 4];
+    assert_eq!(handled, handles, "{name}: interrupts");
+}
+
 fn compare_shapes(
     name: &str,
     setup: &[(u32, u32, usize)],
@@ -143,31 +252,7 @@ fn compare_shapes(
 ) {
     for &shape in shapes {
         let bytes = program(setup, polled, shape);
-        let mut ahead = Dreamcast::from_program(&bytes).unwrap();
-        let mut lockstep = ahead.clone();
-        for (i, cycles) in [1_009u32, 40_507, 448, 1_300_003, 700_001]
-            .into_iter()
-            .enumerate()
-        {
-            ahead.run_cycles(cycles).unwrap();
-            LOCKSTEP.set(true);
-            let result = lockstep.run_cycles(cycles);
-            LOCKSTEP.set(false);
-            result.unwrap();
-            assert_eq!(ahead.ticks(), lockstep.ticks(), "{name} {i}");
-            assert!(ahead.ram() == lockstep.ram(), "{name} {i}: RAM");
-            assert!(ahead.vram() == lockstep.vram(), "{name} {i}: VRAM");
-        }
-        assert!(
-            ahead.save_state().unwrap() == lockstep.save_state().unwrap(),
-            "{name}: state"
-        );
-        assert!(
-            ahead.ram()[0x10_0000..0x18_0000].iter().any(|&b| b != 0),
-            "{name}: nothing logged"
-        );
-        let handled = ahead.ram()[HANDLED..HANDLED + 4] != [0; 4];
-        assert_eq!(handled, handles, "{name}: interrupts");
+        compare_machine(name, Dreamcast::from_program(&bytes).unwrap(), handles);
     }
     assert!(
         cfg!(feature = "profile") || PASSED.get() > 100,
@@ -210,6 +295,22 @@ fn waiting_for_ram_ends_when_an_interrupt_handler_or_a_device_writes_it() {
 }
 
 #[test]
+fn a_request_is_sent_as_a_loop_has_left_it_by_vertical_blank() {
+    // The loop moves the address for the reply until then.
+    let maple = [
+        (RAM, 0x8000_0000, 4),
+        (RAM + 4, LOG & 0x1fff_ffff, 4),
+        (RAM + 8, 0x2001, 4),
+        (0xa05f_6c04, RAM & 0x1fff_ffff, 4),
+        (0xa05f_6c14, 1, 4),
+        (0xa05f_6c10, 1, 4),
+    ];
+    HELD.set(0);
+    compare_shapes("maple request", &maple, RAM + 4, false, &[Loop::Count]);
+    assert!(cfg!(feature = "profile") || HELD.get() > 10);
+}
+
+#[test]
 fn running_ahead_stops_for_every_read_of_a_running_clock() {
     compare("timer count", &TIMER, 0xffd8_000c, true);
     // The other two, at the fastest and the slowest rate, and one at rest.
@@ -241,10 +342,118 @@ fn waiting_for_a_timer_ends_on_the_same_instruction() {
             (0xffd8_0004, 1 | 1 << i, 1),
         ];
         let setup = [&TIMER[..], if i == 0 { &[] } else { &count }].concat();
-        compare_shapes("timeout", &setup, at + 4, true, &[Loop::Timeout]);
+        for shape in [Loop::Timeout, Loop::Scaled, Loop::Divided] {
+            CARRIED.set(0);
+            compare_shapes("timeout", &setup, at + 4, true, &[shape]);
+            let carried = CARRIED.get();
+            // Of 2,041,968 cycles. At the fastest rate a quotient changes
+            // between odd and even, and so the way through the remainder,
+            // every few slices. Looking for that loop does not pay, so it
+            // is only tried now and then.
+            let least = match (shape, mode) {
+                (Loop::Divided, 0) => 100_000,
+                (Loop::Divided, _) => 500_000,
+                _ => 800_000,
+            };
+            assert!(
+                cfg!(feature = "profile") || carried > least,
+                "{i} {mode} {shape:?}: {carried}"
+            );
+        }
     }
-    let held = HELD.get();
-    assert!(cfg!(feature = "profile") || held > 100, "{held}");
+}
+
+#[test]
+fn waiting_goes_on_while_the_drive_fills_memory() {
+    const TARGET: u32 = 0x0c08_0000;
+    // A burst at the speed of the drive, and the rest at that of the bus.
+    const LENGTH: u32 = 6 * 2048;
+    let image = Image::new();
+    let last = 0x8000_0000 | (TARGET + LENGTH - 4);
+    // On the last word that arrives, without interrupts that would end the
+    // wait before, and on a timer meanwhile.
+    let quiet = [(0xffd8_0010, 0, 2), (0xffd8_0004, 1, 1)];
+    for (shape, polled, setup) in [
+        (Loop::Wait, last, &quiet[..]),
+        (Loop::Timeout, 0xffd8_000c, &TIMER),
+        (Loop::Divided, 0xffd8_000c, &TIMER),
+    ] {
+        let mut machine = Dreamcast::from_program(&program(setup, polled, shape)).unwrap();
+        machine.board.drive = image.gdi();
+        let drive = &mut machine.board.drive;
+        drive.write(0x7084, 1, 1);
+        packet(drive, &[0x31, 0x20, 0, 0xb0, 0x5e, 0, 0, 6]);
+        let start = [
+            (0x7404, TARGET),
+            (0x7408, LENGTH),
+            (0x740c, 1),
+            (0x7414, 1),
+            (0x7418, 1),
+        ];
+        for (register, value) in start {
+            drive.write(register, 4, value);
+        }
+        assert!(drive.dma_active());
+        HELD.set(0);
+        let waits_on_ram = matches!(shape, Loop::Wait);
+        compare_machine("drive", machine, !waits_on_ram);
+        assert!(
+            cfg!(feature = "profile") || !waits_on_ram || HELD.get() > 100,
+            "{}",
+            HELD.get()
+        );
+    }
+}
+
+#[test]
+fn waiting_for_the_disc_with_a_timeout_ends_on_the_same_instruction() {
+    const VECTOR: u32 = 0x8c00_1006;
+    const COUNT: u32 = 0xffd8_000c;
+    // MOV.L @(1,PC),R14; BRA over the literal; NOP; NOP
+    let mut code = vec![0xde01u16, 0xa003, 9, 9, TABLE as u16, (TABLE >> 16) as u16];
+    // R8 to R13 from the table; MOV #1,R0; MOV.B R0,@R9 starts the timer.
+    code.extend([
+        0x68e6, 0x69e6, 0x6ae6, 0x6be6, 0x6ce6, 0x6de6, 0xe001, 0x2900,
+    ]);
+    // again: MOV #17,R4; MOV R12,R5; MOV #0,R6; JSR @R13; MOV #0,R7;
+    // MOV R0,R14; MOV.L @R8,R3
+    code.extend([0xe411, 0x65c3, 0xe600, 0x4d0b, 0xe700, 0x6e03, 0x6382]);
+    // wait: MOV.L @R8,R2; MOV R3,R1; SUB R2,R1; MOV R1,R4; MOV #0,R6;
+    // JSR @R13; MOV #2,R7; MOV R14,R4; MOV R11,R5; JSR @R13; MOV #1,R7;
+    // CMP/EQ #1,R0; BT wait
+    code.extend([0x6282, 0x6133, 0x3128, 0x6413, 0xe600, 0x4d0b, 0xe702]);
+    code.extend([0x64e3, 0x65b3, 0x4d0b, 0xe701, 0x8801, 0x89f2]);
+    // MOV.L R1,@R10; ADD #4,R10; MOV.L R0,@R10; BRA again; ADD #4,R10
+    code.extend([0x2a12, 0x7a04, 0x2a02, 0xafe7, 0x7a04]);
+    let table = [COUNT, 0xffd8_0004, LOG, 0x8c0f_8020, 0x8c0f_8000, VECTOR];
+    let image = Image::new();
+    let mut machine = Dreamcast::power_on(image.gdi(), [0; 32]);
+    let board = &mut machine.board;
+    for (addr, word) in (ENTRY..).step_by(2).zip(code) {
+        board.write16(addr, word).unwrap();
+    }
+    for (addr, word) in (TABLE..).step_by(4).zip(table) {
+        board.write32(addr, word).unwrap();
+    }
+    board.write16(VECTOR, 0x085b).unwrap();
+    machine.cpu.pc = ENTRY;
+    // Many short reads, then a slow one in two parts, to where nothing else is.
+    for sectors in [5, 8] {
+        let mut machine = machine.clone();
+        for (addr, word) in (0x8c0f_8000..)
+            .step_by(4)
+            .zip([45150, sectors, 0x8c08_0000, 0])
+        {
+            machine.board.write32(addr, word).unwrap();
+        }
+        CARRIED.set(0);
+        compare_machine("disc", machine, false);
+        let carried = CARRIED.get();
+        assert!(
+            cfg!(feature = "profile") || carried > 1_500_000,
+            "{carried}"
+        );
+    }
 }
 
 #[test]

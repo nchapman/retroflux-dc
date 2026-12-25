@@ -78,3 +78,34 @@ fn a_finished_command_ends_the_wait() {
     assert_eq!((cpu.pc, cpu.r[0]), (CODE + 22, 2));
     assert_eq!(board.read32(RESULT + 8).unwrap(), 2048);
 }
+
+#[test]
+fn a_timeout_may_be_left_in_registers_that_the_server_ignores() {
+    // MOV.L @R10,R4; MOV #2,R7; MOV #0,R6; JSR @R13; MOV R4,R5; then either
+    // MOV R8,R4; MOV R9,R5; MOV #0,R6; JSR @R13; MOV #1,R7, or that without
+    // R4 or R5; MOV R0,R2; BRA; MOV #0,R0
+    for (id, result, laps) in [(0x6483, 0x6593, 1_000_000), (9, 0x6593, 0), (0x6483, 9, 0)] {
+        let (mut cpu, mut board) = waiting();
+        let words = [
+            0x64a2, 0xe702, 0xe600, 0x4d0b, 0x6543, id, result, 0xe600, 0x4d0b, 0xe701, 0x6203,
+            0xaff3, 0xe000,
+        ];
+        for (addr, word) in (CODE..).step_by(2).zip(words) {
+            board.write16(addr, word).unwrap();
+        }
+        // TMU channel 2, from a count that points to RAM, at P/4.
+        cpu.r[10] = 0xffd8_0024;
+        board.write32(cpu.r[10], 0x8c0f_fffc).unwrap();
+        board.write8(0xffd8_0004, 4).unwrap();
+        step(&mut cpu, &mut board, 26);
+        while cpu.pc != CODE {
+            step(&mut cpu, &mut board, 1);
+        }
+        let deadlines = Deadlines {
+            next: 100,
+            every: 448,
+        };
+        let sure = check_lap(&cpu, &board, deadlines).unwrap_or(0);
+        assert!(if laps == 0 { sure < 100 } else { sure > 10_000 }, "{sure}");
+    }
+}
