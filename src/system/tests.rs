@@ -1,5 +1,5 @@
 use super::{Dreamcast, ENTRY};
-use crate::board::ahead::{ASKED, CARRIED, HELD, LOCKSTEP, PASSED};
+use crate::board::ahead::{ANSWERED, ASKED, CARRIED, HELD, LOCKSTEP, PASSED};
 use crate::gdrom::tests::{Image, packet};
 use crate::sh4::Bus;
 
@@ -432,6 +432,40 @@ fn waiting_goes_on_while_the_drive_fills_memory() {
 }
 
 #[test]
+fn asking_the_disc_server_about_nothing_does_not_wait_for_the_devices() {
+    const VECTOR: u32 = 0x8c00_1006;
+    // MOV #0,R4; MOV R9,R5; MOV #0,R6; JSR @R13; MOV #1,R7; ADD R0,R8;
+    // ADD #1,R8; MOV.L R8,@R10; BRA back; ADD #4,R10
+    let code = [
+        0xe400u16, 0x6593, 0xe600, 0x4d0b, 0xe701, 0x380c, 0x7801, 0x2a82, 0xaff6, 0x7a04,
+    ];
+    let image = Image::new();
+    // The answer goes to RAM, to no longword, to VRAM and to a register.
+    for (to, ahead) in [
+        (RAM, true),
+        (RAM + 2, false),
+        (0xa500_0000, false),
+        (0xa05f_6920, false),
+    ] {
+        let mut machine = Dreamcast::power_on(image.gdi(), [0; 32]);
+        for (addr, word) in (ENTRY..).step_by(2).zip(code) {
+            machine.board.write16(addr, word).unwrap();
+        }
+        machine.board.write16(VECTOR, 0x085b).unwrap();
+        let cpu = &mut machine.cpu;
+        cpu.pc = ENTRY;
+        cpu.set_general([(8, 0), (9, to), (10, LOG), (13, VECTOR), (15, STACK)]);
+        ANSWERED.set(0);
+        compare_machine("server", machine, false);
+        let answered = ANSWERED.get();
+        assert!(
+            cfg!(feature = "profile") || (answered > 1_000) == ahead,
+            "{to:x}: {answered}"
+        );
+    }
+}
+
+#[test]
 fn waiting_for_the_disc_with_a_timeout_ends_on_the_same_instruction() {
     const VECTOR: u32 = 0x8c00_1006;
     const COUNT: u32 = 0xffd8_000c;
@@ -474,11 +508,10 @@ fn waiting_for_the_disc_with_a_timeout_ends_on_the_same_instruction() {
         }
         CARRIED.set(0);
         compare_machine("disc", machine, false);
+        // 736,779 of 2,041,968 cycles in the shorter case. Every other wait
+        // here is about to end, so looking fails and pauses often.
         let carried = CARRIED.get();
-        assert!(
-            cfg!(feature = "profile") || carried > 1_500_000,
-            "{carried}"
-        );
+        assert!(cfg!(feature = "profile") || carried > 700_000, "{carried}");
     }
 }
 

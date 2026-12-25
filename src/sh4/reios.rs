@@ -26,7 +26,7 @@ pub(crate) struct Reios {
 const RAM: u32 = 0x8c00_0000;
 const BASE: u32 = 45150;
 const ERROR: u32 = u32::MAX;
-const OPCODE: u16 = 0x085b;
+pub(crate) const OPCODE: u16 = 0x085b;
 
 crate::snapshot::record!(Reios {boot_sectors,gd}
  check |b| b.boot_sectors<=0xff0000/2048 => crate::snapshot::invalid("boot sector count"));
@@ -34,7 +34,12 @@ crate::snapshot::record!(Reios {boot_sectors,gd}
 impl Reios {
     /// The answer to a call that changes nothing here, if this is one.
     pub(crate) fn answer(&self, cpu: &Cpu) -> Option<Answer> {
-        match cpu.pc.wrapping_sub(2) & 0x1fff_ffff {
+        self.answer_at(cpu.pc.wrapping_sub(2), cpu)
+    }
+
+    /// The same for a call that has not been fetched yet.
+    pub(crate) fn answer_at(&self, call: u32, cpu: &Cpu) -> Option<Answer> {
+        match call & 0x1fff_ffff {
             0x0c00_1006 | 0x0c00_10f0 => self.gd.answer(cpu),
             _ => None,
         }

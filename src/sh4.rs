@@ -214,6 +214,13 @@ impl Cpu {
         open.then_some(event)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_general(&mut self, values: impl IntoIterator<Item = (usize, u32)>) {
+        for (i, value) in values {
+            self.r[i] = value;
+        }
+    }
+
     pub(crate) fn poll_interrupt(&mut self, bus: &mut impl Bus) {
         if let Some(event) = self.accepted(bus) {
             bus.event(0x28, event);
