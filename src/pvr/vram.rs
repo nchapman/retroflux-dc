@@ -25,9 +25,25 @@ impl Pages {
 
     /// Add every page of the `len` bytes from `start`.
     pub fn cover(&mut self, start: usize, len: usize) {
-        for page in start / PAGE..(start + len).div_ceil(PAGE) {
-            self.insert(page);
+        for (word, bits) in Self::words(start, len) {
+            self.0[word] |= bits;
         }
+    }
+
+    /// The pages of the `len` bytes from `start`, as words of the set and the
+    /// bits in each. Going page by page is too slow for scenes of sprites that
+    /// each change to another large texture.
+    #[inline(always)]
+    fn words(start: usize, len: usize) -> impl Iterator<Item = (usize, u64)> {
+        let mut page = start / PAGE;
+        let end = (start + len).div_ceil(PAGE);
+        std::iter::from_fn(move || {
+            let count = (64 - page % 64).min(end.checked_sub(page).filter(|&n| n > 0)?);
+            let bits = u64::MAX >> (64 - count) << (page % 64);
+            let word = page / 64 % (PAGES / 64);
+            page += count;
+            Some((word, bits))
+        })
     }
 
     #[inline(always)]
@@ -49,7 +65,7 @@ impl Pages {
 
     /// Whether any page of the `len` bytes from `start` is in the set.
     pub fn touch(&self, start: usize, len: usize) -> bool {
-        (start / PAGE..(start + len).div_ceil(PAGE)).any(|page| self.contains(page % PAGES))
+        Self::words(start, len).any(|(word, bits)| self.0[word] & bits != 0)
     }
 
     fn merge(&mut self, other: &Self) {
@@ -265,6 +281,33 @@ mod tests {
         let mut runs = Vec::new();
         mirror.refresh(&Pages::ALL, |at, bytes| runs.push((at, bytes.len())));
         runs
+    }
+
+    #[test]
+    fn a_range_covers_and_touches_each_page_that_it_reaches() {
+        let edges = [0, 1, 62, 63, 64, 65, 127, 128, 200, PAGES - 1];
+        for first in edges {
+            for count in [0, 1, 2, 63, 64, 65, 130, PAGES - 1, PAGES, PAGES + 3] {
+                for (before, after) in [(0, 0), (1, 0), (0, 1), (PAGE - 1, PAGE - 1)] {
+                    let start = first * PAGE + before;
+                    let len = (count * PAGE + after).saturating_sub(before);
+                    let range = start / PAGE..(start + len).div_ceil(PAGE);
+                    let mut expected = Pages::default();
+                    range.clone().for_each(|page| expected.insert(page));
+                    let mut pages = Pages::default();
+                    pages.cover(start, len);
+                    assert_eq!(pages.0, expected.0, "{start:x} {len:x}");
+                    let ends = [range.start, range.end].map(|end| end + PAGES);
+                    let near = ends.into_iter().flat_map(|end| end - 2..end + 2);
+                    for page in near.map(|page| page % PAGES).chain(edges) {
+                        let mut one = Pages::default();
+                        one.insert(page);
+                        let touches = one.touch(start, len);
+                        assert_eq!(touches, expected.contains(page), "{start:x} {len:x}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
