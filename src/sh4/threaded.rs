@@ -42,6 +42,7 @@ const NO_CHAIN: i32 = 1 << 24;
 
 const PR: u32 = 1 << 19;
 const SZ: u32 = 1 << 20;
+const DN: u32 = 1 << 18;
 const FPSCR_KEY_MASK: u32 = PR | SZ | 3;
 
 type Arena = [Op; ARENA_CAP];
@@ -3834,6 +3835,12 @@ fn ordinary(v: f32) -> bool {
     v.abs() >= PLAIN || v == 0.
 }
 
+/// A result rounded to nearest, if it needs nothing more.
+#[inline(always)]
+fn nearest(v: f32) -> Option<f32> {
+    ordinary(v).then_some(v)
+}
+
 /// Whether neither factor can be a denormal number that matters. One would
 /// need the other to be at least 2^25 for an ordinary product but zero, and
 /// zero is right with or without it.
@@ -3876,27 +3883,31 @@ const BELOW_SINGLE: u64 = (1 << 29) - 1;
 /// Round toward zero what was computed in double precision, where `v` is the
 /// nearest double to the exact result. Dropping the extra bits is right
 /// unless there were none and `v` is itself rounded, perhaps up. That and
-/// results at the limits of single precision give NaN, for the slow path.
+/// what single precision cannot hold as a normal number or zero is left to
+/// the slow path.
 #[inline(always)]
-fn chop(v: f64, exact: impl FnOnce() -> bool) -> f32 {
+fn chop(v: f64, exact: impl FnOnce() -> bool) -> Option<f32> {
+    // The exponents of normal singles, as doubles have them.
+    const LOWEST: u32 = 1023 - 126;
+    const COUNT: u32 = 254;
     let bits = v.to_bits();
-    let r = f64::from_bits(bits & !BELOW_SINGLE) as f32;
-    let settled = (r.abs() > f32::MIN_POSITIVE && r.abs() <= f32::MAX) || v == 0.;
-    if settled && (bits & BELOW_SINGLE != 0 || exact()) {
-        r
+    let normal = ((bits >> 52) as u32 & 0x7ff).wrapping_sub(LOWEST) < COUNT;
+    let fits = if bits & BELOW_SINGLE != 0 {
+        normal
     } else {
-        f32::NAN
-    }
+        (normal || v == 0.) && exact()
+    };
+    fits.then_some(f64::from_bits(bits & !BELOW_SINGLE) as f32)
 }
 
 #[inline(always)]
-fn chopped_sum(a: f64, b: f64) -> f32 {
+fn chopped_sum(a: f64, b: f64) -> Option<f32> {
     let sum = a + b;
     chop(sum, || sum - a == b && sum - b == a)
 }
 
 #[inline(always)]
-fn root_chopped(a: f32) -> f32 {
+fn root_chopped(a: f32) -> Option<f32> {
     let a = f64::from(a);
     let root = a.sqrt();
     // One as short as a single squares exactly, if it is the root.
@@ -3917,10 +3928,10 @@ macro_rules! arithmetic {
             let n = unpack_rn(d);
             let $a = f32::from_bits(cpu.fr[n]);
             let $b = f32::from_bits(cpu.fr[unpack_rm(d)]);
-            let result: f32 = $result;
-            if !$plain || !ordinary(result) {
+            let result: Option<f32> = $result;
+            let Some(result) = result.filter(|_| $plain) else {
                 return slow_fpu(cpu, board, arena, ip, cycles, d);
-            }
+            };
             cpu.fr[n] = result.to_bits();
             N::go(cpu, board, arena, ip, cycles)
         }
@@ -3929,10 +3940,10 @@ macro_rules! arithmetic {
 
 arithmetic! {
     // A denormal term leaves a sum that is ordinary as it was.
-    op_fadd |a, b| a + b, if true;
-    op_fsub |a, b| a - b, if true;
-    op_fmul |a, b| a * b, if moderate(a, b) || !(denormal(a) || denormal(b));
-    op_fdiv |a, b| a / b, if !(denormal(a) || denormal(b));
+    op_fadd |a, b| nearest(a + b), if true;
+    op_fsub |a, b| nearest(a - b), if true;
+    op_fmul |a, b| nearest(a * b), if moderate(a, b) || !(denormal(a) || denormal(b));
+    op_fdiv |a, b| nearest(a / b), if !(denormal(a) || denormal(b));
     op_fadd_chop |a, b| chopped_sum(f64::from(a), f64::from(b)),
         if !(denormal(a) || denormal(b));
     op_fsub_chop |a, b| chopped_sum(f64::from(a), -f64::from(b)),
@@ -3962,10 +3973,11 @@ macro_rules! multiply_add {
             let $a = f32::from_bits(cpu.fr[0]);
             let $b = f32::from_bits(cpu.fr[unpack_rm(d)]);
             let $c = f32::from_bits(cpu.fr[n]);
-            let result: f32 = $result;
-            if denormal($a) || denormal($b) || denormal($c) || !ordinary(result) {
+            let result: Option<f32> = $result;
+            let plain = !(denormal($a) || denormal($b) || denormal($c));
+            let Some(result) = result.filter(|_| plain) else {
                 return slow_fpu(cpu, board, arena, ip, cycles, d);
-            }
+            };
             cpu.fr[n] = result.to_bits();
             N::go(cpu, board, arena, ip, cycles)
         }
@@ -3973,7 +3985,7 @@ macro_rules! multiply_add {
 }
 
 multiply_add! {
-    op_fmac |a, b, c| a.mul_add(b, c);
+    op_fmac |a, b, c| nearest(a.mul_add(b, c));
     op_fmac_chop |a, b, c| chopped_sum(f64::from(a) * f64::from(b), f64::from(c));
 }
 
@@ -4017,10 +4029,10 @@ macro_rules! roots {
         ) -> i32 {
             let n = unpack_rn(d);
             let $a = f32::from_bits(cpu.fr[n]);
-            let result: f32 = $result;
-            if denormal($a) || !ordinary(result) {
+            let result: Option<f32> = $result;
+            let Some(result) = result.filter(|_| !denormal($a)) else {
                 return slow_fpu(cpu, board, arena, ip, cycles, d);
-            }
+            };
             cpu.fr[n] = result.to_bits();
             N::go(cpu, board, arena, ip, cycles)
         }
@@ -4028,10 +4040,10 @@ macro_rules! roots {
 }
 
 roots! {
-    op_fsqrt |a| a.sqrt();
-    op_fsrra |a| 1. / a.sqrt();
+    op_fsqrt |a| nearest(a.sqrt());
+    op_fsrra |a| nearest(1. / a.sqrt());
     op_fsqrt_chop |a| root_chopped(a);
-    op_fsrra_chop |a| chop(1. / f64::from(root_chopped(a)), || true);
+    op_fsrra_chop |a| root_chopped(a).and_then(|root| chop(1. / f64::from(root), || true));
 }
 
 #[inline(always)]
@@ -4056,7 +4068,9 @@ fn op_float_chop<N: Follow>(
     cycles: i32,
     d: u64,
 ) -> i32 {
-    cpu.fr[unpack_rn(d)] = chop(f64::from(cpu.fpul as i32), || true).to_bits();
+    // Every integer is exact in double precision and in range.
+    let v = f64::from(cpu.fpul as i32).to_bits() & !BELOW_SINGLE;
+    cpu.fr[unpack_rn(d)] = (f64::from_bits(v) as f32).to_bits();
     N::go(cpu, board, arena, ip, cycles)
 }
 
@@ -4126,60 +4140,6 @@ fn vector(bank: &[u32; 16], index: usize) -> Vector {
     bank.as_chunks().0[index & 3]
 }
 
-#[inline(always)]
-fn op_fipr<N: Follow>(
-    cpu: &mut Cpu,
-    board: &mut Board,
-    arena: &Arena,
-    ip: usize,
-    cycles: i32,
-    d: u64,
-) -> i32 {
-    let n = unpack_rn(d) >> 2;
-    let a = vector(&cpu.fr, n);
-    let b = vector(&cpu.fr, unpack_rn(d));
-    let mut sum = product(a[0], b[0]);
-    for i in 1..4 {
-        sum = add_product(sum, a[i], b[i]);
-    }
-    let sum = sum as f32;
-    if lowest_key([a, b]) < ABOVE_DENORMAL || !ordinary(sum) {
-        return slow_fpu(cpu, board, arena, ip, cycles, d);
-    }
-    cpu.fr[4 * n + 3] = sum.to_bits();
-    N::go(cpu, board, arena, ip, cycles)
-}
-
-#[inline(always)]
-fn op_ftrv<N: Follow>(
-    cpu: &mut Cpu,
-    board: &mut Board,
-    arena: &Arena,
-    ip: usize,
-    cycles: i32,
-    d: u64,
-) -> i32 {
-    let n = unpack_rn(d) >> 2;
-    let [x, y, z, w] = *cpu.xf.as_chunks::<4>().0 else {
-        unreachable!("sixteen registers make four vectors")
-    };
-    let by = vector(&cpu.fr, n);
-    let mut sums: [f64; 4] = std::array::from_fn(|lane| product(x[lane], by[0]));
-    for (column, by) in [(y, by[1]), (z, by[2]), (w, by[3])] {
-        for (sum, v) in sums.iter_mut().zip(column) {
-            *sum = add_product(*sum, v, by);
-        }
-    }
-    let result = sums.map(|sum| sum as f32);
-    let ordinary = result.map(|v| u32::from(v.abs() >= PLAIN) | u32::from(v == 0.));
-    let ordinary = ordinary[0] & ordinary[1] & ordinary[2] & ordinary[3];
-    if lowest_key([x, y, z, w, by]) < ABOVE_DENORMAL || ordinary == 0 {
-        return slow_fpu(cpu, board, arena, ip, cycles, d);
-    }
-    cpu.fr.as_chunks_mut().0[n & 3] = result.map(f32::to_bits);
-    N::go(cpu, board, arena, ip, cycles)
-}
-
 /// `a + b` rounded toward zero, for finite sums of products of singles,
 /// which are far from the limits of double precision.
 #[inline(always)]
@@ -4205,57 +4165,141 @@ fn ordinary_chopped(v: f32) -> bool {
     v.is_finite() & ((v.abs() >= f32::MIN_POSITIVE) | (v == 0.))
 }
 
+/// Whether no lane of a result needs anything more. Without branches, for SIMD.
 #[inline(always)]
-fn op_fipr_chop<N: Follow>(
-    cpu: &mut Cpu,
-    board: &mut Board,
-    arena: &Arena,
-    ip: usize,
-    cycles: i32,
-    d: u64,
-) -> i32 {
-    let n = unpack_rn(d) >> 2;
-    let a = vector(&cpu.fr, n);
-    let b = vector(&cpu.fr, unpack_rn(d));
-    let mut sum = product(a[0], b[0]);
-    for i in 1..4 {
-        sum = add_chopped(sum, product(a[i], b[i]));
-    }
-    let sum = narrow_chopped(sum);
-    if lowest_key([a, b]) < ABOVE_DENORMAL || !ordinary_chopped(sum) {
-        return slow_fpu(cpu, board, arena, ip, cycles, d);
-    }
-    cpu.fr[4 * n + 3] = sum.to_bits();
-    N::go(cpu, board, arena, ip, cycles)
+fn all_ordinary<const CHOP: bool>(result: [f32; 4]) -> bool {
+    let [a, b, c, d] = result.map(|v| {
+        if CHOP {
+            ordinary_chopped(v)
+        } else {
+            (v.abs() >= PLAIN) | (v == 0.)
+        }
+    });
+    a & b & c & d
 }
 
+/// The inner product of two vectors, unless `Cpu::fpu` has to find it.
 #[inline(always)]
-fn op_ftrv_chop<N: Follow>(
-    cpu: &mut Cpu,
-    board: &mut Board,
-    arena: &Arena,
-    ip: usize,
-    cycles: i32,
-    d: u64,
-) -> i32 {
-    let n = unpack_rn(d) >> 2;
+fn inner_product<const CHOP: bool>([a, b]: [Vector; 2]) -> Option<u32> {
+    let mut sum = product(a[0], b[0]);
+    for i in 1..4 {
+        sum = if CHOP {
+            add_chopped(sum, product(a[i], b[i]))
+        } else {
+            add_product(sum, a[i], b[i])
+        };
+    }
+    let (sum, plain) = if CHOP {
+        let sum = narrow_chopped(sum);
+        (sum, ordinary_chopped(sum))
+    } else {
+        (sum as f32, ordinary(sum as f32))
+    };
+    plain.then_some(sum.to_bits())
+}
+
+/// A vector transformed by a matrix of four columns, unless `Cpu::fpu` has to
+/// do it.
+#[inline(always)]
+fn transform<const CHOP: bool>([x, y, z, w, by]: [Vector; 5]) -> Option<Vector> {
+    let mut sums: [f64; 4] = std::array::from_fn(|lane| product(x[lane], by[0]));
+    for (column, by) in [(y, by[1]), (z, by[2]), (w, by[3])] {
+        if CHOP {
+            let terms: [f64; 4] = std::array::from_fn(|lane| product(column[lane], by));
+            sums = std::array::from_fn(|lane| add_chopped(sums[lane], terms[lane]));
+        } else {
+            for (sum, v) in sums.iter_mut().zip(column) {
+                *sum = add_product(*sum, v, by);
+            }
+        }
+    }
+    let result = if CHOP {
+        sums.map(narrow_chopped)
+    } else {
+        sums.map(|sum| sum as f32)
+    };
+    all_ordinary::<CHOP>(result).then_some(result.map(f32::to_bits))
+}
+
+/// Vectors with their denormal numbers replaced by zeros, if that is what the
+/// FPU does with them. Games leave small integers in lanes they do not use.
+#[inline(always)]
+fn flushed<const N: usize>(cpu: &Cpu, vectors: [Vector; N]) -> Option<[Vector; N]> {
+    let flush = |bits: u32| {
+        if denormal_key(bits) < ABOVE_DENORMAL {
+            bits & 1 << 31
+        } else {
+            bits
+        }
+    };
+    (cpu.fpscr & DN != 0).then(|| vectors.map(|v| v.map(flush)))
+}
+
+macro_rules! vector_operations {
+    ($($op:ident |$cpu:ident, $d:ident| $inputs:expr, $function:expr, $to:expr;)*) => {$(
+        #[inline(always)]
+        fn $op<N: Follow>(
+            $cpu: &mut Cpu,
+            board: &mut Board,
+            arena: &Arena,
+            ip: usize,
+            cycles: i32,
+            $d: u64,
+        ) -> i32 {
+            // This goes on by itself. If it returned here, the usual case
+            // would have to save registers for the call.
+            #[inline(never)]
+            fn with_denormals(
+                $cpu: &mut Cpu,
+                board: &mut Board,
+                arena: &Arena,
+                ip: usize,
+                cycles: i32,
+                $d: u64,
+            ) -> i32 {
+                let Some(result) = flushed($cpu, $inputs).and_then($function) else {
+                    return slow_fpu($cpu, board, arena, ip, cycles, $d);
+                };
+                *$to = result;
+                Dispatch::go($cpu, board, arena, ip, cycles)
+            }
+            let inputs = $inputs;
+            if lowest_key(inputs) < ABOVE_DENORMAL {
+                return with_denormals($cpu, board, arena, ip, cycles, $d);
+            }
+            let Some(result) = $function(inputs) else {
+                return slow_fpu($cpu, board, arena, ip, cycles, $d);
+            };
+            *$to = result;
+            N::go($cpu, board, arena, ip, cycles)
+        }
+    )*};
+}
+
+/// The operands of FIPR, the one that takes the result first.
+#[inline(always)]
+fn two_vectors(cpu: &Cpu, d: u64) -> [Vector; 2] {
+    [unpack_rn(d) >> 2, unpack_rn(d)].map(|index| vector(&cpu.fr, index))
+}
+
+/// The columns of the matrix for FTRV, then the vector.
+#[inline(always)]
+fn matrix_and_vector(cpu: &Cpu, d: u64) -> [Vector; 5] {
     let [x, y, z, w] = *cpu.xf.as_chunks::<4>().0 else {
         unreachable!("sixteen registers make four vectors")
     };
-    let by = vector(&cpu.fr, n);
-    let mut sums: [f64; 4] = std::array::from_fn(|lane| product(x[lane], by[0]));
-    for (column, by) in [(y, by[1]), (z, by[2]), (w, by[3])] {
-        let terms: [f64; 4] = std::array::from_fn(|lane| product(column[lane], by));
-        sums = std::array::from_fn(|lane| add_chopped(sums[lane], terms[lane]));
-    }
-    let result = sums.map(narrow_chopped);
-    let ordinary = result.map(|v| u32::from(ordinary_chopped(v)));
-    let ordinary = ordinary[0] & ordinary[1] & ordinary[2] & ordinary[3];
-    if lowest_key([x, y, z, w, by]) < ABOVE_DENORMAL || ordinary == 0 {
-        return slow_fpu(cpu, board, arena, ip, cycles, d);
-    }
-    cpu.fr.as_chunks_mut().0[n & 3] = result.map(f32::to_bits);
-    N::go(cpu, board, arena, ip, cycles)
+    [x, y, z, w, vector(&cpu.fr, unpack_rn(d) >> 2)]
+}
+
+vector_operations! {
+    op_fipr |cpu, d| two_vectors(cpu, d), inner_product::<false>,
+        &mut cpu.fr[unpack_rn(d) | 3];
+    op_fipr_chop |cpu, d| two_vectors(cpu, d), inner_product::<true>,
+        &mut cpu.fr[unpack_rn(d) | 3];
+    op_ftrv |cpu, d| matrix_and_vector(cpu, d), transform::<false>,
+        &mut cpu.fr.as_chunks_mut().0[unpack_rn(d) >> 2];
+    op_ftrv_chop |cpu, d| matrix_and_vector(cpu, d), transform::<true>,
+        &mut cpu.fr.as_chunks_mut().0[unpack_rn(d) >> 2];
 }
 
 // ===== FPU transfers and sign changes (SR.FD=0) =====
