@@ -2,16 +2,14 @@
 //! only for all-digital layouts; a Dreamcast pad also has analog descriptors.
 //! Keep those descriptors and register the four physical ports explicitly.
 //! All machine calls and callback lifetimes follow retroflux-libretro-export
-//! b6e28c7's ABI contract. libretro_symbols! checks the complete signature set.
-use retroflux_libretro_export::{
-    Callback, Export, PixelFormat, State, VideoGeometry, libretro_symbols, sys,
-};
+//! 194efc5's ABI contract. libretro_symbols! checks the complete signature set.
+use retroflux_libretro_export::{Callback, Export, State, VideoGeometry, libretro_symbols, sys};
 use std::{
     cell::RefCell,
     ffi::{c_char, c_void},
 };
 
-type Core = native_core::ExportCore;
+type Core = native_core::Core;
 thread_local! {
     static STATE: RefCell<State<Core>> = RefCell::default();
     // Some frontends retain the nested descriptions after the callback. The
@@ -22,13 +20,20 @@ thread_local! {
     ] };
 }
 
+extern "C" fn context_reset() {
+    CORE.context_reset();
+}
+extern "C" fn context_destroy() {
+    CORE.context_destroy();
+}
+
 #[allow(
     unsafe_code,
     reason = "libretro ABI requires a trusted host callback and state contract"
 )]
 // SAFETY: STATE belongs exclusively to this one export. FB_R_SIZE can
 // describe 1024 longwords by 1024 interlaced line pairs.
-static CORE: Export<Core> = unsafe { Export::new(&STATE, PixelFormat::Xrgb8888) }
+static CORE: Export<Core> = unsafe { Export::new(&STATE, None, context_reset, context_destroy) }
     .with_geometry(VideoGeometry::bounded(2048, 2048));
 
 #[allow(

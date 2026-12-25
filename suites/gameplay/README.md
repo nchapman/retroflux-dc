@@ -1,7 +1,7 @@
 # Record one Dreamcast pilot
 
 The [NTSC preset](presets/ntsc.json) is a proposal, not a recording.
-The [Linux probe](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/clean-room.md#linux-hardware-playback)
+The [Linux probe](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/clean-room.md#linux-hardware-playback)
 reached the VMU screen, not gameplay. It did not test these exact options.
 
 ## macOS handoff
@@ -188,6 +188,6 @@ mise run lab -- suite run "$trial/lock.json" --reference "$CORE" \
 
 Hand off the trial identity, exact revisions, digests, event step, channel
 results and replay command. Stop here. For later promotion, follow the
-[project guide](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/projects.md#prepare-a-new-trial)
+[project guide](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/projects.md#prepare-a-new-trial)
 to promote it separately. Self-replay is not candidate parity. Keep private
 inputs, binaries, credentials, saves and trial files out of Git.

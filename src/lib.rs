@@ -22,4 +22,4 @@ pub mod timeline;
 #[cfg(not(feature = "timeline"))]
 mod timeline;
 
-pub use frontend::{Core, ExportCore, REVERSE};
+pub use frontend::{Core, REVERSE};

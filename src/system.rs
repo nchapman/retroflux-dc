@@ -84,10 +84,22 @@ impl Dreamcast {
         {
             return Err(std::io::Error::other("expected a CHD"));
         }
-        let drive = crate::gdrom::Drive::open(path)?;
-        Self::mounted_chd(drive)
+        let mut dc = Self::mounted_chd(crate::gdrom::Drive::open(path)?)?;
+        dc.open_gpu().map_err(std::io::Error::other)?;
+        Ok(dc)
     }
 
+    /// Draw on a device of ours, and find out now whether there is one.
+    pub(crate) fn open_gpu(&mut self) -> Result<(), String> {
+        self.board.pvr.open_gpu()
+    }
+
+    /// Draw on a device that someone else has.
+    pub(crate) fn set_gpu(&mut self, gpu: crate::pvr::Gpu) {
+        self.board.pvr.set_gpu(gpu);
+    }
+
+    /// The caller chooses where to draw before running it.
     pub(crate) fn from_chd_file(file: std::fs::File) -> std::io::Result<Self> {
         Self::mounted_chd(crate::gdrom::Drive::from_chd_file(file)?)
     }
@@ -105,9 +117,7 @@ impl Dreamcast {
         let id = drive
             .chd_id()
             .ok_or_else(|| std::io::Error::other("missing CHD identity"))?;
-        let mut dc = Self::power_on(drive, id);
-        dc.board.pvr.open_gpu().map_err(std::io::Error::other)?;
-        Ok(dc)
+        Ok(Self::power_on(drive, id))
     }
 
     fn power_on(drive: crate::gdrom::Drive, content_id: [u8; 32]) -> Self {
@@ -201,6 +211,17 @@ impl Dreamcast {
     pub fn displayed_frame(&self) -> Option<(usize, usize, &[u32], f64)> {
         let image = self.board.pvr.image()?;
         Some((image.width, image.height, &image.pixels, image.rate))
+    }
+
+    /// The same image, for someone to show without copying it.
+    pub(crate) fn picture(&self) -> Option<(retroflux_dc_vulkan::Picture, f64)> {
+        let image = self.board.pvr.image()?;
+        let picture = retroflux_dc_vulkan::Picture {
+            width: image.width as u32,
+            height: image.height as u32,
+            pixels: std::sync::Arc::clone(&image.pixels),
+        };
+        Some((picture, image.rate))
     }
 
     fn run_budget(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
@@ -441,7 +462,7 @@ impl Dreamcast {
     /// Resolve current display registers and guest VRAM into width, height and pixels.
     pub fn scanout(&self) -> (usize, usize, Vec<u32>) {
         let frame = self.board.scanout();
-        (frame.width, frame.height, frame.pixels)
+        (frame.width, frame.height, frame.pixels.to_vec())
     }
 
     /// Consume completed AICA samples in guest order, left then right.

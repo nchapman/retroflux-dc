@@ -6,7 +6,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub(super) const SIZE: usize = 8 << 20;
+const SIZE: usize = 8 << 20;
+const _: () = assert!(SIZE == retroflux_dc_vulkan::RAM);
 const PAGE: usize = 4096;
 const PAGES: usize = SIZE / PAGE;
 
@@ -198,7 +199,8 @@ pub(super) struct Mirror {
     pairing: u64,
     bytes: Vec<u8>,
     stale: Pages,
-    pub gpu: Option<super::gpu::Memory>,
+    /// Matches that of the renderer that has all but the stale pages.
+    renderer: u64,
 }
 
 impl Deref for Mirror {
@@ -226,14 +228,22 @@ impl Mirror {
         vram.dirty = Pages::NONE;
     }
 
-    /// The GPU lost its copy, or never had one.
-    pub fn forget(&mut self) {
-        self.stale = Pages::ALL;
+    /// Pair up with the renderer that has this number. Returns false if its
+    /// copy on the GPU was of something else, or never was.
+    pub fn claim(&mut self, renderer: &mut u64) -> bool {
+        let paired = self.renderer == *renderer && *renderer != 0;
+        if !paired {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            *renderer = NEXT.fetch_add(1, Ordering::Relaxed);
+            self.renderer = *renderer;
+            self.stale = Pages::ALL;
+        }
+        paired
     }
 
     /// Hand the stale pages among those `read` to `upload`. Returns every
     /// stale page that went, whether read or along with others.
-    pub fn refresh(&mut self, read: &Pages, mut upload: impl FnMut(u64, &[u8])) -> Pages {
+    pub fn refresh(&mut self, read: &Pages, mut upload: impl FnMut(usize, &[u8])) -> Pages {
         let before = self.stale.clone();
         let wanted = Pages(std::array::from_fn(|i| self.stale.0[i] & read.0[i]));
         // An upload costs about as much to start as 64 KiB does to copy.
@@ -241,7 +251,7 @@ impl Mirror {
             for page in run.start / PAGE..run.end / PAGE {
                 self.stale.remove(page);
             }
-            upload(run.start as u64, &self.bytes[run]);
+            upload(run.start, &self.bytes[run]);
         }
         Pages(std::array::from_fn(|i| before.0[i] & !self.stale.0[i]))
     }
@@ -251,7 +261,7 @@ impl Mirror {
 mod tests {
     use super::*;
 
-    fn uploads(mirror: &mut Mirror) -> Vec<(u64, usize)> {
+    fn uploads(mirror: &mut Mirror) -> Vec<(usize, usize)> {
         let mut runs = Vec::new();
         mirror.refresh(&Pages::ALL, |at, bytes| runs.push((at, bytes.len())));
         runs
@@ -270,10 +280,7 @@ mod tests {
         vram.written(SIZE - 1, 2)[0] = 7;
         mirror.update(&mut vram);
         assert!(mirror[..] == vram[..]);
-        assert_eq!(
-            uploads(&mut mirror),
-            [(0, 9 * PAGE), ((SIZE - PAGE) as u64, PAGE)]
-        );
+        assert_eq!(uploads(&mut mirror), [(0, 9 * PAGE), (SIZE - PAGE, PAGE)]);
         mirror.update(&mut vram);
         assert_eq!(uploads(&mut mirror), []);
 
@@ -284,7 +291,7 @@ mod tests {
         mirror.update(&mut vram);
         assert_eq!(
             uploads(&mut mirror),
-            [100, 200].map(|page| ((page * PAGE) as u64, PAGE))
+            [100, 200].map(|page| (page * PAGE, PAGE))
         );
 
         // Pages that nothing reads yet stay stale until something does.
@@ -294,10 +301,10 @@ mod tests {
         read.cover(301 * PAGE + 1, PAGE);
         let mut runs = Vec::new();
         mirror.refresh(&read, |at, bytes| runs.push((at, bytes.len())));
-        assert_eq!(runs, [((301 * PAGE) as u64, 2 * PAGE)]);
+        assert_eq!(runs, [(301 * PAGE, 2 * PAGE)]);
         assert_eq!(
             uploads(&mut mirror),
-            [((300 * PAGE) as u64, 8 * PAGE)],
+            [(300 * PAGE, 8 * PAGE)],
             "small gaps go along"
         );
     }
@@ -318,6 +325,27 @@ mod tests {
         assert!(catch_unwind(AssertUnwindSafe(|| vram.written(0, 4)[0] = 1)).is_err());
         vram.set_awaited(None);
         assert_eq!(vram[0x210], 1);
+    }
+
+    #[test]
+    fn a_renderer_starts_over_with_memory_it_did_not_draw_from_last() {
+        let mut vram = Vram::default();
+        let (mut a, mut b) = (Mirror::default(), Mirror::default());
+        a.update(&mut vram);
+        b.update(&mut vram.clone());
+        let (mut one, mut two) = (0, 0);
+        let all = [(0, SIZE)];
+        assert!(!a.claim(&mut one));
+        assert_eq!(uploads(&mut a), all);
+        assert!(a.claim(&mut one));
+        assert_eq!(uploads(&mut a), []);
+        // Another machine drew in between, on this renderer or for it.
+        assert!(!b.claim(&mut one));
+        assert!(!a.claim(&mut one));
+        assert_eq!(uploads(&mut a), all);
+        assert!(!a.claim(&mut two));
+        assert!(!a.claim(&mut one));
+        assert_eq!(uploads(&mut a), all);
     }
 
     #[test]

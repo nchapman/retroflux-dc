@@ -3,19 +3,14 @@
 use super::{
     Pvr, Scanout, Surface, Vram,
     framebuffer::PackedCommit,
-    gpu::{Gpu, PATIENT},
+    gpu::Gpu,
     ta::{Pass, Triangle},
     vram::Mirror,
 };
 use crate::timeline::{Span, span};
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
-    },
+    sync::mpsc::{Receiver, TryRecvError},
     thread,
-    time::Duration,
 };
 
 struct Output {
@@ -25,175 +20,33 @@ struct Output {
     queued: Option<Scanout>,
     mirror: Mirror,
     regs_buf: Box<[u32]>,
-    passes: Arc<Vec<Pass>>,
+    passes: Vec<Pass>,
     #[cfg(feature = "profile")]
     work: crate::profile::Work,
 }
 
-type Job = Box<dyn FnOnce() -> Output + Send>;
-
-enum Message {
-    Draw(Job),
-    /// Keep the GPU from powering down until there is something to draw.
-    Await(Gpu),
-    /// Stop that, and tell when the GPU has nothing left to do.
-    Rest(Sender<()>),
-}
-
-/// An idle GPU can power down within 1.5 ms, and then take 0.3 ms to start.
-const NUDGE: Duration = Duration::from_millis(1);
-
-/// How many fields to keep it awake for after the CPU had to wait for a
+/// How many fields to keep the GPU awake for after the CPU had to wait for a
 /// render. Many games draw only every second or third.
 const PATIENCE: u8 = 4;
-
-/// The GPU while it is kept awake. Dropping this waits until it is idle, and
-/// does not take the lock that another machine may be drawing under.
-struct Awake {
-    gpu: Gpu,
-    device: Option<wgpu::Device>,
-}
-
-impl Awake {
-    fn new(gpu: Gpu) -> Self {
-        let mut awake = Self { gpu, device: None };
-        awake.nudge();
-        awake
-    }
-
-    fn nudge(&mut self) {
-        // The next render reports and recovers from any failure.
-        let nudged = catch_unwind(AssertUnwindSafe(|| pooled(|| self.gpu.nudge())));
-        self.device = nudged.ok().flatten().or(self.device.take());
-    }
-}
-
-impl Drop for Awake {
-    fn drop(&mut self) {
-        if let Some(device) = &self.device {
-            // The next render reports a GPU that is stuck.
-            let wait = wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(PATIENT),
-            };
-            let _ = catch_unwind(AssertUnwindSafe(|| pooled(|| device.poll(wait))));
-        }
-    }
-}
-
-/// Metal leaves objects to the caller's autorelease pool, which a thread
-/// without one empties only when it exits. Hosts may not have one either.
-#[cfg(target_vendor = "apple")]
-fn pooled<T>(work: impl FnOnce() -> T) -> T {
-    objc2::rc::autoreleasepool(|_| work())
-}
-#[cfg(not(target_vendor = "apple"))]
-fn pooled<T>(work: impl FnOnce() -> T) -> T {
-    work()
-}
-
-/// A thread that outlives its renders, since starting one takes a noticeable
-/// part of the time that the CPU thread may have to wait.
-struct Worker {
-    jobs: Option<Sender<Message>>,
-    outputs: Receiver<Output>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Worker {
-    fn spawn() -> std::io::Result<Self> {
-        let (jobs, theirs) = channel::<Message>();
-        let (done, outputs) = channel();
-        let thread = thread::Builder::new()
-            .name("dc-render".into())
-            .spawn(move || {
-                let mut awake: Option<Awake> = None;
-                loop {
-                    let message = if awake.is_some() {
-                        theirs.recv_timeout(NUDGE)
-                    } else {
-                        theirs.recv().map_err(RecvTimeoutError::from)
-                    };
-                    match message {
-                        // A panic ends the thread, and `finish` finds out why.
-                        Ok(Message::Draw(job)) => {
-                            // What it was given comes before the render.
-                            if let Some(mut awake) = awake.take() {
-                                awake.device = None;
-                            }
-                            if done.send(pooled(job)).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(Message::Await(gpu)) => {
-                            awake = Some(Awake::new(gpu));
-                        }
-                        Ok(Message::Rest(rested)) => {
-                            awake = None;
-                            let _ = rested.send(());
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if let Some(awake) = &mut awake {
-                                awake.nudge();
-                            }
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })?;
-        Ok(Self {
-            jobs: Some(jobs),
-            outputs,
-            thread: Some(thread),
-        })
-    }
-
-    fn send(&self, message: Message) {
-        // If the thread is gone, so is the answer that anyone waits for.
-        let _ = self
-            .jobs
-            .as_ref()
-            .expect("open until dropped")
-            .send(message);
-    }
-
-    /// Wait until nothing is left on the GPU from keeping it awake.
-    fn rest(&self) {
-        let (rested, rest) = channel();
-        self.send(Message::Rest(rested));
-        let _ = rest.recv();
-    }
-
-    fn join(&mut self) -> thread::Result<()> {
-        self.jobs = None;
-        self.thread.take().map_or(Ok(()), thread::JoinHandle::join)
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        // Also drain on unwind: an export may be unloaded after destruction.
-        let _ = self.join();
-    }
-}
 
 #[derive(Default)]
 enum Render {
     #[default]
     Idle,
-    Running,
-    Done(Box<Output>),
+    Running(Receiver<thread::Result<Output>>),
+    Done(Box<thread::Result<Output>>),
 }
 
 #[derive(Default)]
 pub(super) struct Queue {
+    /// Opened by the first render, unless something chose one before.
+    pub(super) gpu: Option<Gpu>,
     enabled: bool,
-    worker: Option<Worker>,
     active: Render,
     // The CPU thread had to wait for the last render, if this is not zero:
     // for how many more fields that counts.
     waited: u8,
-    // The worker keeps the GPU awake for the next.
+    // The GPU is kept awake for the next.
     awake: bool,
     // Where its picture goes. See `Vram::awaited`.
     target: (u32, u32),
@@ -204,18 +57,24 @@ pub(super) struct Queue {
     triangle_bufs: Vec<Vec<Triangle>>,
 }
 
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Nobody is left to see a picture, nor what a render panicked with.
+        let _ = self.finish();
+        self.rest();
+    }
+}
+
 impl Queue {
-    fn start(&mut self, job: Job) {
-        let worker = self.worker.as_ref().expect("a worker to start on");
-        worker.send(Message::Draw(job));
-        self.awake = false;
-        self.active = Render::Running;
+    pub(super) fn gpu(&mut self) -> &Gpu {
+        self.gpu
+            .get_or_insert_with(|| Gpu::open().unwrap_or_else(|e| panic!("{e}")))
     }
 
     /// Whether `finish` would return without waiting.
     fn is_finished(&mut self) -> bool {
-        if let (Render::Running, Some(worker)) = (&self.active, &self.worker) {
-            match worker.outputs.try_recv() {
+        if let Render::Running(result) = &self.active {
+            match result.try_recv() {
                 Ok(output) => self.active = Render::Done(Box::new(output)),
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => (),
@@ -232,16 +91,21 @@ impl Queue {
         }
         match std::mem::take(&mut self.active) {
             Render::Idle => Ok(None),
-            Render::Done(output) => Ok(Some(*output)),
-            Render::Running => {
-                let worker = self.worker.as_mut().expect("running a render");
-                if let Ok(output) = worker.outputs.recv() {
-                    return Ok(Some(output));
-                }
-                let result = worker.join();
-                self.worker = None;
-                result.map(|()| None)
-            }
+            Render::Done(output) => output.map(Some),
+            Render::Running(result) => match result.recv() {
+                Ok(output) => output.map(Some),
+                Err(_) => Err(Box::new("the render thread is gone")),
+            },
+        }
+    }
+
+    /// Stop keeping the GPU awake, and wait until it is idle.
+    fn rest(&mut self) {
+        if std::mem::take(&mut self.awake)
+            && let Some(gpu) = &self.gpu
+        {
+            let _span = span(Span::WaitGpu);
+            gpu.rest();
         }
     }
 
@@ -267,194 +131,33 @@ impl Queue {
     }
 }
 
-#[test]
-fn failed_render_does_not_leave_an_unrestorable_timer() {
-    let mut p = Pvr::default();
-    p.begin_field();
-    p.break_render();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        p.end_field(&mut Vram::default())
-    }));
-    assert!(result.is_err());
-    assert!(matches!(p.queue.active, Render::Idle));
-    assert!(p.queue.worker.is_none());
-    assert!(!p.queue.enabled);
-    assert_eq!(p.remaining, None);
-}
-
-#[test]
-fn a_render_thread_serves_every_field_and_is_replaced_after_a_panic() {
-    let mut p = Pvr::default();
-    let mut vram = Vram::default();
-    for (addr, value) in [
-        (0x13c, 1),
-        (0x68, 63 << 16),
-        (0x6c, 31 << 16),
-        (0x48, 1),
-        (0x4c, 16),
-        (0x60, 0x10000),
-    ] {
-        p.write(addr, value, &mut vram);
-    }
-    // One picture in each color, then what the guest finds in memory.
-    let mut draw = |p: &mut Pvr, green: bool, end_early: bool| {
-        let mut pass = Pass::default();
-        let mut t = Triangle::default();
-        t.m.isp = 7 << 29;
-        t.m.tsp[0] = 1 << 29;
-        for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (128., 0.), (0., 128.)]) {
-            (v.x, v.y, v.z) = (x, y, 1.);
-            v.attr[0].color = [0., f32::from(u8::from(green)), 0., 1.];
-        }
-        pass.triangles = vec![t];
-        p.begin_field();
-        p.submit(&mut vram, vec![pass]);
-        let thread = p.queue.worker.as_ref().unwrap().thread.as_ref().unwrap();
-        let id = thread.thread().id();
-        if end_early {
-            p.end_field(&mut vram);
-        }
-        p.complete_render(&mut vram);
-        p.end_field(&mut vram);
-        (id, [vram[0x20000], vram[0x20001]])
-    };
-    let first = draw(&mut p, true, false);
-    assert_eq!(first.1, [0xe0, 7]);
-    assert_eq!(draw(&mut p, false, true), (first.0, [0, 0]));
-    assert_eq!(draw(&mut p, true, true), first);
-
-    // Found out when the guest's timer expires rather than by waiting.
-    p.begin_field();
-    p.break_render();
-    let broken = p.queue.worker.as_ref().unwrap().thread.as_ref().unwrap();
-    while !broken.is_finished() {
-        thread::yield_now();
-    }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        p.complete_render(&mut Vram::default());
-    }));
-    assert_eq!(
-        result.unwrap_err().downcast_ref::<&str>(),
-        Some(&"render failed")
-    );
-    p.end_field(&mut Vram::default());
-    let second = draw(&mut p, false, false);
-    assert_eq!(second.1, [0, 0]);
-    assert_ne!(second.0, first.0);
-}
-
-#[test]
-fn a_gpu_kept_awake_is_idle_again_after_the_field() {
-    let mut p = Pvr {
-        gpu: Some(Gpu::private()),
-        ..Pvr::default()
-    };
-    p.queue.worker = Some(Worker::spawn().unwrap());
-    for _ in 0..20 {
-        p.queue.waited = 1;
-        p.begin_field();
-        assert!(p.queue.awake);
-        thread::sleep(NUDGE * 2);
-        p.end_field(&mut Vram::default());
-        assert!(!p.queue.awake);
-        assert!(p.gpu.as_ref().unwrap().is_idle());
-    }
-    // Nor does it outlive a machine dropped during a field.
-    let gpu = p.gpu.clone().unwrap();
-    p.queue.waited = 1;
-    p.begin_field();
-    assert!(p.queue.awake);
-    drop(p);
-    assert!(gpu.is_idle());
-}
-
-#[test]
-fn a_gpu_is_not_kept_awake_for_long_without_renders() {
-    let mut p = Pvr {
-        gpu: Some(Gpu::private()),
-        ..Pvr::default()
-    };
-    p.queue.worker = Some(Worker::spawn().unwrap());
-    p.slow_to_draw();
-    let awake = (0..10).filter(|_| {
-        p.begin_field();
-        let awake = p.queue.awake;
-        p.end_field(&mut Vram::default());
-        awake
-    });
-    assert_eq!(awake.count(), usize::from(PATIENCE));
-}
-
-#[test]
-fn a_gpu_lost_while_it_is_kept_awake_does_not_end_the_worker() {
-    let mut p = Pvr {
-        gpu: Some(Gpu::private()),
-        ..Pvr::default()
-    };
-    p.queue.worker = Some(Worker::spawn().unwrap());
-    p.queue.waited = 2;
-    for _ in 0..2 {
-        p.begin_field();
-        p.gpu.as_ref().unwrap().lose();
-        thread::sleep(NUDGE * 3);
-        p.end_field(&mut Vram::default());
-    }
-    let thread = p.queue.worker.as_ref().unwrap().thread.as_ref().unwrap();
-    assert!(!thread.is_finished());
-}
-
-#[test]
-fn dropping_a_machine_waits_for_its_render() {
-    let (started, rendering) = channel();
-    let (done, rendered) = channel();
-    let mut p = Pvr::default();
-    p.queue.worker = Some(Worker::spawn().unwrap());
-    p.queue.start(Box::new(move || {
-        started.send(()).unwrap();
-        thread::sleep(Duration::from_millis(20));
-        done.send(()).unwrap();
-        panic!("nobody is left to see this")
-    }));
-    rendering.recv().unwrap();
-    drop(p);
-    assert!(rendered.try_recv().is_ok());
-}
-
 #[cfg(test)]
 impl Pvr {
-    /// Have the worker fail as it does when the GPU cannot be recovered.
+    /// Have a render fail as it does when the GPU cannot be recovered.
     pub(crate) fn break_render(&mut self) {
         self.remaining = Some(1_500_000);
-        self.queue.worker = Some(Worker::spawn().unwrap());
-        self.queue.start(Box::new(|| panic!("render failed")));
+        let broken = self.queue.gpu().start(|_| panic!("render failed"));
+        self.queue.active = Render::Running(broken);
     }
 
-    /// Have the CPU wait for a render of nothing.
-    fn slow_to_draw(&mut self) {
-        self.queue.start(Box::new(|| {
-            thread::sleep(Duration::from_millis(20));
-            Output {
-                surface: Surface::default(),
-                packed: None,
-                packed_buf: Vec::new(),
-                queued: None,
-                mirror: Mirror::default(),
-                regs_buf: Box::default(),
-                passes: Arc::default(),
-                #[cfg(feature = "profile")]
-                work: [0; _],
-            }
-        }));
-        self.queue.finish().unwrap();
-    }
-
-    /// Keep the worker busy well past the guest's render time.
+    /// Keep the render thread busy well past the guest's render time.
     pub(crate) fn slow_render(&mut self) {
         let output = self.queue.finish().unwrap().expect("render in flight");
-        self.queue.start(Box::new(|| {
-            thread::sleep(Duration::from_millis(20));
+        self.queue.active = Render::Running(self.queue.gpu().start(|_| {
+            thread::sleep(std::time::Duration::from_millis(20));
             output
         }));
+    }
+
+    pub(super) fn draw_now(&mut self, vram: &mut Vram, passes: &[Pass]) -> Surface {
+        self.start_render(vram, passes.to_vec());
+        self.finish_render();
+        self.queue.packed_commit = None;
+        self.pending.take().expect("a picture")
+    }
+
+    pub(super) fn gpu(&mut self) -> &Gpu {
+        self.queue.gpu()
     }
 }
 
@@ -462,7 +165,9 @@ impl Clone for Queue {
     fn clone(&self) -> Self {
         // The machine is only cloned between public execution calls.
         assert!(matches!(self.active, Render::Idle));
-        Self::default()
+        let mut copy = Self::default();
+        copy.gpu.clone_from(&self.gpu);
+        copy
     }
 }
 
@@ -473,8 +178,8 @@ impl Pvr {
             return;
         }
         self.queue.waited -= 1;
-        if let (Some(worker), Some(gpu)) = (&self.queue.worker, &self.gpu) {
-            worker.send(Message::Await(gpu.clone()));
+        if let Some(gpu) = &self.queue.gpu {
+            gpu.keep_awake();
             self.queue.awake = true;
         }
     }
@@ -483,14 +188,13 @@ impl Pvr {
         self.queue.enabled = false;
         self.land(vram);
         self.finish_render();
-        if std::mem::take(&mut self.queue.awake)
-            && let Some(worker) = &self.queue.worker
-        {
-            let _span = span(Span::WaitGpu);
-            worker.rest();
-        }
+        self.queue.rest();
         // Snapshots can be restored between fields; drop transient pre-packed
         // data so a restored `pending` surface cannot reuse stale words.
+        self.forget_packed();
+    }
+
+    fn forget_packed(&mut self) {
         if let Some(packed) = self.queue.packed_commit.take() {
             self.queue.recycle_packed_buf(packed.into_buf());
         }
@@ -545,25 +249,24 @@ impl Pvr {
 
     pub(super) fn submit(&mut self, vram: &mut Vram, passes: Vec<Pass>) {
         self.pending = None;
-        if let Some(packed) = self.queue.packed_commit.take() {
-            self.queue.recycle_packed_buf(packed.into_buf());
-        }
+        self.forget_packed();
         if passes.is_empty() {
             return;
         }
         // Texture targets leave the previous queued picture untouched.
         let overlap = self.queue.enabled && self.read(0x60) & 0x100_0000 == 0;
-        if overlap && self.queue.worker.is_none() {
-            self.queue.worker = Worker::spawn().ok();
-        }
-        if !overlap || self.queue.worker.is_none() {
+        self.start_render(vram, passes);
+        if !overlap {
             let _span = span(Span::HostDraw);
-            self.pending = Some(self.render_now(vram, &passes));
-            for pass in passes {
-                self.queue.recycle_triangle_buf(pass.triangles);
-            }
-            return;
+            self.finish_render();
         }
+        if !self.queue.enabled {
+            // As at the end of a field.
+            self.forget_packed();
+        }
+    }
+
+    fn start_render(&mut self, vram: &mut Vram, passes: Vec<Pass>) {
         let _span = span(Span::HostLatch);
         // The TA has already assembled the pass list. All remaining renderer
         // inputs (including background, textures and palette) are latched now.
@@ -578,19 +281,18 @@ impl Pvr {
         mirror.update(vram);
         self.queue.target = Surface::footprint(self);
         let packed_buf = self.queue.packed_buf.take().unwrap_or_default();
-        let passes = Arc::new(passes);
-        let submitted = Arc::clone(&passes);
-        let gpu = Some(self.gpu().clone());
-        self.queue.start(Box::new(move || {
+        let rendering = self.queue.gpu().start(move |seat| {
             let _span = span(Span::Render);
             // No display write address: leave the picture queued for the
             // stepping thread to swap against its original display state.
             let mut renderer = Pvr {
                 regs,
-                gpu,
                 ..Pvr::default()
             };
-            let surface = renderer.render(&mut mirror, &submitted);
+            let mut surface = Surface::new(&renderer);
+            seat.draw(&renderer, &mut mirror, &passes, &mut surface);
+            renderer.queue_display(&surface);
+            surface.resolve(&renderer, &mirror);
             let packing = span(Span::RenderPack);
             let (packed, packed_buf) = surface.prepare_commit(packed_buf);
             packing.end();
@@ -601,19 +303,13 @@ impl Pvr {
                 queued: renderer.display.queued,
                 mirror,
                 regs_buf: renderer.regs,
-                passes: submitted,
+                passes,
                 #[cfg(feature = "profile")]
                 work: crate::profile::take_work(),
             }
-        }));
-    }
-
-    pub(super) fn render_now(&mut self, vram: &mut Vram, passes: &[Pass]) -> Surface {
-        let mut mirror = self.queue.mirror.take().unwrap_or_default();
-        mirror.update(vram);
-        let surface = pooled(|| self.render(&mut mirror, passes));
-        self.queue.mirror = Some(mirror);
-        surface
+        });
+        self.queue.awake = false;
+        self.queue.active = Render::Running(rendering);
     }
 
     pub(super) fn finish_render(&mut self) {
@@ -635,15 +331,191 @@ impl Pvr {
             self.queue.mirror = Some(output.mirror);
             self.queue.regs_buf = Some(output.regs_buf);
             self.queue.recycle_packed_buf(output.packed_buf);
-            if let Ok(passes) = Arc::try_unwrap(output.passes) {
-                for pass in passes {
-                    self.queue.recycle_triangle_buf(pass.triangles);
-                }
+            for pass in output.passes {
+                self.queue.recycle_triangle_buf(pass.triangles);
+            }
+            if !output.surface.is_texture() {
+                self.display.queued = output.queued;
+                self.swap_display(self.read(0x50));
             }
             self.pending = Some(output.surface);
             self.queue.packed_commit = output.packed;
-            self.display.queued = output.queued;
-            self.swap_display(self.read(0x50));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::gpu::NUDGE;
+    use super::*;
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc::channel,
+        time::Duration,
+    };
+
+    fn with_gpu() -> Pvr {
+        let mut p = Pvr::default();
+        p.set_gpu(Gpu::spawn().unwrap());
+        p
+    }
+
+    fn thread_of(p: &mut Pvr) -> thread::ThreadId {
+        let id = p.queue.gpu().start(|_| thread::current().id());
+        id.recv().unwrap().unwrap()
+    }
+
+    /// Have the CPU wait for a render of nothing.
+    fn slow_to_draw(p: &mut Pvr) {
+        let mut vram = Vram::default();
+        p.start_render(&mut vram, vec![Pass::default()]);
+        p.slow_render();
+        p.finish_render();
+        p.pending = None;
+        p.queue.packed_commit = None;
+    }
+
+    #[test]
+    fn failed_render_does_not_leave_an_unrestorable_timer() {
+        let mut p = Pvr::default();
+        p.begin_field();
+        p.break_render();
+        let result = catch_unwind(AssertUnwindSafe(|| p.end_field(&mut Vram::default())));
+        assert!(result.is_err());
+        assert!(matches!(p.queue.active, Render::Idle));
+        assert!(!p.queue.enabled);
+        assert_eq!(p.remaining, None);
+    }
+
+    #[test]
+    fn one_thread_serves_every_field_even_after_a_panic() {
+        let mut p = Pvr::default();
+        let mut vram = Vram::default();
+        for (addr, value) in [
+            (0x13c, 1),
+            (0x68, 63 << 16),
+            (0x6c, 31 << 16),
+            (0x48, 1),
+            (0x4c, 16),
+            (0x60, 0x10000),
+        ] {
+            p.write(addr, value, &mut vram);
+        }
+        // One picture in each color, then what the guest finds in memory.
+        let mut draw = |p: &mut Pvr, green: bool, end_early: bool| {
+            let mut pass = Pass::default();
+            let mut t = Triangle::default();
+            t.m.isp = 7 << 29;
+            t.m.tsp[0] = 1 << 29;
+            for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (128., 0.), (0., 128.)]) {
+                (v.x, v.y, v.z) = (x, y, 1.);
+                v.attr[0].color = [0., f32::from(u8::from(green)), 0., 1.];
+            }
+            pass.triangles = vec![t];
+            p.begin_field();
+            p.submit(&mut vram, vec![pass]);
+            assert!(!matches!(p.queue.active, Render::Idle));
+            if end_early {
+                p.end_field(&mut vram);
+            }
+            p.complete_render(&mut vram);
+            p.end_field(&mut vram);
+            [vram[0x20000], vram[0x20001]]
+        };
+        assert_eq!(draw(&mut p, true, false), [0xe0, 7]);
+        let thread = thread_of(&mut p);
+        assert_ne!(thread, thread::current().id());
+        assert_eq!(draw(&mut p, false, true), [0, 0]);
+        assert_eq!(draw(&mut p, true, true), [0xe0, 7]);
+
+        // Found out when the guest's timer expires rather than by waiting.
+        p.begin_field();
+        p.break_render();
+        while !p.queue.is_finished() {
+            thread::yield_now();
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            p.complete_render(&mut Vram::default());
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"render failed")
+        );
+        p.end_field(&mut Vram::default());
+        assert_eq!(draw(&mut p, false, false), [0, 0]);
+        assert_eq!(draw(&mut p, true, false), [0xe0, 7]);
+        assert_eq!(thread_of(&mut p), thread);
+    }
+
+    #[test]
+    fn a_gpu_kept_awake_is_idle_again_after_the_field() {
+        let mut p = with_gpu();
+        for _ in 0..20 {
+            p.queue.waited = 1;
+            p.begin_field();
+            assert!(p.queue.awake);
+            thread::sleep(NUDGE * 2);
+            p.end_field(&mut Vram::default());
+            assert!(!p.queue.awake);
+            assert!(p.queue.gpu().is_idle());
+        }
+        // Nor does it outlive a machine dropped during a field.
+        let gpu = p.queue.gpu().clone();
+        p.queue.waited = 1;
+        p.begin_field();
+        assert!(p.queue.awake);
+        drop(p);
+        assert!(gpu.is_idle());
+    }
+
+    #[test]
+    fn a_gpu_is_not_kept_awake_for_long_without_renders() {
+        let mut p = with_gpu();
+        slow_to_draw(&mut p);
+        let awake = (0..10).filter(|_| {
+            p.begin_field();
+            let awake = p.queue.awake;
+            p.end_field(&mut Vram::default());
+            awake
+        });
+        assert_eq!(awake.count(), usize::from(PATIENCE));
+    }
+
+    #[test]
+    fn a_gpu_lost_while_it_is_kept_awake_does_not_end_the_thread() {
+        let mut p = with_gpu();
+        let thread = thread_of(&mut p);
+        p.queue.waited = 2;
+        for _ in 0..2 {
+            p.begin_field();
+            p.queue.gpu().lose();
+            thread::sleep(NUDGE * 3);
+            p.end_field(&mut Vram::default());
+        }
+        assert_eq!(thread_of(&mut p), thread);
+    }
+
+    #[test]
+    fn a_copy_draws_on_the_same_device() {
+        // Restoring a state replaces a machine by a copy.
+        let mut p = with_gpu();
+        let mut copy = p.clone();
+        assert_eq!(thread_of(&mut copy), thread_of(&mut p));
+    }
+
+    #[test]
+    fn dropping_a_machine_waits_for_its_render() {
+        let (started, rendering) = channel();
+        let (done, rendered) = channel();
+        let mut p = Pvr::default();
+        p.queue.active = Render::Running(p.queue.gpu().start(move |_| {
+            started.send(()).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            done.send(()).unwrap();
+            panic!("nobody is left to see this")
+        }));
+        rendering.recv().unwrap();
+        drop(p);
+        assert!(rendered.try_recv().is_ok());
     }
 }

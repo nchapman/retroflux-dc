@@ -73,6 +73,11 @@ depends = ["lock"]
 description = "Report native library and integration coverage (requires cargo-llvm-cov)"
 run = "cargo llvm-cov --locked -p retroflux-dc --lib --tests"
 
+[tasks."test:vulkan"]
+description = "Draw under the Khronos validation layer, which must be installed"
+depends = ["lock"]
+run = "sh tools/test-vulkan.sh"
+
 [tasks."test:parity"]
 description = "Compare SDK and sibling export on an original CHD or optional local CHD and frame count"
 depends = ["build:export"]

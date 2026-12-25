@@ -6,10 +6,17 @@ use crate::{
     Dreamcast,
     machine::{HEIGHT, Machine, WIDTH},
 };
+use display::{DISPLAY, Guest, Lender};
+use retroflux_dc_vulkan::Picture;
 use retroflux_sdk::{
     AvInfo, Button, Content, Control, CoreError, CoreInfo, Device, Emulator, Firmware,
-    FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Pixels, Step, StereoSample,
+    FrameContext, Geometry, InputDescriptor, Joypad, Output, PathContent, Step, StereoSample,
+    Video,
 };
+
+use std::sync::Arc;
+
+mod display;
 
 // Flycast reports reset SPG timing at load, before IP reprograms it.
 const RESET_FIELD_CYCLES: u32 = 263 * (858 * 400 / 27);
@@ -18,13 +25,8 @@ const STATE_SIZE: usize = 64 << 20;
 /// Joypad B reverses the no-content bar.
 pub const REVERSE: Control = Button::B.control();
 
-/// Native adapter. The no-content fixture retains its original RGB565 output.
-pub type Core = Frontend<false>;
-/// Libretro must negotiate a single format, even for the no-content fixture.
-pub type ExportCore = Frontend<true>;
-
-/// Shared SDK adapter; the flag only affects no-content pixel packing.
-pub struct Frontend<const EXPORT: bool>(Mode);
+/// Shared adapter for native hosts and the libretro export.
+pub struct Core(Mode);
 
 enum Mode {
     Fixture(Machine),
@@ -32,7 +34,11 @@ enum Mode {
 }
 
 struct Console {
-    dc: Dreamcast,
+    dc: Guest,
+    /// Runs the machine while this thread draws on the host's device.
+    lender: Option<Lender>,
+    /// It draws on a device of its own.
+    opened: bool,
     av: AvInfo,
     card: Vec<u8>,
     last_rumble: u16,
@@ -102,7 +108,9 @@ impl Console {
         Self {
             card: dc.vmu().to_vec(),
             last_rumble: 0,
-            dc,
+            dc: Guest::new(dc),
+            lender: None,
+            opened: false,
             audio: Vec::new(),
             av: AvInfo {
                 geometry: Geometry {
@@ -114,6 +122,27 @@ impl Console {
                 sample_rate_hz: 44_100.,
             },
         }
+    }
+
+    /// Draw where the host shows the result, if it can lend us its device.
+    fn run_field(&mut self, frame: &mut FrameContext<'_>) -> Result<(), CoreError> {
+        match frame.output() {
+            Output::Pixels => {
+                if !self.opened {
+                    self.dc.open_gpu()?;
+                    self.opened = true;
+                }
+                self.dc.run_field()?;
+            }
+            Output::Hardware => {
+                let lender = match &mut self.lender {
+                    Some(lender) => lender,
+                    None => self.lender.insert(Lender::new()?),
+                };
+                lender.run_field(&mut self.dc, frame)?;
+            }
+        }
+        Ok(())
     }
 
     fn step(&mut self, frame: &mut FrameContext<'_>) -> Result<(), CoreError> {
@@ -130,7 +159,7 @@ impl Console {
             .set_input(buttons(pad), x, y, axis(Button::L2), axis(Button::R2));
         #[cfg(feature = "profile")]
         let start = self.dc.ticks();
-        self.dc.run_field()?;
+        self.run_field(frame)?;
         let strength = self.dc.rumble();
         if strength != self.last_rumble {
             frame.set_rumble(0, retroflux_sdk::RumbleMotor::Strong, strength);
@@ -142,8 +171,12 @@ impl Console {
         frame.write_audio_pairs(&self.audio)?;
         #[cfg(feature = "profile")]
         crate::profile::console_frame((self.dc.ticks() - start) as u32, self.audio.len());
-        let Some((w, h, pixels, rate)) = self.dc.displayed_frame() else {
-            return Ok(());
+        let Some((picture, rate)) = self.dc.picture() else {
+            // Hosts that lend a device expect something in every frame.
+            return match frame.output() {
+                Output::Pixels => Ok(()),
+                Output::Hardware => frame.render(&DISPLAY, &black(self.av.geometry)),
+            };
         };
         let mut mode = self.av;
         if rate < 100. {
@@ -151,30 +184,56 @@ impl Console {
         }
         // Preserve the reference renderer's f32 screen stretch rounding.
         mode.geometry.aspect_ratio = Some((4.0_f32 / 3.0) * 100.0 / 100.0);
-        mode.geometry.width = w as u32;
-        mode.geometry.height = h as u32;
-        if mode != self.av {
-            if !frame.configure(mode) {
-                // A host declining a viewport change still requires a fresh
-                // frame in the last accepted geometry, including after reset.
-                let g = self.av.geometry;
-                let width = g.width as usize;
-                let height = g.height as usize;
-                let mut scaled = vec![0; width * height];
-                for (y, row) in scaled.chunks_exact_mut(width).enumerate() {
-                    for (x, pixel) in row.iter_mut().enumerate() {
-                        *pixel = pixels[(y * h / height) * w + x * w / width];
-                    }
-                }
-                return frame.present_xrgb8888(&scaled, g.width, g.height, width);
-            }
+        mode.geometry.width = picture.width;
+        mode.geometry.height = picture.height;
+        // A host declining a viewport change still requires a fresh frame in
+        // the last accepted geometry, including after reset.
+        if mode != self.av && frame.configure(mode) {
             self.av = mode;
         }
-        frame.present_xrgb8888(pixels, w as u32, h as u32, w)
+        present(frame, &picture, self.av.geometry)
     }
 }
 
-impl<const EXPORT: bool> Emulator for Frontend<EXPORT> {
+/// RGB565 as XRGB8888.
+fn widen(pixel: u16) -> u32 {
+    let [r, g, b] = [pixel >> 11, pixel >> 5 & 63, pixel & 31].map(u32::from);
+    (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | b << 3 | b >> 2
+}
+
+fn black(size: Geometry) -> Picture {
+    Picture {
+        width: size.width,
+        height: size.height,
+        pixels: vec![0xff00_0000; size.width as usize * size.height as usize].into(),
+    }
+}
+
+/// Show a picture, stretched to the size that the host expects.
+fn present(
+    frame: &mut FrameContext<'_>,
+    picture: &Picture,
+    size: Geometry,
+) -> Result<(), CoreError> {
+    if frame.output() == Output::Hardware {
+        return frame.render(&DISPLAY, picture);
+    }
+    let [w, h] = [picture.width, picture.height].map(|n| n as usize);
+    let [width, height] = [size.width, size.height].map(|n| n as usize);
+    if (w, h) == (width, height) {
+        return frame.present_xrgb8888(&picture.pixels, size.width, size.height, w);
+    }
+    let mut scaled = vec![0; width * height];
+    for (y, row) in scaled.chunks_exact_mut(width).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = picture.pixels[(y * h / height) * w + x * w / width];
+        }
+    }
+    frame.present_xrgb8888(&scaled, size.width, size.height, width)
+}
+
+impl Emulator for Core {
+    const VIDEO: Video = DISPLAY.video();
     const INFO: CoreInfo = CoreInfo {
         name: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
@@ -316,18 +375,12 @@ impl<const EXPORT: bool> Emulator for Frontend<EXPORT> {
             Mode::Console(c) => c.step(frame)?,
             Mode::Fixture(m) => {
                 let pixels = m.step(frame.input(0, REVERSE) != 0);
-                if EXPORT {
-                    let rgb = pixels.map(|row| {
-                        row.map(|p| match p {
-                            0xf800 => 0xff0000,
-                            0x07e0 => 0xff00,
-                            _ => 0,
-                        })
-                    });
-                    frame.present(Pixels::Xrgb8888(&rgb));
-                } else {
-                    frame.present(Pixels::Rgb565(&pixels));
-                }
+                let picture = Picture {
+                    width: WIDTH as u32,
+                    height: HEIGHT as u32,
+                    pixels: Arc::new(pixels.as_flattened().iter().map(|&p| widen(p)).collect()),
+                };
+                present(frame, &picture, self.av_info().geometry)?;
                 let samples: [_; 800] = std::array::from_fn(|i| {
                     let left = if i % 100 < 50 { 2048 } else { -2048 };
                     StereoSample { left, right: -left }

@@ -70,11 +70,10 @@ Implement behavior in Rust, not a transcription of upstream code.
 
 ## Hardware rendering: DC first, PSX second
 
-The [Linux frontend](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/architecture.md#hardware-transfer-and-effects)
-can host hardware cores. The SDK export currently sends software frames.
-These are different tasks. Dreamcast now [draws on the GPU](docs/pvr.md) and
-reads each picture back for the SDK, Lab and libretro; its software renderer is
-gone. Steps 1 and 2 describe what that has to keep proving:
+The [Linux frontend](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/architecture.md#hardware-transfer-and-effects)
+can host hardware cores. Dreamcast now [draws on the GPU](docs/pvr.md), on the
+host's Vulkan device if it lends one, and reads each picture back into guest
+memory. Its software renderer is gone. Steps 1 and 2 describe what that has to keep proving:
 
 1. Render an original textured triangle and an asymmetric color pattern
    offscreen. Read back the same frame for the SDK, Lab and libretro; test

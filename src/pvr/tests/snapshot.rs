@@ -156,7 +156,7 @@ fn partial_strip_then_pending_render_and_yuv_resume() {
         assert_eq!(dev.advance(wait - 1, ram) & 7, 0);
         assert_eq!(ram[0x20001], 0);
         assert_eq!(dev.advance(1, ram) & 7, 7);
-        assert_eq!(dev.scanout(ram).pixels, vec![0xfff80000; 2048]);
+        assert_eq!(*dev.scanout(ram).pixels, vec![0xfff80000; 2048]);
     }
     assert!(v[..] == other[..]);
     assert_eq!(encode(&p), encode(&q));

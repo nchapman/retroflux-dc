@@ -31,7 +31,7 @@ impl Field for super::Scanout {
             return Err(invalid("displayed framebuffer"));
         }
         let count = self.width * self.height;
-        load_vec(&mut self.pixels, count..=count, r)
+        load_vec(std::sync::Arc::make_mut(&mut self.pixels), count..=count, r)
     }
 }
 

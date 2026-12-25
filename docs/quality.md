@@ -126,6 +126,6 @@ comparisons, keep captures private, and treat work counts as leads, not time.
   aliases at access time, and leave unknown instruction PCs absent. Keep
   `retroflux-trace` optional; never ship a diagnostic build as the export.
 - The no-content probe rejects cartridge inputs. When the core can load a
-  cartridge, add `--workload` to the probe with the [bounded reader](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/native-workloads.md).
+  cartridge, add `--workload` to the probe with the [bounded reader](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/native-workloads.md).
   Supply a bounded ZIP resolver matching Lab. Use `bench:suite` on frozen,
   verified routes for gameplay timing. Never commit workload JSON.

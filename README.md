@@ -2,8 +2,8 @@
 
 A Sega Dreamcast emulator core in Rust, ported from
 [Flycast](https://github.com/flyinghead/flycast) for Retroflux and libretro.
-It interprets the SH-4 and ARM7 without a JIT, draws on the GPU with wgpu
-(Metal, or Vulkan on Linux) and starts discs without BIOS files.
+It interprets the SH-4 and ARM7 without a JIT, draws on the GPU with Vulkan and
+starts discs without BIOS files.
 
 Work in progress: it runs commercial games, but no frozen acceptance suite
 confirms that it matches Flycast yet. See the [handoff](handoff.md) for speed
@@ -11,12 +11,15 @@ and known differences, the [port plan](PLAN.md) for scope and the
 [roadmap](ROADMAP.md) for what comes next.
 
 `src/system.rs` owns the machine, `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/CORE_SDK.md),
-and `libretro/` exports the same implementation. The checks need no ROM or
-reference core, but drawing needs a GPU.
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/CORE_SDK.md),
+`libretro/` exports the same implementation, and `vulkan/` holds all driver
+calls and thus all unsafe code of the machine. The checks need no ROM or
+reference core, but drawing needs a Vulkan driver.
 
-Install mise and a C compiler/linker (on Linux also install `pkg-config`,
-`libasound2-dev` and `libudev-dev`). Review `mise.toml`, then run:
+Install mise and a C compiler/linker. On Linux also install `pkg-config`,
+`libasound2-dev`, `libudev-dev` and a Vulkan driver such as
+`mesa-vulkan-drivers`. macOS has no Vulkan of its own: `brew install
+molten-vk`. Review `mise.toml`, then run:
 
 ```sh
 mise trust

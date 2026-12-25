@@ -1,12 +1,35 @@
 # Dreamcast PowerVR2 (CLX2)
 
 `src/pvr.rs` owns the register file, beam, render deadline and YUV converter.
-`src/pvr/gpu.rs` draws every render on the host GPU through Metal or Vulkan and
-reads the picture back, because the guest can use it as a texture and the SDK
-export sends software frames. There is no software renderer: loading a disc
-fails with an error when the host has no usable GPU. A Vulkan driver that draws
-on the CPU does not count unless `RETROFLUX_DC_SOFTWARE_GPU` is set, as in CI.
+`src/pvr/gpu.rs` draws every render on the host GPU through Vulkan and reads the
+picture back, because the guest can use it as a texture. There is no software
+renderer: the first frame fails with an error when there is no usable GPU.
 This is not a claim of gameplay parity, and there is no game-specific path.
+
+## Whose device
+
+The core says that it can draw on a Vulkan device or hand over XRGB8888 pixels,
+and the host picks one for as long as a disc is loaded.
+
+- **The host lends its device.** Only the host's thread may use that, and only
+  during a frame. So `frontend/display.rs` runs the machine for that frame on a
+  thread of its own, `dc-sh4`, while the host's thread draws. The machine is
+  back before the frame ends. The finished picture is drawn over the host's
+  frame, or black if there is none yet.
+- **The host takes pixels.** A thread of ours, `dc-render`, opens a device that
+  every machine in the process shares, and closes it after the last one. A
+  driver that draws on the CPU does not count unless
+  `RETROFLUX_DC_SOFTWARE_GPU` is set, as in CI. On macOS this needs MoltenVK.
+
+`gpu/server.rs` is the same for both: machines send work to whichever thread has
+the device. If a device of ours is lost it is opened again and the render
+repeated. If the host's is lost the frame fails, and the host decides.
+
+All driver calls are in the `vulkan/` crate, because `ash` is unsafe to call.
+The core itself denies unsafe code. Shaders are WGSL, which naga checks and
+turns into SPIR-V when they are first needed. `mise run test:vulkan` repeats the
+drawing tests under the Khronos validation layer, and fails if that finds an
+error or does not load. Run it after changing that crate.
 
 ## Board contract
 
@@ -31,7 +54,7 @@ This is not a claim of gameplay parity, and there is no game-specific path.
   Call often enough for each required edge: several fields in one call will
   update parity and status but coalesce repeated edges of the same kind.
 - `scanout(&vram) -> Scanout` samples **current guest memory**. `width`,
-  `height` (both `usize`) and `pixels: Vec<u32>` describe tightly packed,
+  `height` (both `usize`) and the pixels describe tightly packed,
   top-down `0xffRRGGBB` at native active dimensions. Reading does not advance
   guest time. Blanking or disabling the display produces border color. A pair
   of alternating field addresses with matching stride is woven; otherwise the
@@ -89,9 +112,9 @@ background comes from PARAM_BASE and the ISP tag, not the video border color.
 
 During `run_field`, one display render can overlap SH-4 execution. STARTRENDER
 latches registers, the parsed passes and the VRAM pages that changed since the
-last render. A worker draws, reads back and packs the picture; only the
+last render. The thread with the device draws, reads back and packs the picture; only the
 stepping thread may swap it or write live VRAM. Once the guest's render time is
-up the machine waits for the worker only when something touches the picture's
+up the machine waits for the picture only when something touches the picture's
 memory, starts another render, changes the display address, or ends the field.
 The render timer still controls VRAM visibility. No worker state crosses a
 checkpoint. Texture targets and explicit cycle stepping stay synchronous.
@@ -105,18 +128,18 @@ about three draws per frame. It applies culling and minimum-Z sorting, keeps
 opaque and punch-through before translucent geometry, and draws a two-volume
 polygon once per side when the sides blend differently.
 
-`gpu/pvr.wgsl` shades. Depth is reciprocal W scaled by a power of two in a
+`vulkan/src/pvr.wgsl` shades. Depth is reciprocal W scaled by a power of two in a
 32-bit float buffer. Colors and texture coordinates are multiplied by it and
 divided per pixel. Filtering is trilinear
 with up to two taps along the longer axis, as the reference recordings use.
 
-`gpu/decode.wgsl` turns a texture into one word per texel the first time a
+`vulkan/src/decode.wgsl` turns a texture into one word per texel the first time a
 scene uses it, whether it is VQ, twiddled, planar, strided, paletted, YUV422 or
 mipmapped. The words keep the guest's precision, and paletted ones hold the
 index, so palette writes cost nothing. `gpu/textures.rs` decodes a texture again
 when any page under it has been uploaded since. When a scene has more textures
-than fit, `gpu/pvr.wgsl` reads all of them from VRAM through the same
-`gpu/texture.wgsl`, with the same result.
+than fit, `pvr.wgsl` reads all of them from VRAM through the same
+`texture.wgsl`, with the same result.
 
 Shadow volumes are tested per fragment against a list of volume triangles for
 each 32×32 tile. A volume closes with the last triangle of a header whose
@@ -125,8 +148,7 @@ nothing.
 
 `vram.rs` tracks changes in 4 KiB pages. A render uploads only the changed
 pages that its textures can read, and the rest stay marked until something
-does. The device is shared by every machine in the process and recreated if it
-is lost. No native handle enters a checkpoint, and restore starts a new copy.
+does. A renderer that last drew for another machine starts a new copy. No native handle enters a checkpoint, and restore starts a new copy.
 
 ### Accuracy
 

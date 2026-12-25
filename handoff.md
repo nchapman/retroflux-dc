@@ -36,6 +36,12 @@ Known differences from Flycast in the diagnostic recordings:
 
 **Build the export and the profiled program together**, as `tools/build-pgo.sh` does. Built separately, the crate hash changes, LLVM silently ignores the whole profile, and the export loses 12% while driving.
 
+### The GPU
+
+All drawing is Vulkan, on the device that a Retroflux host lends or on one of the core's own. See "Whose device" in `docs/pvr.md`. On macOS that needs MoltenVK or a Vulkan loader, such as from `brew install molten-vk`. All `unsafe` code is in the `vulkan/` crate; the core itself still denies it.
+
+Moving there from wgpu changed the time per frame by less than the noise. It also changed some pixels by one level out of 255 in Mars Matrix and Soulcalibur, from how the shaders are compiled, so older digests of those do not match. Run `mise run test:vulkan` after changing anything in `vulkan/`.
+
 ### Caches are not emulated
 
 As in Flycast, memory is coherent. See the Caches section of `docs/sh4-probe.md`. Video and audio of the full replay did not change; only saved RAM did. Older states still load: their dirty lines go to memory first.
@@ -52,7 +58,7 @@ As in Flycast, memory is coherent. See the Caches section of `docs/sh4-probe.md`
 
 ### What did not
 
-Fat LTO gained under 1%. A persistent render thread would save at most 0.5%. An AICA DSP predecode patch gave no reliable gain.
+Fat LTO gained under 1%. An AICA DSP predecode patch gave no reliable gain.
 
 Folding ARM7 idle loops is not worth building: a review found nothing to fold in Taxi gameplay.
 
