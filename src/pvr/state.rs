@@ -58,7 +58,6 @@ impl Field for Pvr {
             ta,
             yuv_ready,
             yuv,
-            gpu: _,
         } = self;
         regs.save(w)?;
         line.save(w)?;

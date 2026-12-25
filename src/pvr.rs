@@ -11,6 +11,7 @@ mod vram;
 use crate::timeline::{Span, span};
 pub(crate) use framebuffer::Scanout;
 use framebuffer::Surface;
+pub(crate) use gpu::{Drawer, Gpu, Loan};
 use ta::Ta;
 pub(crate) use vram::Vram;
 
@@ -28,8 +29,6 @@ pub(crate) struct Pvr {
     ta: Ta,
     yuv: Vec<u8>,
     yuv_ready: bool,
-    /// Opened by the first render of a machine that was not loaded from disc.
-    gpu: Option<gpu::Gpu>,
 }
 
 // Renderer_if.cpp: watch the narrow framebuffer aperture until vblank.
@@ -64,7 +63,6 @@ impl Default for Pvr {
             ta: Ta::default(),
             yuv: Vec::new(),
             yuv_ready: false,
-            gpu: None,
         };
         for (addr, value) in [
             (0, 0x17fd11db),
@@ -98,27 +96,18 @@ impl Default for Pvr {
 impl Pvr {
     /// Find a GPU now rather than at the first render.
     pub(crate) fn open_gpu(&mut self) -> Result<(), String> {
-        self.gpu = Some(gpu::Gpu::open()?);
+        self.queue.gpu = Some(Gpu::open()?);
         Ok(())
     }
 
-    /// Keep drawing on the device that a machine being replaced used, unless
-    /// drawing on it panicked.
+    /// Draw on this one from now on.
+    pub(crate) fn set_gpu(&mut self, gpu: Gpu) {
+        self.queue.gpu = Some(gpu);
+    }
+
+    /// Keep drawing on the device that a machine being replaced used.
     pub(crate) fn inherit_gpu(&mut self, old: &Self) {
-        self.gpu = old.gpu.clone().filter(gpu::Gpu::is_usable);
-    }
-
-    fn gpu(&mut self) -> &gpu::Gpu {
-        self.gpu
-            .get_or_insert_with(|| gpu::Gpu::open().unwrap_or_else(|e| panic!("{e}")))
-    }
-
-    fn render(&mut self, vram: &mut vram::Mirror, passes: &[ta::Pass]) -> Surface {
-        let mut target = Surface::new(self);
-        self.gpu().clone().render(self, vram, passes, &mut target);
-        self.queue_display(&target);
-        target.resolve(self, vram);
-        target
+        self.queue.gpu.clone_from(&old.queue.gpu);
     }
 
     pub(crate) fn read(&self, addr: u32) -> u32 {

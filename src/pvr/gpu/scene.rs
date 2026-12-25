@@ -4,7 +4,7 @@ use super::super::{
     vram::Pages,
 };
 use super::textures::{ABSENT, Texture};
-use std::ops::Range;
+use retroflux_dc_vulkan::{State, Step};
 
 /// Far beyond any game, these keep every buffer within the sizes that all GPUs
 /// allow and the work per pixel finite, whatever the guest submits.
@@ -21,39 +21,6 @@ const TWO_VOLUME: u32 = 1 << 6;
 const SHADOW: u32 = 1 << 7;
 /// In a volume's header, the bit that means two volumes in a polygon's.
 const VOLUME_LAST: u32 = 1 << 6;
-
-/// The state that forces a new draw. Everything else travels by material.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) struct State {
-    /// The top byte of the TSP word: source factor, destination factor, then
-    /// whether to read from and write to the secondary buffer.
-    pub blend: u8,
-    pub depth: u8,
-    pub write: bool,
-    /// The shader can drop pixels that pass the depth test.
-    pub rejects: bool,
-    pub shadowed: bool,
-    pub two_volume: bool,
-}
-
-impl State {
-    pub fn writes_secondary(self) -> bool {
-        self.blend & 1 != 0
-    }
-    pub fn reads_secondary(self) -> bool {
-        self.blend & 2 != 0
-    }
-    /// Each triangle must see what the one before it wrote.
-    pub fn feeds_itself(self) -> bool {
-        self.writes_secondary() && self.reads_secondary()
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) enum Step {
-    ClearDepth,
-    Draw(State, Range<u32>),
-}
 
 /// Which pixels of a two-volume polygon a draw covers.
 #[derive(Clone, Copy, PartialEq)]

@@ -14,7 +14,8 @@ struct Item {
 @group(0) @binding(1) var<storage, read> items: array<Item>;
 @group(0) @binding(2) var<storage, read_write> texels: array<u32>;
 
-const LANES = 256u;
+// No Vulkan device has a smaller limit.
+const LANES = 128u;
 const PER_ITEM = 1024u;
 
 @compute @workgroup_size(LANES)

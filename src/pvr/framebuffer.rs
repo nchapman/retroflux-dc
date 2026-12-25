@@ -1,6 +1,7 @@
 use super::{Pvr, narrow, word};
 
 mod state;
+use std::sync::Arc;
 
 /// Native active picture, top row first, opaque 0xffRRGGBB.
 #[derive(Clone, Default)]
@@ -8,7 +9,8 @@ pub(crate) struct Scanout {
     pub(crate) rate: f64,
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) pixels: Vec<u32>,
+    /// Shared with whoever shows it.
+    pub(crate) pixels: Arc<Vec<u32>>,
 }
 
 impl Pvr {
@@ -36,9 +38,10 @@ impl Pvr {
             _ => 0,
         };
         let border = 0xff000000 | self.read(0x40);
-        shift(&mut frame.pixels, y * frame.width as i32, border);
+        let pixels = Arc::make_mut(&mut frame.pixels);
+        shift(pixels, y * frame.width as i32, border);
         if x != 0 {
-            for row in frame.pixels.chunks_exact_mut(frame.width) {
+            for row in pixels.chunks_exact_mut(frame.width) {
                 shift(row, x, border);
             }
         }
@@ -78,7 +81,8 @@ impl Pvr {
         let pixels = target.pixels[..target.width * height]
             .iter()
             .map(|&p| p | 0xff000000)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         self.display.queued = self.position(Scanout {
             width: target.width,
             height,
@@ -174,7 +178,7 @@ impl Pvr {
             rate: self.field_rate(),
             width,
             height,
-            pixels,
+            pixels: pixels.into(),
         }
     }
 }
@@ -393,7 +397,7 @@ impl Surface {
         Self {
             width,
             height,
-            pixels: vec![0; width * height],
+            pixels: Vec::with_capacity(width * height),
             clip: [
                 x & 2047,
                 y & 1023,

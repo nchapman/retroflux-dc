@@ -32,7 +32,7 @@ fn textured(p: &Pvr, v: &Vram, tsp: u32, tcw: u32, uv: [f32; 2], step: [f32; 2])
     }
     let mut pass = ta::Pass::default();
     pass.triangles.push(t);
-    p.render_now(&mut v.clone(), &[pass])
+    p.draw_now(&mut v.clone(), &[pass])
 }
 fn texel(p: &Pvr, v: &Vram, tsp: u32, tcw: u32, uv: [f32; 2]) -> u32 {
     textured(p, v, tsp, tcw, uv, [0.; 2]).pixels[0]
@@ -282,7 +282,7 @@ fn rtt_becomes_stride_texture_and_punch_rejects_low_alpha() {
         2.,
     );
     render(&mut p, &mut v);
-    assert_eq!(p.scanout(&v).pixels, vec![0xff0000f8; 2048]);
+    assert_eq!(*p.scanout(&v).pixels, vec![0xff0000f8; 2048]);
 }
 
 /// Flycast's converter fills the low bits of a packed channel by repeating its
@@ -362,6 +362,7 @@ fn flycast_trace() {
             ],
         );
         let mut frame = Surface::new(&p);
+        frame.pixels.resize(frame.width * frame.height, 0);
         frame.pixels[..4].copy_from_slice(&colors[..4]);
         frame.pixels[32..36].copy_from_slice(&colors[4..]);
         frame.commit(&mut v);
@@ -372,7 +373,7 @@ fn flycast_trace() {
             out.width,
             out.height,
             word(&v, 0x400000),
-            out.pixels.into_iter().fold(0, hash)
+            out.pixels.iter().copied().fold(0, hash)
         )
         .unwrap();
     }
@@ -498,13 +499,13 @@ fn scanout_weaves_fields_or_picks_the_current_field_and_honors_blank() {
         ],
     );
     let colors = [1, 2, 3, 4].map(|c| 0xff000000 | c);
-    assert_eq!(p.scanout(&v).pixels, colors);
+    assert_eq!(*p.scanout(&v).pixels, colors);
     p.write(0x54, 8, &mut v);
-    assert_eq!(p.scanout(&v).pixels, [colors[0], colors[2]]);
+    assert_eq!(*p.scanout(&v).pixels, [colors[0], colors[2]]);
     p.advance(p.line_cycles() * 263, &mut v);
-    assert_eq!(p.scanout(&v).pixels, [colors[2], 0xff000000]);
+    assert_eq!(*p.scanout(&v).pixels, [colors[2], 0xff000000]);
     regs(&mut p, &mut v, &[(0x40, 0x123456), (0xe8, 8)]);
-    assert_eq!(p.scanout(&v).pixels, [0xff123456; 2]);
+    assert_eq!(*p.scanout(&v).pixels, [0xff123456; 2]);
 }
 
 #[test]
@@ -597,7 +598,7 @@ fn every_byte_a_texture_reads_reaches_the_gpu() {
                     let mut pass = ta::Pass::default();
                     pass.triangles = triangles;
                     // A new mirror starts with nothing on the GPU.
-                    p.clone().render_now(&mut vram, &[pass]).pixels
+                    p.clone().draw_now(&mut vram, &[pass]).pixels
                 };
                 let partial = draw(vec![t.clone()]);
                 let whole = draw([&everything[..], &[t]].concat());
@@ -631,7 +632,7 @@ fn paletted_texels_pick_their_entry_of_the_selected_palette() {
         let t = textured_corner(0, tcw, [1. / 16.; 2], [1. / 8.; 2]);
         let mut pass = ta::Pass::default();
         pass.triangles = vec![t];
-        let picture = p.render_now(&mut vram, &[pass]);
+        let picture = p.draw_now(&mut vram, &[pass]);
         let down = [0, picture.width].map(|at| picture.pixels[at] & 0xff_ffff);
         assert_eq!(down, entries);
     }
@@ -666,7 +667,7 @@ fn filtered_argb8888_palette_colors_round_like_unpacked_bytes() {
         let t = textured_corner(1 << 13, 6 << 27 | 0x8000, [1. / 16.; 2], step);
         let mut pass = ta::Pass::default();
         pass.triangles = vec![t];
-        let picture = p.render_now(&mut vram, &[pass]).pixels;
+        let picture = p.draw_now(&mut vram, &[pass]).pixels;
         for (x, expected) in pixels {
             assert_eq!(picture[x] & 255, expected, "{entries:?} at {x}");
         }
@@ -688,7 +689,7 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
     }
     // The second has no room for decoded textures.
     let mut machines = [p.clone(), p].map(|mut p| {
-        p.gpu = Some(gpu::Gpu::private());
+        p.set_gpu(Gpu::spawn().unwrap());
         p
     });
     machines[1].gpu().limit_textures(1);
@@ -720,7 +721,7 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
                     pass.triangles = vec![t.clone()];
                     let p = &mut machines[i];
                     p.write(0x108, (case + change / 2) % 4, &mut memories[i]);
-                    p.render_now(&mut memories[i], &[pass]).pixels
+                    p.draw_now(&mut memories[i], &[pass]).pixels
                 });
                 assert!(
                     pictures[0] == pictures[1],
@@ -742,7 +743,7 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
     }
     assert!(distinct.len() > 1000, "{}", distinct.len());
     assert!(altered > 400, "{altered}");
-    assert_eq!(machines.map(|p| p.gpu.unwrap().decodes()), [true, false]);
+    assert_eq!(machines.map(|mut p| p.gpu().decodes()), [true, false]);
 }
 
 #[test]
@@ -760,7 +761,7 @@ fn a_scene_of_very_many_textures_is_drawn() {
     pass.triangles = (0..1 << 14)
         .map(|n| textured_corner(1 << 13, 1 << 31 | 1 << 27 | (n * 16), [0.; 2], [0.01; 2]))
         .collect();
-    assert_eq!(p.render_now(&mut vram, &[pass]).pixels[0], 0xffff_ffff);
+    assert_eq!(p.draw_now(&mut vram, &[pass]).pixels[0], 0xffff_ffff);
 }
 
 #[test]
@@ -873,7 +874,7 @@ fn varying_depth_modulation_uses_tile_planes_at_half_byte_boundaries() {
     }
     let mut pass = ta::Pass::default();
     pass.triangles.push(t);
-    let surface = p.render_now(&mut vram, &[pass]);
+    let surface = p.draw_now(&mut vram, &[pass]);
     let shades = [6, 64].map(|i| surface.pixels[i] & 255);
     if BREAKS_TIES_LIKE_APPLE {
         assert_eq!(shades, [63, 64]);
@@ -1212,14 +1213,14 @@ fn face(side: f32) -> ta::Triangle {
 fn draw(p: &mut Pvr, triangles: Vec<ta::Triangle>) -> Surface {
     let mut pass = ta::Pass::default();
     pass.triangles = triangles;
-    p.render_now(&mut Vram::default(), &[pass])
+    p.draw_now(&mut Vram::default(), &[pass])
 }
 
 /// Like `draw`, in a second pass, where opaque polygons do blend.
 fn draw_later(p: &mut Pvr, triangles: Vec<ta::Triangle>) -> Surface {
     let mut pass = ta::Pass::default();
     pass.triangles = triangles;
-    p.render_now(&mut Vram::default(), &[ta::Pass::default(), pass])
+    p.draw_now(&mut Vram::default(), &[ta::Pass::default(), pass])
 }
 
 fn sized(tiles: [u32; 2]) -> Pvr {
@@ -1281,37 +1282,23 @@ fn a_flood_of_volume_faces_is_drawn_within_the_limits_of_a_gpu() {
 fn a_lost_gpu_is_replaced_without_changing_the_picture() {
     let (mut p, mut vram) = (sized([2, 2]), Vram::default());
     vram[..2048].fill(0x55);
-    p.gpu = Some(gpu::Gpu::private());
+    p.set_gpu(Gpu::spawn().unwrap());
     let mut render = |p: &mut Pvr| {
         let mut t = flat(0, REPLACE, 0., 64.);
         t.m.pcw = 8;
         t.m.tcw[0] = 1 << 27;
         let mut pass = ta::Pass::default();
         pass.triangles = vec![t];
-        p.render_now(&mut vram, &[pass]).pixels
+        p.draw_now(&mut vram, &[pass]).pixels
     };
     let before = render(&mut p);
     assert_ne!(before[0] & 0xff_ffff, 0);
     p.gpu().lose();
     assert!(render(&mut p) == before);
-    // Another machine's panic may have left anything half updated.
-    p.gpu().poison();
+    // A panic may have left anything half updated.
+    let panicked = p.gpu().start(|_| panic!("render failed")).recv();
+    assert!(panicked.unwrap().is_err());
     assert!(render(&mut p) == before);
-    assert!(p.gpu().is_usable());
-}
-
-#[test]
-fn a_reset_machine_keeps_its_gpu_unless_drawing_on_it_panicked() {
-    let mut old = Pvr {
-        gpu: Some(gpu::Gpu::private()),
-        ..Pvr::default()
-    };
-    let mut fresh = Pvr::default();
-    fresh.inherit_gpu(&old);
-    assert!(fresh.gpu.is_some());
-    old.gpu().poison();
-    fresh.inherit_gpu(&old);
-    assert!(fresh.gpu.is_none());
 }
 
 #[test]
@@ -1444,7 +1431,7 @@ fn region_bounds_and_framebuffer_clip_preserve_untouched_tiles() {
         1.,
     );
     render(&mut p, &mut v);
-    for (i, c) in p.scanout(&v).pixels.into_iter().enumerate() {
+    for (i, c) in p.scanout(&v).pixels.iter().copied().enumerate() {
         let touched = (32..=48).contains(&(i % 64)) && (1..=20).contains(&(i / 64));
         assert_eq!(
             c,
@@ -1578,9 +1565,9 @@ fn opaque_polygons_replace_the_picture_in_the_first_pass_only() {
     let mut first = pass(0.5);
     first.triangles.extend(pass(0.25).triangles);
     let mut v = Vram::default();
-    let s = p.render_now(&mut v, &[first]);
+    let s = p.draw_now(&mut v, &[first]);
     assert_eq!(s.pixels[0] & 255, 0x40);
-    let s = p.render_now(&mut v, &[pass(0.5), pass(0.25)]);
+    let s = p.draw_now(&mut v, &[pass(0.5), pass(0.25)]);
     assert_eq!(s.pixels[0] & 255, 0xc0);
 }
 

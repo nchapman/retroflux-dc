@@ -1,0 +1,16 @@
+[package]
+name = "retroflux-dc-vulkan"
+description = "Every Vulkan call that the Dreamcast core makes, behind a safe interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = "1"
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
+retroflux-graphics = { workspace = true, features = ["vulkan"] }
+retroflux-sdk.workspace = true
+
+[lints]
+workspace = true

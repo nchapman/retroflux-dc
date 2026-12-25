@@ -1,12 +1,8 @@
 //! An original SH-4 program uploads a planar asymmetric texture, flushes
 //! TA packets via SQ0 and renders two triangles into a display buffer.
-use super::{Result, buttons, chd, start};
-use native_retroflux_dc::Dreamcast;
-use retroflux_compare::Channel;
-use retroflux_libretro::{LibretroSession, MemoryRegion};
-use std::{fs, path::Path};
+use super::chd;
 
-fn disc() -> Vec<u8> {
+pub fn disc() -> Vec<u8> {
     let mut image = chd::disc();
     let ip = &mut image[3 * 4 * 2448..];
     let mut code = vec![];
@@ -89,45 +85,4 @@ fn disc() -> Vec<u8> {
         *dst = word.to_le_bytes();
     }
     image
-}
-
-pub fn compare(root: &Path) -> Result<()> {
-    let path = root.join("tile.chd");
-    fs::write(&path, disc())?;
-    let mut direct = Dreamcast::from_chd(&path)?;
-    for _ in 0..2 {
-        direct.run_cycles(3_333_333)?;
-        let (w, h, pixels) = direct.scanout();
-        assert_eq!((w, h), (64, 32));
-        assert_eq!(pixels[0], 0xff000000);
-        assert_eq!(pixels[31 * 64 + 63], 0xffe0e070);
-        // RGB565 (28,56,14) samples as normalized fractions; only guest
-        // readback drops the low bits of the RGBA8 target.
-        let (_, _, image, _) = direct.displayed_frame().unwrap();
-        assert_eq!(image[31 * 64 + 63], 0xffe6e373);
-        direct.reset();
-    }
-    let mut pair = start(&path, root)?;
-    let initial = pair.checkpoint()?;
-    for i in 0..3 {
-        if i == 1 {
-            pair.reset(LibretroSession::reset)?;
-        }
-        if i == 2 {
-            pair.restore(&initial)?;
-        }
-        let first = pair.step(buttons(&[]))?.screen.to_vec();
-        assert_eq!(first.len(), 12 + 64 * 32 * 4);
-        assert_eq!(&first[first.len() - 4..], &[230, 227, 115, 255]);
-        assert_eq!(pair.step(buttons(&[]))?.screen, first);
-        pair.memory(Channel::Vram, |s, h| {
-            s.read_memory(h, MemoryRegion::VideoRam)
-        })?;
-        pair.checkpoint()?;
-    }
-    pair.close(LibretroSession::close)?;
-    println!(
-        "SH-4 SQ texture: SDK and export matched video, repeats, VRAM and state across reset and restore"
-    );
-    Ok(())
 }

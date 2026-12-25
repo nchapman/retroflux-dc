@@ -9,11 +9,11 @@ fn input_and_reset_drive_the_bar_at_sixty_hertz() {
     host.run_frames(2).unwrap();
     let frame = host.video.last_frame().unwrap();
     assert_eq!((frame.width, frame.height), (16, 8));
-    assert_eq!(&frame.data[30..32], &0x07e0_u16.to_ne_bytes());
+    assert_eq!(&frame.data[60..64], &0x00ff00_u32.to_ne_bytes());
     host.reset().unwrap();
     host.run_frames(1).unwrap();
     let frame = host.video.last_frame().unwrap();
-    assert_eq!(&frame.data[..2], &0x07e0_u16.to_ne_bytes());
+    assert_eq!(&frame.data[..4], &0x00ff00_u32.to_ne_bytes());
     host.run_frames(57).unwrap();
     assert_eq!(host.video.presentations(), 60);
     assert_eq!(host.audio.samples().len(), 48_000);
