@@ -613,19 +613,23 @@ impl Surface {
         self,
         vram: &mut [u8],
         packed: Option<PackedCommit>,
-        spare: Option<Vec<[u8; 4]>>,
-    ) -> Option<Vec<[u8; 4]>> {
-        // Not packed ahead if it was rendered in another field or on this
-        // thread. Doing it now still beats going pixel by pixel.
-        let Some(packed) = packed.or_else(|| self.prepare_commit(spare.unwrap_or_default()).0)
-        else {
+        spare: Vec<[u8; 4]>,
+    ) -> Vec<[u8; 4]> {
+        // Not packed ahead if the machine was copied or restored since the
+        // render, or if its layout cannot be. Packing now still beats going
+        // pixel by pixel.
+        let (packed, spare) = match packed {
+            Some(packed) => (Some(packed), spare),
+            None => self.prepare_commit(spare),
+        };
+        let Some(packed) = packed else {
             self.commit(vram);
-            return None;
+            return spare;
         };
         if !packed.apply(vram) {
             self.commit(vram);
         }
-        Some(packed.into_buf())
+        packed.into_buf()
     }
 
     #[allow(
@@ -800,13 +804,10 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 // Three-byte pixels are packed when they fill whole words.
                 let whole = format != 4 || (clip[0] % 4 == 0 && clip[2] % 4 == 0);
                 assert_eq!(packed.is_some(), whole);
-                assert!(!whole || leftover.is_empty());
                 let (start, len) = surface.extent();
                 surface.clone().commit(&mut expected);
-                buf = surface
-                    .commit_with_packed(&mut actual, packed, None)
-                    .unwrap_or_default();
-                assert_eq!(buf.capacity() > 0, whole, "packed buffer recycled");
+                buf = surface.commit_with_packed(&mut actual, packed, leftover);
+                assert!(buf.capacity() > 0, "packed buffer recycled");
                 let mut untouched = expected.clone();
                 for i in start..start + len {
                     untouched[i % 0x80_0000] = 0x5a;

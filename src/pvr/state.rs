@@ -102,6 +102,7 @@ impl Field for Pvr {
         {
             return Err(invalid("PVR scan timing"));
         }
+        self.forget_packed();
         self.pending.load(r)?;
         // STARTRENDER without a matching TA context still arms a short timer.
         let valid_timer = match self.pending {

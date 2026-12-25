@@ -189,12 +189,11 @@ impl Pvr {
         self.land(vram);
         self.finish_render();
         self.queue.rest();
-        // Snapshots can be restored between fields; drop transient pre-packed
-        // data so a restored `pending` surface cannot reuse stale words.
-        self.forget_packed();
     }
 
-    fn forget_packed(&mut self) {
+    /// Whatever replaces `pending` other than a render has to call this: the
+    /// words are of the picture that was there.
+    pub(super) fn forget_packed(&mut self) {
         if let Some(packed) = self.queue.packed_commit.take() {
             self.queue.recycle_packed_buf(packed.into_buf());
         }
@@ -236,14 +235,9 @@ impl Pvr {
         if let Some(surface) = self.pending.take() {
             let (start, len) = surface.extent();
             let vram = vram.written(start, len);
-            let spare = if packed.is_none() {
-                self.queue.packed_buf.take()
-            } else {
-                None
-            };
-            if let Some(buf) = surface.commit_with_packed(vram, packed, spare) {
-                self.queue.recycle_packed_buf(buf);
-            }
+            let spare = self.queue.packed_buf.take().unwrap_or_default();
+            let buf = surface.commit_with_packed(vram, packed, spare);
+            self.queue.recycle_packed_buf(buf);
         }
     }
 
@@ -259,10 +253,6 @@ impl Pvr {
         if !overlap {
             let _span = span(Span::HostDraw);
             self.finish_render();
-        }
-        if !self.queue.enabled {
-            // As at the end of a field.
-            self.forget_packed();
         }
     }
 
@@ -348,6 +338,8 @@ impl Pvr {
 mod tests {
     use super::super::gpu::NUDGE;
     use super::*;
+    use crate::snapshot::Field;
+    use retroflux_state::{Reader, Writer};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         sync::mpsc::channel,
@@ -375,6 +367,72 @@ mod tests {
         p.queue.packed_commit = None;
     }
 
+    /// Draw to a small 565 picture at 0x20000.
+    fn aim(p: &mut Pvr, vram: &mut Vram) {
+        for (addr, value) in [
+            (0x13c, 1),
+            (0x68, 63 << 16),
+            (0x6c, 31 << 16),
+            (0x48, 1),
+            (0x4c, 16),
+            (0x60, 0x10000),
+        ] {
+            p.write(addr, value, vram);
+        }
+    }
+
+    /// Cover it in green or black.
+    fn cover(green: bool) -> Pass {
+        let mut pass = Pass::default();
+        let mut t = Triangle::default();
+        t.m.isp = 7 << 29;
+        t.m.tsp[0] = 1 << 29;
+        for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (128., 0.), (0., 128.)]) {
+            (v.x, v.y, v.z) = (x, y, 1.);
+            v.attr[0].color = [0., f32::from(u8::from(green)), 0., 1.];
+        }
+        pass.triangles = vec![t];
+        pass
+    }
+
+    #[test]
+    fn a_picture_packed_in_one_field_lands_in_the_next() {
+        let mut p = Pvr::default();
+        let mut vram = Vram::default();
+        aim(&mut p, &mut vram);
+        p.begin_field();
+        p.submit(&mut vram, vec![cover(true)]);
+        p.end_field(&mut vram);
+        assert!(p.queue.packed_commit.is_some());
+        p.begin_field();
+        p.complete_render(&mut vram);
+        p.end_field(&mut vram);
+        assert_eq!([vram[0x20000], vram[0x20001]], [0xe0, 7]);
+        assert!(p.queue.packed_commit.is_none());
+    }
+
+    #[test]
+    fn a_restored_picture_does_not_land_as_the_one_it_replaced() {
+        let mut vram = Vram::default();
+        let mut waiting = |green| {
+            let mut p = Pvr::default();
+            aim(&mut p, &mut vram);
+            p.begin_field();
+            p.submit(&mut vram, vec![cover(green)]);
+            p.end_field(&mut vram);
+            p.remaining = Some(1);
+            p
+        };
+        let (mut p, saved) = (waiting(false), waiting(true));
+        let mut state = vec![0; saved.size()];
+        let mut writer = Writer::new(&mut state[..]);
+        saved.save(&mut writer).unwrap();
+        writer.finish().unwrap();
+        p.load(&mut Reader::new(&state[..])).unwrap();
+        p.complete_render(&mut vram);
+        assert_eq!([vram[0x20000], vram[0x20001]], [0xe0, 7]);
+    }
+
     #[test]
     fn failed_render_does_not_leave_an_unrestorable_timer() {
         let mut p = Pvr::default();
@@ -391,29 +449,11 @@ mod tests {
     fn one_thread_serves_every_field_even_after_a_panic() {
         let mut p = Pvr::default();
         let mut vram = Vram::default();
-        for (addr, value) in [
-            (0x13c, 1),
-            (0x68, 63 << 16),
-            (0x6c, 31 << 16),
-            (0x48, 1),
-            (0x4c, 16),
-            (0x60, 0x10000),
-        ] {
-            p.write(addr, value, &mut vram);
-        }
+        aim(&mut p, &mut vram);
         // One picture in each color, then what the guest finds in memory.
         let mut draw = |p: &mut Pvr, green: bool, end_early: bool| {
-            let mut pass = Pass::default();
-            let mut t = Triangle::default();
-            t.m.isp = 7 << 29;
-            t.m.tsp[0] = 1 << 29;
-            for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (128., 0.), (0., 128.)]) {
-                (v.x, v.y, v.z) = (x, y, 1.);
-                v.attr[0].color = [0., f32::from(u8::from(green)), 0., 1.];
-            }
-            pass.triangles = vec![t];
             p.begin_field();
-            p.submit(&mut vram, vec![pass]);
+            p.submit(&mut vram, vec![cover(green)]);
             assert!(!matches!(p.queue.active, Render::Idle));
             if end_early {
                 p.end_field(&mut vram);
