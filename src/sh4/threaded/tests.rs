@@ -187,6 +187,28 @@ fn arithmetic_matches_in_every_mode_and_at_every_edge() {
     }
 }
 
+/// Runs are found by the addresses of their handlers, which only works while
+/// each handler has a single one.
+#[test]
+fn common_runs_and_divisions_are_found_in_decoded_code() {
+    let mut board = Board::default();
+    // MOV.L @(4,R1),R2; ADD #1,R2; CMP/GE R3,R2; BF; then ROTCL R1 and
+    // DIV1 R3,R2 four times, and RTS; NOP.
+    let mut code = vec![0x5211, 0x7201, 0x3233, 0x8bfb];
+    code.extend([0x4124, 0x3234].repeat(4));
+    code.extend([0x000b, 0x0009]);
+    for (at, &op) in (0x8c01_0000..).step_by(2).zip(&code) {
+        board.write16(at, op).unwrap();
+    }
+    board.refresh_direct_ram();
+    let mut cache = BlockCache::default();
+    assert!(cache.compile(0, 0x8c01_0000, 0, &Timing::default(), &mut board));
+    assert!(!cache.fused.is_empty(), "no run");
+    let runs = cache.fused.len();
+    assert!(cache.compile(0, 0x8c01_0008, 0, &Timing::default(), &mut board));
+    assert_eq!(cache.fused[runs].len, 8, "no division");
+}
+
 #[test]
 fn divisions_end_as_their_steps_do() {
     let mut random = generator();
@@ -225,9 +247,9 @@ fn divisions_end_as_their_steps_do() {
             .iter_mut()
             .take(count as usize)
         {
-            pair[0].handler = op_rotcl::<Dispatch>;
+            pair[0].handler = alone::<fused::op_rotcl>;
             pair[0].data = pack(1, 2, 0, 0);
-            pair[1].handler = op_div1::<Dispatch>;
+            pair[1].handler = alone::<fused::op_div1>;
             pair[1].data = pack(2, 3, 0, 0);
         }
         let end = AT + 2 * count as usize;
@@ -240,7 +262,7 @@ fn divisions_end_as_their_steps_do() {
             let left = next(&mut cpu, &mut board, &arena, AT, 100);
             (left, cpu)
         };
-        let stepped = run(op_rotcl::<Dispatch>);
+        let stepped = run(alone::<fused::op_rotcl>);
         assert_eq!(run(op_divide), stepped, "{count} steps of {cpu:x?}");
         let state = Division {
             low: cpu.r[1],

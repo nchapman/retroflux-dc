@@ -50,8 +50,8 @@ As in Flycast, memory is coherent. See the Caches section of `docs/sh4-probe.md`
 
 - Drawing on the GPU, then uploading only changed 4 KiB VRAM pages that a scene's textures can read. See `docs/pvr.md`.
 - Running the CPU past deadlines while devices only count down, and waiting for a render only when something touches its picture.
-- Running common sequences of up to four ops without a jump between them. Longer sequences gained at most 2%; stopping at pairs cost 4 to 8%.
-- Dropping SH-4 cache emulation, and choosing the 800 most useful fused runs from traces of ten games. 1,200 gained nothing more.
+- Running common sequences of up to eight ops without a jump between them, as one function each. Check that with `nm` and a sample: over half used to be stubs that jumped to shared parts, which hid what longer runs gain. Runs are found by handler address, so take those of ops in `code!` only through `alone`.
+- Dropping SH-4 cache emulation, and choosing the 1,200 most useful fused runs from traces of ten games.
 - Passing over loops that wait or count, including those that poll the BIOS disc server until a timer runs out. In four of the ten games these are 42 to 68% of all SH-4 cycles.
 - Keeping the GPU from powering down while the CPU waits for a late render, and staging uploads in reused memory.
 - Running sound hardware on a worker, and decompressing the next disc hunk ahead of time.

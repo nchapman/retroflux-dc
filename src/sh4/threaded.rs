@@ -18,6 +18,7 @@ mod fused;
 #[cfg(test)]
 mod tests;
 
+use self::fused::alone;
 use super::control::Flow;
 use super::timing::{self, Handler as Class, Timing};
 use super::{BLOCKED, Bus, Cpu, Fault};
@@ -711,7 +712,7 @@ impl BlockCache {
             if timing == Timing::default() {
                 let data = pack(0, 0, total_cycles as u16, pc);
                 code.push(Op {
-                    handler: op_end_chain,
+                    handler: alone::<fused::op_end_chain>,
                     data,
                 });
                 code.push(LINK);
@@ -887,10 +888,10 @@ fn decode_exit(
             cycles += extra;
             code.extend(slot);
             if op & 0x1000 != 0 {
-                code.push(at(op_set_pr::<Dispatch>, pack(0, 0, 0, base)));
+                code.push(at(alone::<fused::op_set_pr>, pack(0, 0, 0, base)));
             }
             code.push(at(
-                op_end_chain,
+                alone::<fused::op_end_chain>,
                 pack(0, 0, cycles_at(&start, cycles), target),
             ));
             code.push(LINK);
@@ -903,13 +904,13 @@ fn decode_exit(
             let (fall, extra, _) = fold_trampoline(board, timing, pc, after, !folded);
             cycles += extra;
             let handler: Handler = match (writes.t, clear) {
-                (false, false) => op_end_bt,
-                (false, true) => op_end_bf,
-                (true, false) => op_end_saved_bt,
-                (true, true) => op_end_saved_bf,
+                (false, false) => alone::<fused::op_end_bt>,
+                (false, true) => alone::<fused::op_end_bf>,
+                (true, false) => alone::<fused::op_end_saved_bt>,
+                (true, true) => alone::<fused::op_end_saved_bf>,
             };
             if writes.t {
-                code.push(at(op_save_t::<Dispatch>, 0));
+                code.push(at(alone::<fused::op_save_t>, 0));
             }
             code.extend(slot);
             code.push(at(handler, pack(0, 0, cycles_at(&start, cycles), target)));
@@ -917,13 +918,13 @@ fn decode_exit(
         }
         RTS | RTE => {
             let handler: Handler = if op == RTE {
-                code.push(at(op_restore::<Dispatch>, 0));
+                code.push(at(alone::<fused::op_restore>, 0));
                 op_end_rte
             } else if writes.pr {
-                code.push(at(op_save_pr::<Dispatch>, 0));
-                op_end_indirect
+                code.push(at(alone::<fused::op_save_pr>, 0));
+                alone::<fused::op_end_indirect>
             } else {
-                op_end_rts
+                alone::<fused::op_end_rts>
             };
             code.extend(slot);
             code.push(at(handler, pack(0, 0, cycles_at(&start, cycles), 0)));
@@ -935,18 +936,18 @@ fn decode_exit(
             // BSRF is too rare for an exit of its own.
             let handler: Handler = if writes.registers >> n & 1 != 0 || (relative && call) {
                 let save = if relative {
-                    op_save_rel::<Dispatch>
+                    alone::<fused::op_save_rel>
                 } else {
-                    op_save_reg::<Dispatch>
+                    alone::<fused::op_save_reg>
                 };
                 code.push(at(save, pack(n, 0, u16::from(call), base)));
-                op_end_indirect
+                alone::<fused::op_end_indirect>
             } else if relative {
-                op_end_braf
+                alone::<fused::op_end_braf>
             } else if call {
-                op_end_jsr
+                alone::<fused::op_end_jsr>
             } else {
-                op_end_jmp
+                alone::<fused::op_end_jmp>
             };
             code.extend(slot);
             code.push(at(handler, pack(n, 0, cycles_at(&start, cycles), base)));
@@ -954,7 +955,7 @@ fn decode_exit(
         }
         _ => {
             let handler: Handler = match op & 0xf0ff {
-                0x400e => op_end_ldc_sr,
+                0x400e => alone::<fused::op_end_ldc_sr>,
                 0x4007 => op_end_ldc_l_sr,
                 0x406a => op_end_lds_fpscr,
                 0x4066 => op_end_lds_l_fpscr,
@@ -1020,7 +1021,7 @@ fn fold_trampoline(
 fn decode(board: &mut Board, op: u16, pc: u32, idx: u16, mode: &mut Mode) -> Option<Option<Op>> {
     macro_rules! at {
         ($handler:ident, $data:expr) => {
-            ($handler::<Dispatch> as Handler, $data)
+            (alone::<fused::$handler> as Handler, $data)
         };
     }
     let rn = ((op >> 8) & 15) as u8;
@@ -1354,6 +1355,7 @@ fn follow_link(
     left
 }
 
+#[inline(always)]
 fn op_end_chain(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1366,6 +1368,7 @@ fn op_end_chain(
     follow_link(cpu, board, arena, ip, left, || unpack_imm(d))
 }
 
+#[inline(always)]
 fn op_set_pr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1402,6 +1405,7 @@ fn end_conditional(
 
 macro_rules! conditional_exits {
     ($($op:ident |$cpu:ident| $taken:expr;)*) => {$(
+        #[inline(always)]
         fn $op(
             $cpu: &mut Cpu,
             board: &mut Board,
@@ -1426,6 +1430,7 @@ conditional_exits! {
 // A branch reads what decides it before its slot runs. These keep that for
 // the exit, when the slot may change it.
 
+#[inline(always)]
 fn op_save_t<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1438,6 +1443,7 @@ fn op_save_t<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_save_pr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1451,6 +1457,7 @@ fn op_save_pr<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_save_reg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1464,6 +1471,7 @@ fn op_save_reg<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_save_rel<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1524,6 +1532,7 @@ fn find_target(
     left
 }
 
+#[inline(always)]
 fn op_end_indirect(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1540,6 +1549,7 @@ fn op_end_indirect(
     follow_target(cpu, board, arena, ip, left, target)
 }
 
+#[inline(always)]
 fn op_end_rts(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1553,6 +1563,7 @@ fn op_end_rts(
     follow_target(cpu, board, arena, ip, left, target)
 }
 
+#[inline(always)]
 fn op_end_jmp(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1566,6 +1577,7 @@ fn op_end_jmp(
     follow_target(cpu, board, arena, ip, left, target)
 }
 
+#[inline(always)]
 fn op_end_jsr(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1580,6 +1592,7 @@ fn op_end_jsr(
     follow_target(cpu, board, arena, ip, left, target)
 }
 
+#[inline(always)]
 fn op_end_braf(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1637,6 +1650,7 @@ fn write_sr(
     follow_status(cpu, board, arena, ip, left, unpack_imm(d))
 }
 
+#[inline(always)]
 fn op_end_ldc_sr(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1715,6 +1729,7 @@ fn op_end_lds_l_fpscr(
 }
 
 /// RTE before its slot, which sees the restored SR but the old registers.
+#[inline(always)]
 fn op_restore<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1765,6 +1780,7 @@ const fn target_key(pc: u32, fpscr_key: u32, epoch: u32) -> u64 {
     pc as u64 | ((fpscr_key | epoch << 21) as u64) << 32
 }
 
+#[inline(always)]
 fn op_clrt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1776,6 +1792,7 @@ fn op_clrt<N: Follow>(
     cpu.sr &= !1;
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_sett<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1787,6 +1804,7 @@ fn op_sett<N: Follow>(
     cpu.sr |= 1;
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_clrmac<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1799,6 +1817,7 @@ fn op_clrmac<N: Follow>(
     cpu.macl = 0;
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_div0u<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1810,6 +1829,7 @@ fn op_div0u<N: Follow>(
     cpu.sr &= !0x301;
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_div0s<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1823,6 +1843,7 @@ fn op_div0s<N: Follow>(
     cpu.sr = (cpu.sr & !0x301) | (q << 8) | (m << 9) | (q ^ m);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_div1<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1847,6 +1868,7 @@ fn op_div1<N: Follow>(
     cpu.sr = (cpu.sr & !0x101) | ((q as u32) << 8) | u32::from(q == m);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_rotcl<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -1877,8 +1899,8 @@ fn division_steps(ops: &[Op]) -> usize {
         return 0;
     }
     let same = |[shift, step]: &&[Op; 2]| {
-        is(shift, op_rotcl::<Dispatch>)
-            && is(step, op_div1::<Dispatch>)
+        is(shift, alone::<fused::op_rotcl>)
+            && is(step, alone::<fused::op_div1>)
             && unpack_rn(shift.data) == low
             && registers(step) == (high, divisor)
     };
@@ -1987,6 +2009,7 @@ fn op_divide(
     next(cpu, board, arena, ip + 2 * count as usize - 1, cycles)
 }
 
+#[inline(always)]
 fn op_rotcr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2002,6 +2025,7 @@ fn op_rotcr<N: Follow>(
     cpu.sr = (cpu.sr & !1) | (x & 1);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_rotl<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2016,6 +2040,7 @@ fn op_rotl<N: Follow>(
     cpu.sr = (cpu.sr & !1) | (x >> 31);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_rotr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2030,6 +2055,7 @@ fn op_rotr<N: Follow>(
     cpu.sr = (cpu.sr & !1) | (x & 1);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_addc<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2044,6 +2070,7 @@ fn op_addc<N: Follow>(
     cpu.sr = (cpu.sr & !1) | ((sum >> 32) as u32);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_subc<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2062,6 +2089,7 @@ fn op_subc<N: Follow>(
     cpu.sr = (cpu.sr & !1) | u32::from(o1 || o2);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_xtrct<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2074,6 +2102,7 @@ fn op_xtrct<N: Follow>(
     cpu.r[n] = (cpu.r[unpack_rm(d)] << 16) | (cpu.r[n] >> 16);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_negc<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2088,6 +2117,7 @@ fn op_negc<N: Follow>(
     cpu.sr = (cpu.sr & !1) | u32::from(below || further);
     N::go(cpu, board, arena, ip, cycles)
 }
+#[inline(always)]
 fn op_cmp_str<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2103,6 +2133,7 @@ fn op_cmp_str<N: Follow>(
 
 // ===== Universal Fallbacks =====
 
+#[inline(always)]
 fn op_fallback_alu<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2115,6 +2146,7 @@ fn op_fallback_alu<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fallback_fpu<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2129,6 +2161,7 @@ fn op_fallback_fpu<N: Follow>(
     next_if_current::<N>(cpu, board, arena, ip, cycles, d)
 }
 
+#[inline(always)]
 fn op_pref<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2144,6 +2177,7 @@ fn op_pref<N: Follow>(
     next_if_current::<N>(cpu, board, arena, ip, cycles, d)
 }
 
+#[inline(always)]
 fn op_fallback_any<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2162,6 +2196,7 @@ fn op_fallback_any<N: Follow>(
 
 // ===== Hot ALU Handlers =====
 
+#[inline(always)]
 fn op_mov_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2174,6 +2209,7 @@ fn op_mov_imm<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_mov<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2186,6 +2222,7 @@ fn op_mov<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_movt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2198,6 +2235,7 @@ fn op_movt<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_add_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2211,6 +2249,7 @@ fn op_add_imm<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_add<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2224,6 +2263,7 @@ fn op_add<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_sub<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2237,6 +2277,7 @@ fn op_sub<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_dt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2252,6 +2293,7 @@ fn op_dt<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_neg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2264,6 +2306,7 @@ fn op_neg<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_not<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2276,6 +2319,7 @@ fn op_not<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_and<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2289,6 +2333,7 @@ fn op_and<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_or<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2302,6 +2347,7 @@ fn op_or<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_xor<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2315,6 +2361,7 @@ fn op_xor<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_and_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2327,6 +2374,7 @@ fn op_and_imm<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_or_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2339,6 +2387,7 @@ fn op_or_imm<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_xor_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2351,6 +2400,7 @@ fn op_xor_imm<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_tst<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2364,6 +2414,7 @@ fn op_tst<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_tst_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2377,6 +2428,7 @@ fn op_tst_imm<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_eq_imm<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2389,6 +2441,7 @@ fn op_cmp_eq_imm<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_eq<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2401,6 +2454,7 @@ fn op_cmp_eq<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_hs<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2413,6 +2467,7 @@ fn op_cmp_hs<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_hi<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2425,6 +2480,7 @@ fn op_cmp_hi<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_ge<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2437,6 +2493,7 @@ fn op_cmp_ge<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_gt<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2449,6 +2506,7 @@ fn op_cmp_gt<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_pz<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2461,6 +2519,7 @@ fn op_cmp_pz<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_cmp_pl<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2473,6 +2532,7 @@ fn op_cmp_pl<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_extu_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2485,6 +2545,7 @@ fn op_extu_b<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_extu_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2497,6 +2558,7 @@ fn op_extu_w<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_exts_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2509,6 +2571,7 @@ fn op_exts_b<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_exts_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2521,6 +2584,7 @@ fn op_exts_w<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_swap_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2534,6 +2598,7 @@ fn op_swap_b<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_swap_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2546,6 +2611,7 @@ fn op_swap_w<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shll<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2561,6 +2627,7 @@ fn op_shll<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shlr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2576,6 +2643,7 @@ fn op_shlr<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shar<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2591,6 +2659,7 @@ fn op_shar<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shll2<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2604,6 +2673,7 @@ fn op_shll2<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shll8<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2617,6 +2687,7 @@ fn op_shll8<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shll16<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2630,6 +2701,7 @@ fn op_shll16<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shlr2<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2643,6 +2715,7 @@ fn op_shlr2<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shlr8<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2656,6 +2729,7 @@ fn op_shlr8<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shlr16<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2669,6 +2743,7 @@ fn op_shlr16<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shad<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2690,6 +2765,7 @@ fn op_shad<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_shld<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2711,6 +2787,7 @@ fn op_shld<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_mul_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2723,6 +2800,7 @@ fn op_mul_l<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_mulu_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2735,6 +2813,7 @@ fn op_mulu_w<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_muls_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2747,6 +2826,7 @@ fn op_muls_w<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_dmulu_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -2761,6 +2841,7 @@ fn op_dmulu_l<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_dmuls_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3013,6 +3094,7 @@ fn slow_write_pre8(
 
 // ===== Hot Transfer Handlers (no stack frame when RAM is direct) =====
 
+#[inline(always)]
 fn op_load_pc_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3029,6 +3111,7 @@ fn op_load_pc_l<N: Follow>(
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_pc_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3045,6 +3128,7 @@ fn op_load_pc_w<N: Follow>(
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_disp_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3061,6 +3145,7 @@ fn op_load_disp_l<N: Follow>(
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_store_disp_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3077,6 +3162,7 @@ fn op_store_disp_l<N: Follow>(
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_load_disp_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3093,6 +3179,7 @@ fn op_load_disp_w<N: Follow>(
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_store_disp_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3109,6 +3196,7 @@ fn op_store_disp_w<N: Follow>(
     slow_write16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_load_disp_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3125,6 +3213,7 @@ fn op_load_disp_b<N: Follow>(
     slow_read8_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_store_disp_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3141,6 +3230,7 @@ fn op_store_disp_b<N: Follow>(
     slow_write8(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_load_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3157,6 +3247,7 @@ fn op_load_l<N: Follow>(
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3173,6 +3264,7 @@ fn op_load_w<N: Follow>(
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3189,6 +3281,7 @@ fn op_load_b<N: Follow>(
     slow_read8_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_store_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3205,6 +3298,7 @@ fn op_store_l<N: Follow>(
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_store_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3221,6 +3315,7 @@ fn op_store_w<N: Follow>(
     slow_write16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_store_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3237,6 +3332,7 @@ fn op_store_b<N: Follow>(
     slow_write8(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_load_post_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3255,6 +3351,7 @@ fn op_load_post_l<N: Follow>(
     slow_read_post32(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_post_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3273,6 +3370,7 @@ fn op_load_post_w<N: Follow>(
     slow_read_post16(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_post_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3291,6 +3389,7 @@ fn op_load_post_b<N: Follow>(
     slow_read_post8(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_store_pre_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3309,6 +3408,7 @@ fn op_store_pre_l<N: Follow>(
     slow_write_pre32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_store_pre_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3327,6 +3427,7 @@ fn op_store_pre_w<N: Follow>(
     slow_write_pre16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_store_pre_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3345,6 +3446,7 @@ fn op_store_pre_b<N: Follow>(
     slow_write_pre8(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_load_idx_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3361,6 +3463,7 @@ fn op_load_idx_l<N: Follow>(
     slow_read32_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_idx_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3377,6 +3480,7 @@ fn op_load_idx_w<N: Follow>(
     slow_read16_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_load_idx_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3393,6 +3497,7 @@ fn op_load_idx_b<N: Follow>(
     slow_read8_r(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_store_idx_l<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3409,6 +3514,7 @@ fn op_store_idx_l<N: Follow>(
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_store_idx_w<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3425,6 +3531,7 @@ fn op_store_idx_w<N: Follow>(
     slow_write16(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_store_idx_b<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3446,6 +3553,7 @@ fn op_store_idx_b<N: Follow>(
 /// STC or STS, and the form that pushes.
 macro_rules! readable {
     ($($read:ident $push:ident |$cpu:ident, $d:ident| $register:expr;)*) => {$(
+        #[inline(always)]
         fn $read<N: Follow>(
             $cpu: &mut Cpu,
             board: &mut Board,
@@ -3458,6 +3566,7 @@ macro_rules! readable {
             N::go($cpu, board, arena, ip, cycles)
         }
 
+        #[inline(always)]
         fn $push<N: Follow>(
             $cpu: &mut Cpu,
             board: &mut Board,
@@ -3481,6 +3590,7 @@ macro_rules! readable {
 /// LDC or LDS, and the form that pops.
 macro_rules! writable {
     ($($write:ident $pop:ident $slow:ident |$cpu:ident, $d:ident| $register:expr;)*) => {$(
+        #[inline(always)]
         fn $write<N: Follow>(
             $cpu: &mut Cpu,
             board: &mut Board,
@@ -3493,6 +3603,7 @@ macro_rules! writable {
             N::go($cpu, board, arena, ip, cycles)
         }
 
+        #[inline(always)]
         fn $pop<N: Follow>(
             $cpu: &mut Cpu,
             board: &mut Board,
@@ -3569,6 +3680,7 @@ writable! {
 macro_rules! gbr_transfers {
     ($($load:ident $try_read:ident $slow_read:ident $signed:ty,
        $store:ident $try_write:ident $slow_write:ident $width:ty;)*) => {$(
+        #[inline(always)]
         fn $load<N: Follow>(
             cpu: &mut Cpu,
             board: &mut Board,
@@ -3585,6 +3697,7 @@ macro_rules! gbr_transfers {
             $slow_read(cpu, board, arena, ip, cycles, d, addr)
         }
 
+        #[inline(always)]
         fn $store<N: Follow>(
             cpu: &mut Cpu,
             board: &mut Board,
@@ -3610,6 +3723,7 @@ gbr_transfers! {
 }
 
 /// OCBI, OCBP or OCBWB: no effect without a cache, but the address may fault.
+#[inline(always)]
 fn op_ocb<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3664,6 +3778,7 @@ fn moderate(a: f32, b: f32) -> bool {
 }
 
 /// Anything `Cpu::fpu` does without accessing memory.
+#[inline(always)]
 fn op_slow_fpu<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3724,6 +3839,7 @@ fn root_chopped(a: f32) -> f32 {
 
 macro_rules! arithmetic {
     ($($op:ident |$a:ident, $b:ident| $result:expr, if $plain:expr;)*) => {$(
+        #[inline(always)]
         fn $op<N: Follow>(
             cpu: &mut Cpu,
             board: &mut Board,
@@ -3767,6 +3883,7 @@ arithmetic! {
 
 macro_rules! multiply_add {
     ($($op:ident |$a:ident, $b:ident, $c:ident| $result:expr;)*) => {$(
+        #[inline(always)]
         fn $op<N: Follow>(
             cpu: &mut Cpu,
             board: &mut Board,
@@ -3796,6 +3913,7 @@ multiply_add! {
 
 macro_rules! comparisons {
     ($($op:ident |$a:ident, $b:ident| $result:expr;)*) => {$(
+        #[inline(always)]
         fn $op<N: Follow>(
             cpu: &mut Cpu,
             board: &mut Board,
@@ -3822,6 +3940,7 @@ comparisons! {
 
 macro_rules! roots {
     ($($op:ident |$a:ident| $result:expr;)*) => {$(
+        #[inline(always)]
         fn $op<N: Follow>(
             cpu: &mut Cpu,
             board: &mut Board,
@@ -3849,6 +3968,7 @@ roots! {
     op_fsrra_chop |a| chop(1. / f64::from(root_chopped(a)), || true);
 }
 
+#[inline(always)]
 fn op_float<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3861,6 +3981,7 @@ fn op_float<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_float_chop<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3874,6 +3995,7 @@ fn op_float_chop<N: Follow>(
 }
 
 /// Truncates in every rounding mode, and denormals to zero either way.
+#[inline(always)]
 fn op_ftrc<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3887,6 +4009,7 @@ fn op_ftrc<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fsca<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3937,6 +4060,7 @@ fn vector(bank: &[u32; 16], index: usize) -> Vector {
     bank.as_chunks().0[index & 3]
 }
 
+#[inline(always)]
 fn op_fipr<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -3960,6 +4084,7 @@ fn op_fipr<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_ftrv<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4014,6 +4139,7 @@ fn ordinary_chopped(v: f32) -> bool {
     v.is_finite() & ((v.abs() >= f32::MIN_POSITIVE) | (v == 0.))
 }
 
+#[inline(always)]
 fn op_fipr_chop<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4037,6 +4163,7 @@ fn op_fipr_chop<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_ftrv_chop<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4084,6 +4211,7 @@ fn set_pair(cpu: &mut Cpu, reg: usize, value: u64) {
     bank[reg | 1] = (value >> 32) as u32;
 }
 
+#[inline(always)]
 fn op_fmov32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4096,6 +4224,7 @@ fn op_fmov32<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fmov64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4228,6 +4357,7 @@ fn slow_fstore_pre64(
     next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
 }
 
+#[inline(always)]
 fn op_frchg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4241,6 +4371,7 @@ fn op_frchg<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fschg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4253,6 +4384,7 @@ fn op_fschg<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fload32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4269,6 +4401,7 @@ fn op_fload32<N: Follow>(
     slow_fload32(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_fload64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4285,6 +4418,7 @@ fn op_fload64<N: Follow>(
     slow_fload64(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_fload_post32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4303,6 +4437,7 @@ fn op_fload_post32<N: Follow>(
     slow_fload_post32(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_fload_post64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4321,6 +4456,7 @@ fn op_fload_post64<N: Follow>(
     slow_fload_post64(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_fload_idx32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4337,6 +4473,7 @@ fn op_fload_idx32<N: Follow>(
     slow_fload32(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_fload_idx64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4353,6 +4490,7 @@ fn op_fload_idx64<N: Follow>(
     slow_fload64(cpu, board, arena, ip, cycles, d, addr)
 }
 
+#[inline(always)]
 fn op_fstore32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4369,6 +4507,7 @@ fn op_fstore32<N: Follow>(
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_fstore64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4385,6 +4524,7 @@ fn op_fstore64<N: Follow>(
     slow_fstore64(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_fstore_pre32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4403,6 +4543,7 @@ fn op_fstore_pre32<N: Follow>(
     slow_write_pre32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_fstore_pre64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4421,6 +4562,7 @@ fn op_fstore_pre64<N: Follow>(
     slow_fstore_pre64(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_fstore_idx32<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4437,6 +4579,7 @@ fn op_fstore_idx32<N: Follow>(
     slow_write32(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_fstore_idx64<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4453,6 +4596,7 @@ fn op_fstore_idx64<N: Follow>(
     slow_fstore64(cpu, board, arena, ip, cycles, d, addr, val)
 }
 
+#[inline(always)]
 fn op_fsts<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4465,6 +4609,7 @@ fn op_fsts<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_flds<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4477,6 +4622,7 @@ fn op_flds<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fneg<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4489,6 +4635,7 @@ fn op_fneg<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fabs<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4501,6 +4648,7 @@ fn op_fabs<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fldi0<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
@@ -4513,6 +4661,7 @@ fn op_fldi0<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
+#[inline(always)]
 fn op_fldi1<N: Follow>(
     cpu: &mut Cpu,
     board: &mut Board,
