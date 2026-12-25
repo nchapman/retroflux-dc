@@ -1,6 +1,6 @@
 //! Prove that a loop does nothing but wait or count, and say where it gets.
 //!
-//! Two laps are interpreted on the side, or four if it reads a timer. A value may differ between them by a
+//! Two laps are interpreted on the side. A value may differ between them by a
 //! step, as long as only operations that carry a step through unchanged use
 //! it: moves, sums, and stores of whole words. If the step from the first lap
 //! to the second is the one that the first started with, each later lap adds
@@ -8,17 +8,29 @@
 //! Comparisons of such values limit how many laps that is true for.
 //!
 //! A loop may also wait for a timer. Then nothing else may change from lap to
-//! lap, and the step is what one count more or less makes of a value.
+//! lap but what it makes of the count. Such a lap starts where it reads that,
+//! after a lead of some instructions. `range` proves for how many counts it
+//! goes the same way, and another lap on the side says what it leaves.
 //!
 //! The ordinary interpreter supplies the results and costs, so this checks
 //! only the algebra (Flycast 6c97987, core/hw/sh4/interpr/sh4_opcodes.cpp,
 //! flyinghead and contributors, GPL v2).
 use super::{Bus, Cpu, Fault, reios::Answer};
 use crate::board::Access;
+use range::{Values, Varied};
 use std::cell::RefCell;
 
-/// How many instructions a lap can have.
+mod range;
+
+/// How many instructions a lap can have, and one that reads a timer. Such
+/// loops often divide by software.
 const LONGEST: usize = 160;
+const LONGEST_WAIT: usize = 400;
+
+/// Stands for the place of any timer.
+const TIMER: u32 = u32::MAX;
+/// More cycles than a field has.
+const FIELD: u64 = 4_000_000;
 
 /// Memory that only the CPU changes until the next deadline.
 pub(crate) trait Still {
@@ -85,7 +97,7 @@ struct Store {
 
 struct Trial<'a, M> {
     memory: &'a M,
-    /// Every store so far, over both laps.
+    /// Every store so far, over all laps.
     stores: Vec<Store>,
     /// Everything read from memory as it was at the start.
     reads: RefCell<Vec<(u32, usize, u32)>>,
@@ -95,16 +107,36 @@ struct Trial<'a, M> {
     /// Words fetched and loaded by the current instruction.
     code: Vec<u16>,
     loads: Vec<u32>,
+    /// Where those are.
+    places: Vec<u32>,
     /// BIOS calls, with the CPU that made them.
     calls: Vec<(Cpu, Answer)>,
     /// Timers read, by which instruction, and how many counts from now.
     timers: Vec<(u32, usize, Counter)>,
-    later: u32,
+    /// What a timer reads, if not what it does now.
+    count: Option<u32>,
     at: usize,
     changed: bool,
 }
 
-impl<M: Still> Trial<'_, M> {
+impl<'a, M: Still> Trial<'a, M> {
+    fn new(memory: &'a M) -> Self {
+        Self {
+            memory,
+            stores: Vec::with_capacity(64),
+            reads: RefCell::new(Vec::with_capacity(4 * LONGEST)),
+            words: RefCell::new(Vec::with_capacity(4 * LONGEST)),
+            code: Vec::with_capacity(LONGEST_WAIT),
+            loads: Vec::with_capacity(LONGEST),
+            places: Vec::with_capacity(LONGEST),
+            calls: Vec::new(),
+            timers: Vec::new(),
+            count: None,
+            at: 0,
+            changed: false,
+        }
+    }
+
     fn read(&self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
         let (place, value) = self.memory.look(addr, size, access)?;
         let overlaps =
@@ -130,10 +162,13 @@ impl<M: Still> Trial<'_, M> {
             self.timers.push((addr, self.at, timer));
             // Not a load that is the same each time.
             self.loads.push(0);
-            return Ok(timer.count.wrapping_sub(self.later));
+            self.places.push(TIMER);
+            return Ok(self.count.unwrap_or(timer.count));
         }
         let value = self.read(addr, size, Access::Read)?;
         self.loads.push(value);
+        self.places
+            .push(self.memory.look(addr, size, Access::Read)?.0);
         Ok(value)
     }
 
@@ -322,25 +357,35 @@ fn repeats(op: u16, r: &[u32; 16], step: &[u32; 16], loads: bool) -> Option<u64>
     }
 }
 
-/// The registers after an instruction, and what they gain each lap. If the
-/// loop reads a timer, what they gain by each count since the first lap, as
-/// read in the same lap and in the one before.
+/// The CPU after an instruction, and what its registers gain each lap.
 struct Step {
-    elapsed: u64,
     cpu: Cpu,
     gain: [u32; 16],
-    before: [u32; 16],
 }
 
-/// The timer that a loop reads.
+/// A loop that counts: whatever differs from lap to lap does so by a step.
+struct Count {
+    steps: Vec<Step>,
+    /// What the registers gain each lap.
+    gain: [u32; 16],
+    stores: Vec<Store>,
+    /// The last lap, counted from zero, sure to go as the first did.
+    last: u64,
+}
+
+/// A loop that waits for a timer. It starts each lap by reading that.
 struct Wait {
     addr: u32,
     timer: Counter,
     deadlines: Deadlines,
-    /// When in a lap it is read.
-    start: u64,
     /// How many counts later the loop still does the same.
     last: u64,
+    /// What has been stored on the way to the first lap.
+    led: Vec<(u32, usize, u32)>,
+    /// Where a lap stores, and the size.
+    stores: Vec<(u32, usize)>,
+    /// How many laps decide what is left in memory.
+    memory: u64,
 }
 
 impl Wait {
@@ -350,23 +395,34 @@ impl Wait {
     }
 }
 
+enum Kind {
+    Count(Count),
+    Wait(Box<Wait>),
+}
+
+/// A number of whole laps, and of instructions in the next.
+pub(crate) type Place = (u64, usize);
+
+/// What the CPU holds somewhere in a loop, and what is in each place that the
+/// loop stores to: the address, size and value.
+pub(crate) type Settled = (Cpu, Vec<(u32, usize, u32)>);
+
 /// A loop that comes back to where it started with the same steps every time.
 pub(crate) struct Lap {
-    steps: Vec<Step>,
-    /// The state at the start, and what it gains each lap.
+    /// How many cycles it takes to the first lap.
+    lead: u64,
+    /// When in a lap each instruction ends.
+    ends: Vec<u64>,
+    /// The CPU at the start of the first.
     start: Cpu,
-    gain: [u32; 16],
-    stores: Vec<Store>,
     reads: Vec<(u32, usize, u32)>,
     calls: Vec<(Cpu, Answer)>,
-    /// The last lap, counted from zero, sure to go as the first did.
-    last: u64,
-    wait: Option<Wait>,
+    kind: Kind,
 }
 
 struct Traced {
-    /// When each instruction ends, and the general registers then.
-    steps: Vec<(u64, [u32; 16])>,
+    /// When each instruction ends, and what the CPU holds then.
+    steps: Vec<(u64, Values)>,
     /// The rest of the CPU after each, if asked for.
     cpus: Vec<Cpu>,
     end: Cpu,
@@ -374,10 +430,12 @@ struct Traced {
     ends: Vec<(usize, usize)>,
     code: Vec<u16>,
     loads: Vec<u32>,
+    places: Vec<u32>,
 }
 
 /// One lap from `cpu`, back to the same instruction of the same call.
 /// Most of the time there is none, so `whole` CPUs are for later laps.
+/// Unless it starts by reading a timer, it ends early where it does.
 fn trace<M: Still>(cpu: &Cpu, bus: &mut Trial<M>, whole: bool) -> Option<Traced> {
     let mut trial = cpu.clone();
     let mut cpus = Vec::new();
@@ -386,13 +444,20 @@ fn trace<M: Still>(cpu: &Cpu, bus: &mut Trial<M>, whole: bool) -> Option<Traced>
     let mut elapsed = 0;
     bus.code.clear();
     bus.loads.clear();
-    while steps.len() < LONGEST {
+    bus.places.clear();
+    let mut longest = LONGEST;
+    while steps.len() < longest {
         bus.at = steps.len();
         elapsed += u64::from(trial.step_decoded(bus).ok()?);
         if bus.changed || trial.sleeping {
             return None;
         }
-        steps.push((elapsed, trial.r));
+        match bus.timers[..] {
+            [] => {}
+            [(_, 0, _)] => longest = LONGEST_WAIT,
+            _ => return None,
+        }
+        steps.push((elapsed, Values::of(&trial)));
         if whole {
             cpus.push(trial.clone());
         }
@@ -406,6 +471,7 @@ fn trace<M: Still>(cpu: &Cpu, bus: &mut Trial<M>, whole: bool) -> Option<Traced>
                 ends,
                 code: std::mem::take(&mut bus.code),
                 loads: std::mem::take(&mut bus.loads),
+                places: std::mem::take(&mut bus.places),
             });
         }
     }
@@ -416,9 +482,9 @@ fn gains(from: &[u32; 16], to: &[u32; 16]) -> [u32; 16] {
     std::array::from_fn(|i| to[i].wrapping_sub(from[i]))
 }
 
-/// What the loop reads and leaves as it was. `None` if it also stores to its
-/// own code, even what is there, or something else than it did before.
-fn unchanged(
+/// What the loop reads but never stores. `None` if it also stores to its own
+/// code, even what is there.
+fn only_read(
     memory: &impl Still,
     stores: &[Store],
     mut reads: Vec<(u32, usize, u32)>,
@@ -435,17 +501,6 @@ fn unchanged(
             }
         }
     }
-    for (i, store) in stores.iter().enumerate() {
-        let places = |s: &Store| s.place;
-        if stores[i + 1..].iter().map(places).any(|p| p == store.place) {
-            continue;
-        }
-        let (_, before) = memory.look(store.addr, store.size, Access::Read).ok()?;
-        if store.value.wrapping_sub(before) != store.step {
-            return None;
-        }
-    }
-    // What the loop stores is no longer as it was read.
     reads.sort_unstable();
     reads.dedup();
     let mut stored = false;
@@ -463,29 +518,43 @@ fn unchanged(
         stored |= place != Ok(store.place) || size != store.size;
         false
     });
-    if stored {
-        return None;
-    }
-    Some(reads)
+    (!stored).then_some(reads)
+}
+
+/// Whether the first lap also stores a step more than what was there.
+fn go_on(memory: &impl Still, stores: &[Store]) -> bool {
+    stores.iter().enumerate().all(|(i, store)| {
+        let again = stores[i + 1..].iter().any(|s| s.place == store.place);
+        let before = memory.look(store.addr, store.size, Access::Read);
+        again || before.is_ok_and(|(_, value)| store.value.wrapping_sub(value) == store.step)
+    })
+}
+
+/// Whether a lap that reads something before it stores there also leaves it
+/// that way, whatever the count.
+fn leaves_what_it_reads(lap: &Traced, stores: &[Store], end: &Varied) -> bool {
+    let mut from = 0;
+    lap.ends.iter().enumerate().all(|(i, &(_, to))| {
+        let loads = lap.places[from..to].iter().zip(&lap.loads[from..to]);
+        from = to;
+        loads.into_iter().all(|(&place, &value)| {
+            let mut here = stores.iter().filter(|s| s.place == place);
+            let stored_before = here.clone().any(|s| s.at < i);
+            let last = here.next_back();
+            stored_before || last.is_none_or(|last| last.value == value && !end.holds(place))
+        })
+    })
 }
 
 impl Lap {
     /// Follow the CPU around the loop it is in, if it is in one like that.
     pub(crate) fn find(cpu: &Cpu, memory: &impl Still, deadlines: Deadlines) -> Option<Self> {
-        let mut bus = Trial {
-            memory,
-            stores: Vec::new(),
-            reads: RefCell::default(),
-            words: RefCell::default(),
-            code: Vec::new(),
-            loads: Vec::new(),
-            calls: Vec::new(),
-            timers: Vec::new(),
-            later: 0,
-            at: 0,
-            changed: false,
-        };
-        let first = trace(cpu, &mut bus, false)?;
+        let mut bus = Trial::new(memory);
+        let first = trace(cpu, &mut bus, false);
+        if let &[(_, at, _)] = &bus.timers[..] {
+            return Self::find_wait(cpu, at, memory, deadlines);
+        }
+        let first = first?;
         let half = bus.stores.len();
         let next = &first.end;
         let gain = gains(&cpu.r, &next.r);
@@ -494,9 +563,6 @@ impl Lap {
         same.r = cpu.r;
         if same != *cpu {
             return None;
-        }
-        if !bus.timers.is_empty() {
-            return Self::find_wait(cpu, bus, &first, deadlines);
         }
         let second = trace(next, &mut bus, true)?;
         if second.code != first.code || second.ends != first.ends || bus.stores.len() != 2 * half {
@@ -525,7 +591,10 @@ impl Lap {
         let mut stores = bus.stores;
         stores.truncate(half);
         let words = bus.words.into_inner();
-        let reads = unchanged(memory, &stores, bus.reads.into_inner(), &words)?;
+        if !go_on(memory, &stores) {
+            return None;
+        }
+        let reads = only_read(memory, &stores, bus.reads.into_inner(), &words)?;
 
         let mut last = u64::MAX;
         let mut before = (&cpu.r, &next.r);
@@ -537,148 +606,146 @@ impl Lap {
                 // A delayed branch changes no register that its slot uses.
                 last = last.min(repeats(op, before.0, &step, loads)?);
             }
-            before = (&first.steps[i].1, &second.steps[i].1);
+            before = (first.steps[i].1.registers(), second.steps[i].1.registers());
             from = to;
         }
         if last == 0 {
             return None;
         }
         // Only general registers differ from those of the second lap.
-        let steps = first.steps.into_iter().zip(second.cpus);
+        let ends = first.steps.iter().map(|&(elapsed, _)| elapsed).collect();
+        let steps = first.steps.iter().zip(second.cpus);
         let steps = steps
-            .map(|((elapsed, r), again)| Step {
-                elapsed,
-                gain: gains(&r, &again.r),
-                before: [0; 16],
-                cpu: Cpu { r, ..again },
+            .map(|((_, first), again)| Step {
+                gain: gains(first.registers(), &again.r),
+                cpu: Cpu {
+                    r: *first.registers(),
+                    ..again
+                },
             })
             .collect();
         Some(Self {
-            steps,
+            lead: 0,
+            ends,
             start: cpu.clone(),
-            gain,
-            stores,
             reads,
             calls: bus.calls,
-            last,
-            wait: None,
+            kind: Kind::Count(Count {
+                steps,
+                gain,
+                stores,
+                last,
+            }),
         })
     }
 
-    /// `find` for a loop that reads a timer once a lap, from its first lap.
-    /// Only what it makes of that count may differ from lap to lap.
-    fn find_wait<M: Still>(
+    /// `find` for a loop that reads a timer once a lap, the first time after
+    /// `lead` instructions. Only what it makes of that count may differ from
+    /// lap to lap.
+    fn find_wait(
         cpu: &Cpu,
-        mut bus: Trial<M>,
-        first: &Traced,
+        lead: usize,
+        memory: &impl Still,
         deadlines: Deadlines,
     ) -> Option<Self> {
-        let &[(addr, at, timer)] = &bus.timers[..] else {
+        let mut bus = Trial::new(memory);
+        let mut start = cpu.clone();
+        let mut before = 0;
+        for _ in 0..lead {
+            before += u64::from(start.step_decoded(&mut bus).ok()?);
+        }
+        let led = std::mem::take(&mut bus.stores);
+        bus.stores.clone_from(&led);
+        // The CPU is done with these before a device can change anything.
+        bus.reads.get_mut().clear();
+        bus.words.get_mut().clear();
+        bus.calls.clear();
+        let lap = trace(&start, &mut bus, false)?;
+        let &[(addr, 0, timer)] = &bus.timers[..] else {
             return None;
         };
-        let half = bus.stores.len();
-        let start = &first.end;
-        // A lap that reads the same count, one that reads the next, and one
-        // that reads the same after that.
-        let same = trace(start, &mut bus, true)?;
-        // Only the first lap can differ in what it reads and asks for, as the
-        // rest start with the same registers but for the count.
-        let reads = bus.reads.borrow().len();
-        let calls = bus.calls.clone();
-        bus.later = 1;
-        let late = trace(start, &mut bus, false)?;
-        bus.later = 0;
-        let start_late = &late.end;
-        let after = trace(start_late, &mut bus, false)?;
-        for lap in [&same, &late, &after] {
-            if (&lap.code, &lap.ends, &lap.loads) != (&first.code, &first.ends, &first.loads) {
-                return None;
-            }
-        }
-        // Nothing of a count is left a lap later.
-        let mut general = start_late.clone();
-        general.r = start.r;
-        if [&same.end, &after.end, &general] != [start; 3] {
+        if !Values::alone_differ(&start, &lap.end) {
             return None;
         }
-        if bus.stores.len() != 4 * half {
+        let stores = bus.stores.split_off(led.len());
+        // One that is not repeated could get lost.
+        let repeated = |s: &Store| stores.iter().any(|again| again.place == s.place);
+        if !led.iter().all(repeated) {
             return None;
         }
-        let read = |&(a, i, _): &(u32, usize, Counter)| (a, i) == (addr, at);
-        if bus.timers.len() != 4 || !bus.timers.iter().all(read) {
-            return None;
-        }
-        let (stores, again) = bus.stores.split_at(half);
-        let what = |s: &Store| (s.place, s.size, s.at, s.value);
-        if !again
-            .iter()
-            .map(what)
-            .eq(stores.iter().cycle().take(3 * half).map(what))
-        {
-            return None;
-        }
-        let mut stores = bus.stores;
-        stores.truncate(half);
-        let mut seen = bus.reads.into_inner();
-        seen.truncate(reads);
-        let reads = unchanged(bus.memory, &stores, seen, &bus.words.into_inner())?;
 
-        // The counter must not start again either.
-        let mut last = u64::from(timer.count);
-        let mut before = [&cpu.r, &start.r, &start.r, &start_late.r];
-        let mut from = 0;
-        let mut steps = Vec::with_capacity(same.steps.len());
-        for (i, &(to, _)) in first.ends.iter().enumerate() {
-            let [r_first, r, r_late, r_after] = before;
-            let (this, previous) = (gains(r, r_late), gains(r, r_after));
-            for &op in &first.code[from..to] {
-                let on_this = repeats(op, r, &this, true)?.min(repeats(op, r_first, &this, true)?);
-                let on_previous = repeats(op, r, &previous, true)?;
-                // Compares one count with the other.
-                if on_this.max(on_previous) < u64::MAX {
-                    return None;
-                }
-                last = last.min(on_this).min(on_previous);
-            }
-            before = [first, &same, &late, &after].map(|lap| &lap.steps[i].1);
-            from = to;
-            let [_, r, r_late, r_after] = before;
-            steps.push(Step {
-                elapsed: same.steps[i].0,
-                gain: gains(r, r_late),
-                before: gains(r, r_after),
-                cpu: same.cpus[i].clone(),
+        // Follow every count through this lap.
+        let stored: Vec<_> = stores.iter().map(|s| s.place).collect();
+        let mut steps = Vec::with_capacity(lap.steps.len());
+        let mut before_step = Values::of(&start);
+        let (mut from, mut kept) = ((0, 0), 0);
+        for (i, &to) in lap.ends.iter().enumerate() {
+            let end = kept + stores[kept..].iter().take_while(|s| s.at == i).count();
+            steps.push(range::Step {
+                code: &lap.code[from.0..to.0],
+                loads: &lap.places[from.1..to.1],
+                stores: &stored[kept..end],
+                before: before_step,
             });
+            before_step = lap.steps[i].1;
+            (from, kept) = (to, end);
         }
+        let varied = Varied::between(&start, &lap.end);
+        let most = u64::from(timer.count).min(timer.counts(FIELD)) as u32;
+        let (last, end) = range::fit(&steps, varied, timer.count, most)?;
+
+        if !leaves_what_it_reads(&lap, &stores, &end) {
+            return None;
+        }
+
+        let words = bus.words.into_inner();
+        let reads = only_read(memory, &stores, bus.reads.into_inner(), &words)?;
+        let values = |s: &Store| (s.addr, s.size, s.value);
         Some(Self {
-            start: cpu.clone(),
-            gain: [0; 16],
-            stores,
+            lead: before,
+            ends: lap.steps.iter().map(|&(elapsed, _)| elapsed).collect(),
+            start,
             reads,
-            calls,
-            last: u64::MAX,
-            wait: Some(Wait {
+            calls: bus.calls,
+            kind: Kind::Wait(Box::new(Wait {
                 addr,
                 timer,
                 deadlines,
-                start: at.checked_sub(1).map_or(0, |i| steps[i].elapsed),
-                last,
-            }),
-            steps,
+                last: last.into(),
+                led: led.iter().map(values).collect(),
+                stores: stores.iter().map(|s| (s.addr, s.size)).collect(),
+                memory: if end.is_memory_stale() { 2 } else { 1 },
+            })),
         })
     }
 
+    /// How many cycles a lap takes.
     fn period(&self) -> u64 {
-        self.steps[self.steps.len() - 1].elapsed
+        self.ends[self.ends.len() - 1]
     }
 
-    /// How many whole laps end before `cycles` have passed.
+    /// Whether passing over some cycles was worth looking for the loop. That
+    /// interprets a few laps, which takes about as long as running this many:
+    /// with 58 a time, Marvel vs. Capcom 2 still was slower for it.
+    pub(crate) fn pays(&self, cycles: u64) -> bool {
+        cycles > 64 * self.period()
+    }
+
+    /// Whether `settle` takes less than running for some cycles would. After a
+    /// wait it interprets up to three laps.
+    pub(crate) fn settles_within(&self, cycles: u64) -> bool {
+        matches!(self.kind, Kind::Count(_)) || cycles > 32 * self.period()
+    }
+
+    /// How many whole laps end before `cycles` have passed. None at all if
+    /// the first has not even started by then.
     pub(crate) fn whole(&self, cycles: u64) -> u64 {
         // The last instruction may be paired and cost nothing. A slice that
         // ended with the lap would stop before it, so stay clear of that.
-        let laps = (cycles.saturating_sub(1) / self.period()).min(self.last.saturating_add(1));
-        let Some(wait) = &self.wait else {
-            return laps;
+        let laps = cycles.saturating_sub(self.lead + 1) / self.period();
+        let wait = match &self.kind {
+            Kind::Count(count) => return laps.min(count.last.saturating_add(1)),
+            Kind::Wait(wait) => wait,
         };
         // As many as read a count that makes no difference.
         let (mut some, mut most) = (0, laps);
@@ -695,83 +762,76 @@ impl Lap {
 
     /// How far the timer has counted when a lap reads it.
     fn counts(&self, wait: &Wait, lap: u64) -> u64 {
-        wait.counts(lap * self.period() + wait.start)
+        wait.counts(self.elapsed((lap, 0)))
     }
 
-    /// What the timer reads some instructions into a lap, once the devices
-    /// have caught up.
-    pub(crate) fn count(&self, (lap, at): (u64, usize)) -> Option<(u32, u32)> {
-        let wait = self.wait.as_ref()?;
-        let into = at.checked_sub(1).map_or(0, |i| self.steps[i].elapsed);
-        let counts = wait.counts(lap * self.period() + into);
+    /// When the CPU gets somewhere.
+    pub(crate) fn elapsed(&self, (lap, at): Place) -> u64 {
+        self.lead + lap * self.period() + at.checked_sub(1).map_or(0, |i| self.ends[i])
+    }
+
+    /// What the timer reads somewhere, once the devices have caught up.
+    pub(crate) fn count(&self, place: Place) -> Option<(u32, u32)> {
+        let Kind::Wait(wait) = &self.kind else {
+            return None;
+        };
+        let counts = wait.counts(self.elapsed(place));
         let count = u64::from(wait.timer.count).checked_sub(counts);
         // No counter reads this, so one that has started again is noticed.
         Some((wait.addr, count.map_or(u32::MAX, |count| count as u32)))
     }
 
-    /// The CPU after a number of whole laps, and when it gets there.
-    pub(crate) fn turns(&self, laps: u64) -> (u64, Cpu) {
-        let cpu = match (&self.wait, laps.checked_sub(1)) {
-            (Some(wait), Some(lap)) => {
-                let end = &self.steps[self.steps.len() - 1];
-                end.cpu.moved(&end.gain, self.counts(wait, lap))
-            }
-            _ => self.start.moved(&self.gain, laps),
-        };
-        (laps * self.period(), cpu)
-    }
-
-    /// The CPU at the first instruction boundary `cycles` or more after the
-    /// start, when it gets there, and how many instructions into which lap
-    /// that is. `None` if the loop may have ended by then.
-    pub(crate) fn after(&self, cycles: u64) -> Option<(u64, Cpu, (u64, usize))> {
-        let lap = cycles.saturating_sub(1) / self.period();
-        if lap > self.last {
+    /// The first instruction boundary `cycles` or more after the start.
+    /// `None` if that is before the first lap, or the loop may have ended.
+    pub(crate) fn after(&self, cycles: u64) -> Option<Place> {
+        let cycles = cycles.checked_sub(self.lead)?;
+        if cycles == 0 && self.lead > 0 {
             return None;
         }
-        let rest = cycles - lap * self.period();
-        let at = self.steps.partition_point(|step| step.elapsed < rest);
-        let step = &self.steps[at];
-        let elapsed = lap * self.period() + step.elapsed;
-        let cpu = if let Some(wait) = &self.wait {
-            // Some registers still have what the CPU came with in the first.
-            let before = self.counts(wait, lap.checked_sub(1)?);
-            let counts = self.counts(wait, lap);
-            if counts > wait.last {
-                return None;
-            }
-            step.cpu
-                .moved(&step.gain, counts)
-                .moved(&step.before, before)
-        } else {
-            step.cpu.moved(&step.gain, lap)
+        let lap = cycles.saturating_sub(1) / self.period();
+        let sure = match &self.kind {
+            Kind::Count(count) => lap <= count.last,
+            Kind::Wait(wait) => self.counts(wait, lap) <= wait.last,
         };
-        Some((elapsed, cpu, (lap, at + 1)))
+        let rest = cycles - lap * self.period();
+        let at = self.ends.partition_point(|&end| end < rest);
+        sure.then_some((lap, at + 1))
     }
 
-    /// What is in each place the loop stores to, `at` instructions into a
-    /// lap: the address, size and value.
-    pub(crate) fn stored(
-        &self,
-        (lap, at): (u64, usize),
-    ) -> impl Iterator<Item = (u32, usize, u32)> + '_ {
-        // Instructions still to come last stored one lap ago. If there was
-        // none, `unchanged` has made sure that it would have left what is
-        // there.
-        let value = move |s: &Store| {
-            let laps = if s.at < at { lap } else { lap.wrapping_sub(1) };
-            s.value.wrapping_add(s.step.wrapping_mul(laps as u32))
-        };
-        let later = move |s: &Store| (s.at < at, s.at);
-        self.stores
-            .iter()
-            .enumerate()
-            .filter(move |&(i, store)| {
-                !self.stores.iter().enumerate().any(|(j, other)| {
-                    other.place == store.place && (later(other), j) > (later(store), i)
-                })
-            })
-            .map(move |(_, store)| (store.addr, store.size, value(store)))
+    /// Everything as the loop has it somewhere that `whole` or `after` say it
+    /// gets to, given what is in memory at the start or anywhere before that.
+    pub(crate) fn settle(&self, memory: &impl Still, place: Place) -> Settled {
+        match &self.kind {
+            Kind::Count(count) => (count.cpu(&self.start, place), count.stored(place)),
+            Kind::Wait(wait) => self.replay(wait, memory, place),
+        }
+    }
+
+    /// Go through the last laps before a place, which decide everything.
+    fn replay(&self, wait: &Wait, memory: &impl Still, (lap, at): Place) -> Settled {
+        let first = lap.saturating_sub(wait.memory);
+        // What laps before that left in registers makes no difference.
+        let mut cpu = self.start.clone();
+        let mut bus = Trial::new(memory);
+        // A lap may start with what the way there or the last lap has stored,
+        // which is the same. Memory need not have it yet.
+        for &(addr, size, value) in &wait.led {
+            bus.store(addr, size, value).expect("it did before");
+        }
+        for i in first..=lap {
+            let count = u64::from(wait.timer.count).checked_sub(self.counts(wait, i));
+            bus.count = count.map(|count| count as u32);
+            for _ in 0..if i < lap { self.ends.len() } else { at } {
+                cpu.step_decoded(&mut bus).expect("it did before");
+            }
+        }
+        let mut stored = Vec::with_capacity(wait.stores.len());
+        for &(addr, size) in &wait.stores {
+            // Also if it is still to come.
+            let value = bus.read(addr, size, Access::Read);
+            stored.push((addr, size, value.expect("it did before")));
+        }
+        (cpu, stored)
     }
 
     /// Everything the loop reads that it does not store.
@@ -782,6 +842,36 @@ impl Lap {
     /// The BIOS calls the loop makes, and the answers it goes by.
     pub(crate) fn calls(&self) -> &[(Cpu, Answer)] {
         &self.calls
+    }
+}
+
+impl Count {
+    fn cpu(&self, start: &Cpu, (lap, at): Place) -> Cpu {
+        match at.checked_sub(1) {
+            Some(i) => self.steps[i].cpu.moved(&self.steps[i].gain, lap),
+            None => start.moved(&self.gain, lap),
+        }
+    }
+
+    fn stored(&self, (lap, at): Place) -> Vec<(u32, usize, u32)> {
+        // Instructions still to come last stored one lap ago. If there was
+        // none, `go_on` has made sure that it would have left what is there.
+        let value = move |s: &Store| {
+            let laps = if s.at < at { lap } else { lap.wrapping_sub(1) };
+            s.value.wrapping_add(s.step.wrapping_mul(laps as u32))
+        };
+        let later = move |s: &Store| (s.at < at, s.at);
+        let last = |&(i, store): &(usize, &Store)| {
+            !self.stores.iter().enumerate().any(|(j, other)| {
+                other.place == store.place && (later(other), j) > (later(store), i)
+            })
+        };
+        self.stores
+            .iter()
+            .enumerate()
+            .filter(last)
+            .map(|(_, store)| (store.addr, store.size, value(store)))
+            .collect()
     }
 }
 
