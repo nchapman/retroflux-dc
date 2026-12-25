@@ -104,6 +104,8 @@ fn next(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32)
 trait Follow {
     /// How many ops of the arena it reads beyond the jump.
     const OPS: usize = 0;
+    /// How far before its first op the links in it reach. See `fused::Link`.
+    const REACH: usize = 0;
     fn go(cpu: &mut Cpu, board: &mut Board, arena: &Arena, ip: usize, cycles: i32) -> i32;
 }
 
