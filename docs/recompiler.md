@@ -1,7 +1,7 @@
 # Recompiler plan
 
 Translate SH-4 code to host code with the SDK's
-[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449/crates/retroflux-recompiler/README.md),
+[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/23b61d91fb91efe8b5cf275c1230706e2a3ecfde/crates/retroflux-recompiler/README.md),
 which already runs PSX. **Goal: less CPU time than pinned Flycast in every
 measured game on the reference handheld board, and full speed there.** The
 interpreter stays: it defines what is right, runs what the recompiler declines
@@ -13,25 +13,27 @@ its optimizations only once the recompiler is the default.
 Reference board: Orange Pi Zero 3, four in-order Cortex-A53 at 1.4 GHz, 256 KiB
 of L2. A field may take 16.7 ms. No side draws: blank pictures here, the
 `norend` renderer in pinned Flycast. Means of three alternating rounds on
-2026-12-28, which agree to 0.1 ms, with the 95th percentile in brackets.
+2026-12-28, with the 95th percentile in brackets.
 
-| Milliseconds per field | Soulcalibur | Crazy Taxi 2 |
-| --- | ---: | ---: |
-| Interpreter, before any of this (one run) | 40.4 (47.0) | 41.6 (44.7) |
-| Flycast, one thread | 23.0 (24.3) | 22.7 (23.8) |
-| Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) |
-| `4f5bcb4`, with the pinned toolkit | 21.4 (23.2) | 22.6 (25.4) |
-| **With the tuned toolkit** | **14.4 (16.4)** | **16.0 (18.8)** |
+| Milliseconds per field | Soulcalibur | Crazy Taxi 2 | Dynamite Cop |
+| --- | ---: | ---: | ---: |
+| Interpreter, before any of this (one run) | 40.4 (47.0) | 41.6 (44.7) | |
+| Flycast, one thread | 22.9 (24.3) | 22.8 (24.3) | 15.7 (20.2) |
+| Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) | 14.7 (18.2) |
+| `4f5bcb4`, before the toolkit was tuned | 21.4 (23.2) | 22.6 (25.4) | 29.6 (40.3) |
+| **Now** | **14.4 (16.7)** | **15.9 (18.8)** | **16.0 (21.1)** |
 
-- The last row needs toolkit changes that the SDK pin does not have yet, and
-  the changes here that use them. Both rows leave the same digests, so tuning
-  changed no output.
-- **Crazy Taxi 2 is fast enough on average, but not in every field.** More than
-  one field in twenty still takes longer than 16.7 ms.
+- The threaded row and the one for `4f5bcb4` are from earlier rounds that day.
+- **Dynamite Cop is not ahead of Flycast yet**, and well behind it with threaded
+  rendering. It waits in a loop that reads a timer ten times, divides each time
+  and asks the BIOS about the disc twice.
+- **Two games are fast enough on average, but not in every field.** More than one
+  field in twenty takes longer than 16.7 ms in Crazy Taxi 2 and Dynamite Cop.
 - Soulcalibur feeds the clock into its random numbers. One more cycle now and
   then sends its fight elsewhere, in the interpreter too, so no two emulators do
   quite the same work there. Crazy Taxi 2 is the fairer comparison.
-- Only these two have been timed against Flycast on the board.
+- The other seven recorded games have not been timed against Flycast on the
+  board. Dynamite Cop shows that they can be quite different.
 
 ## What has to be right
 
@@ -104,6 +106,8 @@ rest:** what streams through it on one core slows all others.
 | Blocks that end with a choice of two check the time once | About 0.1 ms |
 | Constants that keep changing are read, not compiled in | Stops the same blocks from being made again and again |
 | A larger table of computed targets, 65,536 entries | Fewer lookups in the slow path. More gained nothing |
+| Divisions done in one go | Dynamite Cop: 5 ms. The interpreter had it already |
+| Timers read, and the BIOS asked, without stopping for devices | Dynamite Cop: 4 ms |
 | Stopping every second sound sample | 0.6 ms. More gained nothing |
 
 | Tried and dropped | |
@@ -126,13 +130,13 @@ Each ends with the checks above and a time on the board.
    builds here and times there are not in the repository yet.
 2. **First blocks.** Done.
 3. **Floating point.** Done.
-4. **Speed.** Ahead of Flycast on both timed games. To land: move the SDK pin to
-   the tuned toolkit, with the changes here that use it.
+4. **Speed.** Ahead of Flycast in two of three timed games. Left: Dynamite Cop,
+   and whatever the other seven show.
 5. **Sound.** Profile the worker. If the ARM7 dominates, make it the toolkit's
    next guest; if mixing does, fix that instead.
 6. **Default.** The `retroflux_dc_cpu` option chooses the CPU, and states load in
-   either. Left: time all ten recorded games, x86-64, then change the default
-   from `interpreter`. Then review what the interpreter still needs.
+   either. Left: time the other seven recorded games, then change the default
+   from `interpreter`. The random programs pass on emulated x86-64. Then review what the interpreter still needs.
 
 ## Checking
 
