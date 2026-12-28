@@ -52,8 +52,9 @@ without shrinking the scope to one game's needs.
 
 ## Performance direction
 
-Integrate a dynarec that compiles guest code to host code at run time. The
-threaded interpreter is the production engine until then. Profile complete
+Integrate a dynarec that compiles guest code to host code at run time, as the
+[recompiler plan](docs/recompiler.md) describes. The threaded interpreter
+stays as the reference and the fallback. Profile complete
 workloads and measure changes against repeatable replay and CPU benchmarks.
 Compare with the PSX interpreter experiments before choosing an interpreter
 optimization.

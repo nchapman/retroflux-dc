@@ -2,7 +2,7 @@
 
 ## Goal and constraints
 
-Beat the pinned macOS Flycast build on **both** the full 4,920-frame Crazy Taxi 2 replay and driving (frames 4501–4920), in repeated, alternating measurements. Keep one Rust machine behind the native SDK and libretro export, drawing on the host GPU. The next direction is a dynarec; it is not started. No title-specific shortcuts, relaxed comparisons or changed pins.
+Beat the pinned macOS Flycast build on **both** the full 4,920-frame Crazy Taxi 2 replay and driving (frames 4501–4920), in repeated, alternating measurements. Keep one Rust machine behind the native SDK and libretro export, drawing on the host GPU. The next direction is a dynarec: see the [plan](docs/recompiler.md). The interpreter stays as reference and fallback. No title-specific shortcuts, relaxed comparisons or changed pins.
 
 Read `AGENTS.md`, `PLAN.md` and `ROADMAP.md` first. Use pinned Flycast source for behavioral guidance, not copied code. The macOS recording uses `6c97987589022eb883dcdc02c02ed69f1c44d247`; the Linux probe has a different pin. Keep content, recordings, saves, binaries and private configuration out of Git.
 
