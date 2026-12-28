@@ -177,7 +177,7 @@ impl Board {
         let complete = self.drive.advance(cycles, &mut self.ram[..]);
         let written = self.drive.dma_address().wrapping_sub(start);
         if written != 0 {
-            self.device_wrote(start, written);
+            self.code.device_wrote(start, written);
         }
         if complete {
             self.holly.raise(1 << 14);

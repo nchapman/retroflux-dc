@@ -98,12 +98,8 @@ impl Board {
             self.maple.abort_dma();
             return;
         }
-        if self
-            .maple
-            .replies()
-            .any(|(addr, len)| self.code.covers(addr, len))
-        {
-            self.code.invalidate();
+        for (addr, len) in self.maple.replies() {
+            self.code.device_wrote(addr, len);
         }
         if self.maple.finish_dma(&mut self.ram[..]) {
             self.holly.set(0x6908, self.holly.reg(0x6908) | 1 << 9);

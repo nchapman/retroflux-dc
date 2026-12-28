@@ -1,7 +1,11 @@
 //! What generated code needs of the board. It says when it accesses a device,
 //! so that those can catch up first, instead of stopping at each deadline as
 //! in Flycast 6c97987, core/hw/sh4/interpr/sh4_interpreter.cpp.
-use super::{Board, Fault, ahead::needs_clock};
+use super::{
+    Board, Fault,
+    ahead::needs_clock,
+    ram::{AREA, RAM_AREA},
+};
 use retroflux_recompiler::CodeMap;
 
 /// How far the CPU can go before a device does more than count.
@@ -42,6 +46,17 @@ impl Board {
     #[inline(always)]
     pub(crate) fn is_timed(&self, addr: u32, value: Option<u32>) -> bool {
         needs_clock(physical(addr), value)
+    }
+
+    /// Whether a write changes how addresses are translated.
+    pub(crate) fn is_translation(addr: u32) -> bool {
+        // MMUCR.
+        physical(addr) & 0x1fff_fffc == 0x1f00_0010
+    }
+
+    /// Whether an address is one of RAM that generated code does not know.
+    pub(crate) fn is_other_mirror(addr: u32) -> bool {
+        addr < 0x8000_0000 && physical(addr) >> 26 == 3 && addr & AREA != RAM_AREA
     }
 
     /// Whether an address leads to the memory of the sound chip, which it has

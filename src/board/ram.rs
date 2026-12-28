@@ -16,8 +16,8 @@ pub(super) type CacheLine = (u32, [u8; 32]);
 pub(super) const CACHE_LINES: usize = 512 + 256;
 
 // The segment and area bits of an address, without the P0/P1/P2 distinction.
-const AREA: u32 = 0x5c00_0000;
-const RAM_AREA: u32 = 0x0c00_0000;
+pub(super) const AREA: u32 = 0x5c00_0000;
+pub(super) const RAM_AREA: u32 = 0x0c00_0000;
 
 /// Decoded code and the shortcut to RAM, both derived from the machine.
 pub(super) struct CodeMap {
@@ -62,11 +62,7 @@ impl CodeMap {
     #[inline(always)]
     fn changed(&mut self, at: usize) {
         if let Some(map) = &mut self.compiled {
-            let was = map.is_stale();
             map.wrote(at as u32);
-            if map.is_stale() && !was {
-                self.note_change(at);
-            }
         }
     }
 
@@ -79,6 +75,20 @@ impl CodeMap {
     pub(super) fn covers(&self, start: u32, len: u32) -> bool {
         let mut words = (start & !3..start.saturating_add(len)).step_by(4);
         start & AREA == RAM_AREA && words.any(|addr| self.contains(addr as usize))
+    }
+
+    /// Forget decoded code if a device writes over any of it.
+    pub(super) fn device_wrote(&mut self, start: u32, len: u32) {
+        if self.covers(start, len) {
+            self.invalidate();
+        }
+        if start & AREA == RAM_AREA
+            && let Some(map) = &mut self.compiled
+        {
+            for at in (start & !3..start.saturating_add(len)).step_by(4) {
+                map.wrote(at & MASK as u32);
+            }
+        }
     }
 
     #[inline(always)]
@@ -152,20 +162,6 @@ impl Board {
         super::put(&mut self.ram[..], at, size, value);
     }
 
-    /// Forget decoded code if a device wrote over any of it.
-    pub(super) fn device_wrote(&mut self, start: u32, len: u32) {
-        if self.code.covers(start, len) {
-            self.code.invalidate();
-        }
-        if start & AREA == RAM_AREA
-            && let Some(map) = &mut self.code.compiled
-        {
-            for at in (start & !3..start.saturating_add(len)).step_by(4) {
-                map.wrote(at & MASK as u32);
-            }
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn set_cache_line(&mut self, index: usize, tag: u32, data: [u8; 32]) {
         self.caches[index] = (tag, data);
@@ -224,11 +220,12 @@ impl Board {
         Some(self.ram_opcode(phys))
     }
 
-    /// Whether the constant there, if it is one, can become part of code. Not
-    /// if it changed before. Returns its offset.
+    /// Where a constant is that can become part of generated code. That takes
+    /// no account of whether it changed before: code that stores to its own
+    /// constants takes another time if it holds them, and a loaded state does
+    /// not know what changed.
     pub(crate) fn constant(&self, addr: u32, size: u32) -> Option<u32> {
-        let at = self.direct_ram(addr, size)?;
-        (!self.code.changing.contains(&(at & !3))).then_some(at as u32)
+        self.direct_ram(addr, size).map(|at| at as u32)
     }
 
     pub(crate) fn ram_value(&self, at: u32, size: u32) -> u32 {

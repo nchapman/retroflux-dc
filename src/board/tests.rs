@@ -162,6 +162,34 @@ fn a_maple_reply_drops_only_the_decoded_code_it_overwrites() {
 }
 
 #[test]
+fn a_maple_reply_drops_generated_code() {
+    let mut b = maple_poll();
+    b.write32(RAM + 0x200, 0x0009_0009).unwrap();
+    b.write32(SB + 0x6c14, 1).unwrap();
+    let mut cpu = crate::sh4::Cpu::default();
+    let Some(mut recompiler) = crate::sh4::Recompiler::new() else {
+        return;
+    };
+    // BRA to itself, where the reply will be.
+    b.write32(RAM + 64, 0x0009_affe).unwrap();
+    b.refresh_direct_ram();
+    cpu.pc = RAM + 64;
+    let mut horizon = super::Horizon {
+        next: u64::MAX,
+        quiet: 0,
+        slice: 448,
+    };
+    let (_, result) = recompiler.run(&mut cpu, &mut b, &mut horizon, 0, 1000);
+    result.unwrap();
+    assert!(recompiler.stats().blocks > 0);
+    assert!(!b.parts().2.is_stale());
+    b.write32(SB + 0x6c18, 1).unwrap();
+    b.advance(CLOCK);
+    assert_eq!(b.read32(RAM + 64).unwrap(), 0x0323_0008);
+    assert!(b.parts().2.is_stale());
+}
+
+#[test]
 fn maple_hardware_trigger_requires_manual_rearm_even_with_sticky_scan_irq() {
     let mut b = maple_poll();
     b.write32(SB + 0x6c10, 1).unwrap();

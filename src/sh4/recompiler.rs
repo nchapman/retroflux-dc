@@ -133,6 +133,8 @@ impl Session<'_> {
 
     fn stop(&mut self, clock: &mut Clock<'_>) {
         self.stopped = true;
+        // What comes next may no longer be only for counting.
+        self.horizon.quiet = 0;
         clock.stop();
     }
 
@@ -174,6 +176,12 @@ impl Machine for Session<'_> {
     }
 
     fn store(&mut self, clock: &mut Clock<'_>, addr: u32, width: u32, value: u32) -> Option<()> {
+        // The rest of the block could not go on without translation. And a
+        // store that overwrites itself must not be found out only afterwards,
+        // because then another instruction would be repeated.
+        if Board::is_translation(addr) || Board::is_other_mirror(addr) {
+            return None;
+        }
         let timed = self.board.is_timed(addr, Some(value));
         if timed {
             self.settle(clock.now());

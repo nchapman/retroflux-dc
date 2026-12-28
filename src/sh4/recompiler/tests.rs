@@ -3,6 +3,7 @@
 use super::*;
 use retroflux_recompiler::Builder;
 use retroflux_recompiler::testing::{Lockstep, Random, Subject, shrink};
+use std::collections::BTreeSet;
 
 const CODE: u32 = 0x8c01_0000;
 const VECTORS: u32 = 0x8c02_0000;
@@ -236,9 +237,33 @@ fn tame(op: u16, name: &str) -> u16 {
         "MacL" | "MacW" => first | second,
         "TasB" | "PushControl" | "PushSpecial" | "PopControl" | "PopSpecial" | "Cache"
         | "Allocate" => first,
-        _ if op >= 0xf000 => op,
+        // Those that only have R0, and otherwise a constant.
+        _ if op >= 0xf000 || matches!(op >> 12, 8 | 12) => op,
         _ => op & !0x0800,
     }
+}
+
+/// Go somewhere ahead through R0. What comes next is in the slot.
+fn jump(random: &mut Random) -> [u16; 2] {
+    let by = random.below(4) as u16;
+    match random.below(4) {
+        0 => [0xc700 | by, 0x402b],
+        1 => [0xc700 | by, 0x400b],
+        2 => [0xe000 | (by * 2), 0x0023],
+        _ => [0xe000 | (by * 2), 0x0003],
+    }
+}
+
+/// Copy two instructions from ahead over others, also ones that ran.
+fn overwrite(random: &mut Random, at: u32) -> [u16; 5] {
+    let back = random.below(at.min(32) / 2 + 1) as u16 * 4;
+    [
+        0xc700 | random.below(6) as u16,
+        0x6102,
+        0xc700 | random.below(6) as u16,
+        0x7000 | back.wrapping_neg() & 0xff,
+        0x2012,
+    ]
 }
 
 fn program(random: &mut Random, encodings: &[Vec<u16>]) -> Vec<u16> {
@@ -255,6 +280,14 @@ fn program(random: &mut Random, encodings: &[Vec<u16>]) -> Vec<u16> {
                 1 => 0xb000 | by as u16 & 0xfff,
                 _ => [0x8900, 0x8b00, 0x8d00, 0x8f00][random.below(4) as usize] | by as u16 & 0xff,
             });
+            continue;
+        }
+        if random.below(16) == 0 {
+            words.extend(jump(random));
+            continue;
+        }
+        if random.below(24) == 0 {
+            words.extend(overwrite(random, words.len() as u32));
             continue;
         }
         let kind = &encodings[random.below(encodings.len() as u32) as usize];
@@ -312,9 +345,11 @@ fn random_programs_leave_what_the_interpreter_does() {
         return;
     };
     let encodings = encodings();
+    let mut names = BTreeSet::new();
     let seeds = std::env::var("SH4_SEEDS").map_or(300, |n| n.parse().unwrap());
     for seed in 0..seeds {
         let words = program(&mut Random::new(seed + 1), &encodings);
+        names.extend(words.iter().filter_map(|&op| name(op)));
         if check(&mut lockstep, seed, &words).is_ok() {
             continue;
         }
@@ -323,5 +358,76 @@ fn random_programs_leave_what_the_interpreter_does() {
         let mismatch = check(&mut lockstep, seed, &words).unwrap_err();
         panic!("seed {seed}:\n{}{mismatch}", listing(&words));
     }
-    assert!(lockstep.compiler().stats().blocks > seeds);
+    let stats = lockstep.compiler().stats();
+    assert!(stats.blocks > seeds);
+    assert!(stats.discarded > 0);
+    let missing: Vec<_> = encodings
+        .iter()
+        .filter_map(|ops| name(ops[0]))
+        .filter(|name| !names.contains(name))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn a_store_through_any_mirror_can_overwrite_itself() {
+    let Some(mut lockstep) = Lockstep::new(layout()) else {
+        return;
+    };
+    // MOVA the last of these,R0; ADD #-4,R0; MOV R0,R1; SHLL2 and SHLR2 lose
+    // the segment; NOP; MOV #0x60,R2; SHLL16 R2; SHLL8 R2; OR R2,R1; NOP;
+    // MOV.L R3,@R1, which is where R1 leads.
+    let words = [
+        0xc705, 0x7000, 0x6103, 0x4108, 0x4109, 9, 0xe260, 0x4228, 0x4218, 0x212b, 9, 9, 0x2132, 9,
+    ];
+    for seed in 0..8 {
+        check(&mut lockstep, seed, &words).unwrap();
+    }
+    assert!(lockstep.compiler().stats().blocks > 0);
+}
+
+#[test]
+fn a_store_that_turns_on_translation_reaches_the_next_load() {
+    let Some(mut recompiler) = Recompiler::new() else {
+        return;
+    };
+    // MOV.L R0,@R1; NOPs; MOV.L @R2,R3; OR R3,R4; BRA to the start; NOP.
+    let mut words = vec![0x2102];
+    words.extend([9; 10]);
+    words.extend([0x6322, 0x243b, 0xaff1, 9]);
+    let mut cpu = Cpu::default();
+    cpu.set_sr(0x4000_0000);
+    let mut board = Board::default();
+    board.status(cpu.sr);
+    for (i, &word) in words.iter().enumerate() {
+        board.write16(CODE + 2 * i as u32, word).unwrap();
+    }
+    board.write32(0x8c02_0000, 0x1111_1111).unwrap();
+    board.write32(0x8c03_0000, 0x2222_2222).unwrap();
+    // A page of 4K from the first to the second.
+    board.write32(0xff00_0000, 0x0c02_0000).unwrap();
+    board.write32(0xff00_0004, 0x0c03_0000 | 0x17e).unwrap();
+    cpu.pc = CODE;
+    board.cache(0x38, 0).unwrap();
+    board.refresh_direct_ram();
+    (cpu.r[0], cpu.r[1], cpu.r[2]) = (0, 0xff00_0010, 0x0c02_0000);
+    let mut horizon = Horizon {
+        next: u64::MAX,
+        quiet: 0,
+        slice: 448,
+    };
+    let mut run = |cpu: &mut Cpu| {
+        let mut now = 0;
+        while now < 2000 {
+            let result;
+            (now, result) = recompiler.run(cpu, &mut board, &mut horizon, now, 2000);
+            result.unwrap();
+        }
+        recompiler.stats().blocks
+    };
+    assert!(run(&mut cpu) > 0);
+    assert_eq!(cpu.r[4], 0x1111_1111);
+    (cpu.r[0], cpu.r[4], cpu.pc) = (1, 0, CODE);
+    run(&mut cpu);
+    assert_eq!(cpu.r[4], 0x2222_2222);
 }
