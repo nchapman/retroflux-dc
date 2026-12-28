@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -67,6 +73,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-buffer"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -97,6 +112,15 @@ name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
 
 [[package]]
 name = "cc"
@@ -134,7 +158,7 @@ dependencies = [
  "claxon",
  "crc",
  "flate2",
- "lzma-rust2",
+ "lzma-rust2 0.22.0",
  "num-derive",
  "num-traits",
  "text_io",
@@ -156,6 +180,12 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "unicode-width",
 ]
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "constant_time_eq"
@@ -212,6 +242,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
+name = "deflate64"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer",
+ "const-oid",
+ "crypto-common",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -251,6 +307,8 @@ version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
+ "crc32fast",
+ "miniz_oxide",
  "zlib-rs",
 ]
 
@@ -331,6 +389,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hybrid-array"
+version = "0.4.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
+dependencies = [
+ "typenum",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -376,6 +443,12 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
 ]
+
+[[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
 
 [[package]]
 name = "libc"
@@ -428,10 +501,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7277c9742229dc25243236d578b6471a798c554512c6f6a04365ec2e87c2a3bb"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
 
 [[package]]
 name = "naga"
@@ -523,6 +621,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "ppmd-rust"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4edb17caef3dff99bf51ec861740f49c9f101414b977badc7799eaa8e3f5784c"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -549,7 +653,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "retroflux-audio"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "retroflux-core",
 ]
@@ -557,7 +661,7 @@ dependencies = [
 [[package]]
 name = "retroflux-compare"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "retroflux-core",
  "retroflux-recording",
@@ -569,7 +673,7 @@ dependencies = [
 [[package]]
 name = "retroflux-core"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "bytemuck",
 ]
@@ -577,7 +681,7 @@ dependencies = [
 [[package]]
 name = "retroflux-cpu"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "retroflux-cpu-macros",
 ]
@@ -585,7 +689,7 @@ dependencies = [
 [[package]]
 name = "retroflux-cpu-macros"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -637,12 +741,12 @@ dependencies = [
 [[package]]
 name = "retroflux-dsp"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 
 [[package]]
 name = "retroflux-graphics"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "ash",
  "retroflux-core",
@@ -651,7 +755,7 @@ dependencies = [
 [[package]]
 name = "retroflux-input"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "retroflux-core",
 ]
@@ -659,7 +763,7 @@ dependencies = [
 [[package]]
 name = "retroflux-libretro"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "ash",
  "cc",
@@ -669,14 +773,16 @@ dependencies = [
  "retroflux-core",
  "retroflux-graphics",
  "retroflux-libretro-sys",
+ "sevenz-rust2",
  "thiserror",
  "zip",
+ "zstd",
 ]
 
 [[package]]
 name = "retroflux-libretro-export"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "retroflux-core",
  "retroflux-graphics",
@@ -687,7 +793,7 @@ dependencies = [
 [[package]]
 name = "retroflux-libretro-sys"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "ash",
 ]
@@ -695,7 +801,7 @@ dependencies = [
 [[package]]
 name = "retroflux-recording"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "blake3",
  "retroflux-core",
@@ -706,7 +812,7 @@ dependencies = [
 [[package]]
 name = "retroflux-runtime"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "blake3",
  "retroflux-core",
@@ -717,7 +823,7 @@ dependencies = [
 [[package]]
 name = "retroflux-sdk"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -727,12 +833,12 @@ dependencies = [
 [[package]]
 name = "retroflux-state"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 
 [[package]]
 name = "retroflux-test-host"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "blake3",
  "retroflux-audio",
@@ -750,7 +856,7 @@ dependencies = [
 [[package]]
 name = "retroflux-trace"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "blake3",
  "retroflux-core",
@@ -762,7 +868,7 @@ dependencies = [
 [[package]]
 name = "retroflux-video"
 version = "0.2.0"
-source = "git+https://github.com/nchapman/retroflux.git?rev=194efc530349aa5b44739b788c2f1c30e0092122#194efc530349aa5b44739b788c2f1c30e0092122"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "retroflux-core",
  "triple_buffer",
@@ -846,10 +952,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "sevenz-rust2"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efc3f083f72b3e6eb599b32659a3fad0297d5b0eb36ba219c56c7143c3fc768d"
+dependencies = [
+ "bzip2",
+ "crc32fast",
+ "flate2",
+ "js-sys",
+ "lzma-rust2 0.27.0",
+ "ppmd-rust",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "slab"
@@ -989,6 +1127,12 @@ name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
+name = "typenum"
+version = "1.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unicode-ident"
@@ -1144,17 +1288,21 @@ version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
+ "bzip2",
  "constant_time_eq",
  "crc32fast",
+ "deflate64",
  "flate2",
  "getrandom",
  "indexmap",
  "libc",
+ "lzma-rust2 0.26.1",
  "memchr",
  "nix",
  "typed-path",
  "windows-sys 0.101.0",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -1208,27 +1356,27 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.13.6"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+checksum = "d25f36787002b70aac879a442581115c6e081666bcb8c3ed9e84ce39d7808e7f"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "7.4.2"
+version = "8.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.2.0+zstd.1.6.0"
+version = "2.2.1+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
 dependencies = [
  "cc",
  "pkg-config",

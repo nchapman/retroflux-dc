@@ -42,7 +42,7 @@ fn inputs(disc: &Path, recording: &Path) -> Result<(Vec<Frame>, Value)> {
     let case = json!({
         "name":"ntsc/replay", "first":1,
         "content_id":blake3::Hash::from(id).to_string(),
-        "recording_checksum":blake3::Hash::from(replay.checksum).to_string()
+        "recording_checksum":blake3::Hash::from(replay.checksum()).to_string()
     });
     Ok((frames, case))
 }
