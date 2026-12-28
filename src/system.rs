@@ -40,7 +40,7 @@ impl Probes {
     /// Forget where there were loops, but be slow to look for them again:
     /// that is for one field, and most addresses come up once in it.
     fn restart(&mut self) {
-        self.all.fill(Probe { wait: 1, misses: 0 });
+        self.all.fill(Probe { wait: 7, misses: 0 });
         self.step = 4;
     }
 

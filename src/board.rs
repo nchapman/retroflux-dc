@@ -30,6 +30,7 @@ use holly::Holly;
 pub(crate) use mmu::Access;
 use mmu::Mmu;
 use onchip::OnChip;
+use ram::RAM_AREA;
 
 const CLOCK: u32 = 200_000_000;
 const MIB: usize = 1 << 20;
@@ -372,6 +373,10 @@ impl Board {
         if matches!(dst >> 24, 0x10 | 0x12) {
             let burst = &self.queues[queue..queue + 32];
             self.holly.raise(self.pvr.ta(dst, burst, &mut self.vram));
+            return Ok(());
+        }
+        if dst >> 26 == RAM_AREA >> 26 {
+            self.store_burst(dst, queue);
             return Ok(());
         }
         for offset in (0..32).step_by(4) {

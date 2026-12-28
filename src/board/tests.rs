@@ -161,16 +161,13 @@ fn a_maple_reply_drops_only_the_decoded_code_it_overwrites() {
     assert!(!reply(RAM + 60));
 }
 
-#[test]
-fn a_maple_reply_drops_generated_code() {
-    let mut b = maple_poll();
-    b.write32(RAM + 0x200, 0x0009_0009).unwrap();
-    b.write32(SB + 0x6c14, 1).unwrap();
+/// Generate code for a loop at `RAM + 64`. False if this host cannot.
+fn generate(b: &mut Board) -> bool {
     let mut cpu = crate::sh4::Cpu::default();
     let Some(mut recompiler) = crate::sh4::Recompiler::new() else {
-        return;
+        return false;
     };
-    // BRA to itself, where the reply will be.
+    // BRA to itself; NOP.
     b.write32(RAM + 64, 0x0009_affe).unwrap();
     b.refresh_direct_ram();
     cpu.pc = RAM + 64;
@@ -179,14 +176,51 @@ fn a_maple_reply_drops_generated_code() {
         quiet: 0,
         slice: 448,
     };
-    let (_, result) = recompiler.run(&mut cpu, &mut b, &mut horizon, 0, 1000);
+    let (_, result) = recompiler.run(&mut cpu, b, &mut horizon, 0, 1000);
     result.unwrap();
     assert!(recompiler.stats().blocks > 0);
     assert!(!b.parts().2.is_stale());
+    true
+}
+
+#[test]
+fn a_maple_reply_drops_generated_code() {
+    let mut b = maple_poll();
+    b.write32(RAM + 0x200, 0x0009_0009).unwrap();
+    b.write32(SB + 0x6c14, 1).unwrap();
+    if !generate(&mut b) {
+        return;
+    }
     b.write32(SB + 0x6c18, 1).unwrap();
     b.advance(CLOCK);
     assert_eq!(b.read32(RAM + 64).unwrap(), 0x0323_0008);
     assert!(b.parts().2.is_stale());
+}
+
+#[test]
+fn a_store_queue_drops_generated_code_only_if_that_changes() {
+    let mut b = Board::default();
+    if !generate(&mut b) {
+        return;
+    }
+    // Both queues go to RAM.
+    b.write32(CCN + 0x38, 0xc).unwrap();
+    b.write32(CCN + 0x3c, 0xc).unwrap();
+    let mut send = |at: u32, first: u32| {
+        b.write32(0xe000_0000 | at & 32, first).unwrap();
+        for i in 1..8 {
+            b.write32((0xe000_0000 | at & 32) + i * 4, i).unwrap();
+        }
+        let queue = 0xe000_0000 | at & 0xff_ffe0;
+        assert!(b.send_simple_burst(queue));
+        assert_eq!(b.read32(at).unwrap(), first);
+        assert_eq!(b.read32(at + 28).unwrap(), 7);
+        b.parts().2.is_stale()
+    };
+    assert!(!send(RAM + 32, 1));
+    assert!(!send(RAM + 96, 1));
+    assert!(!send(RAM + 64, 0x0009_affe), "the same code");
+    assert!(send(RAM + 64, 0x0009_0009));
 }
 
 #[test]

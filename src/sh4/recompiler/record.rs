@@ -310,7 +310,8 @@ impl<'b> Instruction<'_, 'b> {
         Access {
             width,
             region,
-            extra: None,
+            // One program copies to RAM and to the queues with the same loop.
+            extra: (write && !refused).then_some([0; 2]),
             clock: self.here.clock,
             note: 0,
             retry: Some(self.here.retry(false)),

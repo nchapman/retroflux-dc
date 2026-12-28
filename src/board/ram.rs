@@ -147,6 +147,27 @@ impl Board {
         u16::from_le_bytes(self.ram.as_chunks().0[(phys as usize & MASK) / 2])
     }
 
+    /// Store 32 aligned bytes from a store queue, as `store_ram` would.
+    #[inline]
+    pub(super) fn store_burst(&mut self, addr: u32, queue: usize) {
+        let at = addr as usize & MASK;
+        let burst: [u8; 32] = self.queues[queue..queue + 32].try_into().expect("32 bytes");
+        if self.code.words[at >> 5] != 0 {
+            for (i, word) in (0..).step_by(4).zip(burst.as_chunks().0) {
+                self.store_ram(addr + i, 4, u32::from_le_bytes(*word));
+            }
+            return;
+        }
+        let ram = &mut self.ram[at..at + 32];
+        let words = ram.as_chunks::<4>().0.iter().zip(burst.as_chunks::<4>().0);
+        for (i, (old, new)) in words.enumerate() {
+            if old != new {
+                self.code.changed(at + i * 4);
+            }
+        }
+        ram.copy_from_slice(&burst);
+    }
+
     /// Store in RAM. Decoded code goes only if its bytes change: a longword
     /// can hold both code and data.
     #[inline]

@@ -65,11 +65,15 @@ impl Board {
         matches!(physical(addr) >> 23, 1)
     }
 
-    /// Send the store queue at `addr` if that only adds to a list of the TA,
-    /// as nearly all do.
+    /// Send the store queue at `addr` if that only adds to a list of the TA or
+    /// goes to RAM, as nearly all do.
     #[inline]
-    pub(crate) fn keep_burst(&mut self, addr: u32) -> bool {
+    pub(crate) fn send_simple_burst(&mut self, addr: u32) -> bool {
         let dst = self.queue_target(addr);
+        if dst >> 26 == RAM_AREA >> 26 {
+            self.store_burst(dst, (dst & 32) as usize);
+            return true;
+        }
         matches!(dst >> 24, 0x10 | 0x12) && {
             let (bursts, _) = self.queues.as_chunks();
             self.pvr.keep_burst(dst, &bursts[(dst & 32) as usize / 32])
