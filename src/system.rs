@@ -587,6 +587,12 @@ impl Dreamcast {
         self.board.maple.load_vmu(bytes)
     }
 
+    /// Whether the card may have changed since it was imported, or since the
+    /// last call.
+    pub(crate) fn take_saved(&mut self) -> bool {
+        self.board.maple.take_saved()
+    }
+
     /// Decoded 48 by 32 grayscale VMU screen.
     pub fn lcd(&self) -> &[u8] {
         self.board.maple.lcd()

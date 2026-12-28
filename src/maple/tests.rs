@@ -353,3 +353,18 @@ fn profile_separates_maple_requests_from_published_replies() {
     assert_eq!(counts["dc.maple.commands"], 0);
     assert_eq!(counts["dist.dma.bytes.maple_reply"], 16);
 }
+
+#[test]
+fn only_what_changes_the_card_asks_for_it_to_be_kept() {
+    let mut m = Maple::default();
+    let image = m.vmu().to_vec();
+    assert!(m.load_vmu(&image));
+    transact(&mut m, 1, 11, &[CARD, 0x0500_0000]);
+    assert!(!m.take_saved());
+    let mut write = vec![CARD, 0x0500_0000];
+    write.extend([0x1234_5678; 32]);
+    assert_eq!(transact(&mut m, 1, 12, &write)[0], 7);
+    assert!(m.vmu() != image);
+    assert!(m.take_saved());
+    assert!(!m.take_saved());
+}

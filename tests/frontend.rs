@@ -120,6 +120,19 @@ fn sdk_boot_replay_and_independent_a1_persistence() {
 }
 
 #[test]
+fn the_host_gets_an_empty_card_back_formatted() {
+    let name = format!("retroflux-dc-card-{}.chd", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    fs::write(&path, disc()).unwrap();
+    let mut host = load(&path);
+    fs::remove_file(path).unwrap();
+    let formatted = host.save_ram().unwrap();
+    host.restore_save_ram(&vec![0; formatted.len()]).unwrap();
+    host.run_frames(1).unwrap();
+    assert!(host.save_ram().unwrap() == formatted);
+}
+
+#[test]
 #[ignore = "set RETROFLUX_DC_CHD to an authorized local image"]
 fn local_chd_matches_direct_execution() {
     let path = std::path::PathBuf::from(std::env::var_os("RETROFLUX_DC_CHD").unwrap())

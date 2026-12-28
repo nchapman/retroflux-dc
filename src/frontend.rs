@@ -14,7 +14,7 @@ use retroflux_sdk::{
     Video,
 };
 
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 mod display;
 
@@ -40,7 +40,6 @@ struct Console {
     /// It draws on a device of its own.
     opened: bool,
     av: AvInfo,
-    card: Vec<u8>,
     last_rumble: u16,
     audio: Vec<[i16; 2]>,
 }
@@ -103,10 +102,19 @@ fn buttons(pad: Joypad) -> u16 {
     pressed
 }
 
+/// Whether shared memory has these bytes. This is done for every frame, so it
+/// compares many at a time.
+fn holds(shared: &[Cell<u8>], bytes: &[u8]) -> bool {
+    let same = |(a, b): (&[Cell<u8>], &[u8])| {
+        let differ = |all, (a, b): (&Cell<u8>, &u8)| all | (a.get() ^ b);
+        a.iter().zip(b).fold(0, differ) == 0
+    };
+    shared.len() == bytes.len() && shared.chunks(256).zip(bytes.chunks(256)).all(same)
+}
+
 impl Console {
     fn new(dc: Dreamcast) -> Self {
         Self {
-            card: dc.vmu().to_vec(),
             last_rumble: 0,
             dc: Guest::new(dc),
             lender: None,
@@ -148,9 +156,11 @@ impl Console {
     fn step(&mut self, frame: &mut FrameContext<'_>) -> Result<(), CoreError> {
         // SDK save RAM, not the checkpoint, owns persistence. Import on every
         // boundary: hosts may replace the card between any two frames.
-        frame.copy_save_ram_into(&mut self.card)?;
-        if self.card != self.dc.vmu() && !self.dc.load_vmu(&self.card) {
-            return Err("invalid A1 VMU size".into());
+        if !holds(frame.save_ram(), self.dc.vmu()) {
+            let card: Vec<u8> = frame.save_ram().iter().map(Cell::get).collect();
+            if !self.dc.load_vmu(&card) {
+                return Err("invalid A1 VMU size".into());
+            }
         }
         let pad = frame.joypad(0);
         let [x, y] = stick(frame.input(0, analog(0, 0)), frame.input(0, analog(0, 1)));
@@ -165,7 +175,9 @@ impl Console {
             frame.set_rumble(0, retroflux_sdk::RumbleMotor::Strong, strength);
             self.last_rumble = strength;
         }
-        frame.copy_save_ram_from(self.dc.vmu())?;
+        if self.dc.take_saved() {
+            frame.copy_save_ram_from(self.dc.vmu())?;
+        }
         self.audio.clear();
         self.audio.extend(self.dc.drain_audio());
         frame.write_audio_pairs(&self.audio)?;

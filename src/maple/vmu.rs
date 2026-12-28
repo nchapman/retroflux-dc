@@ -8,6 +8,8 @@ const FILE_ERROR: u8 = 0xfb;
 #[derive(Clone)]
 pub(super) struct Vmu {
     flash: Box<[u8]>,
+    /// See `take_saved`.
+    saved: bool,
     pixels: [u8; 48 * 32],
     clock: [u8; 8],
     alarm: [u8; 2],
@@ -19,6 +21,7 @@ impl Default for Vmu {
         format(&mut flash);
         Self {
             flash,
+            saved: false,
             pixels: [255; 48 * 32],
             clock: [0xd0, 7, 1, 1, 0, 0, 0, 0],
             alarm: [0; 2],
@@ -40,8 +43,15 @@ impl Maple {
         self.card.flash.copy_from_slice(data);
         if data.iter().all(|&b| b == 0) {
             format(&mut self.card.flash);
+            self.card.saved = true;
         }
         true
+    }
+
+    /// Whether the card may differ from what was mounted, or from what it was
+    /// at the last call.
+    pub(crate) fn take_saved(&mut self) -> bool {
+        std::mem::take(&mut self.card.saved)
     }
 
     /// 48x32 row-major luminance, zero is black.
@@ -192,6 +202,7 @@ impl Vmu {
                     return FILE_ERROR;
                 };
                 dst.copy_from_slice(data);
+                self.saved = true;
                 ACK
             }
             (12, LCD) => {
@@ -221,5 +232,6 @@ impl Vmu {
 }
 
 crate::snapshot::record!(Vmu { flash, pixels, clock, alarm }
+    skip { saved }
     check |v| v.pixels.iter().all(|&pixel| matches!(pixel, 0 | 255))
         => crate::snapshot::invalid("VMU LCD luminance"));
