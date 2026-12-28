@@ -332,6 +332,7 @@ impl Pvr {
                     self.finish_render();
                     if !self.display.rendered && self.display.dirty && self.read(0x44) & 1 != 0 {
                         self.display.queued = None;
+                        vram.put_held();
                         self.display.image = self.position(self.scanout(vram));
                         self.display.dirty = false;
                     }
@@ -425,6 +426,14 @@ impl Pvr {
 fn narrow(addr: usize) -> usize {
     ((addr & 0x3ffffc) << 1) | ((addr >> 20) & 4) | (addr & 3)
 }
-fn word(vram: &[u8], addr: usize) -> u32 {
-    u32::from_le_bytes(std::array::from_fn(|i| vram[narrow(addr + i)]))
+
+/// Memory that can be read by addresses of the narrow bus.
+trait Words {
+    fn word(&self, addr: usize) -> u32;
+}
+
+impl Words for [u8] {
+    fn word(&self, addr: usize) -> u32 {
+        u32::from_le_bytes(std::array::from_fn(|i| self[narrow(addr + i)]))
+    }
 }

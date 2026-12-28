@@ -1,4 +1,4 @@
-use super::{Pvr, narrow, word};
+use super::{Pvr, Words, narrow};
 
 mod state;
 use std::sync::Arc;
@@ -152,7 +152,7 @@ impl Pvr {
             } else {
                 for (y, row) in pixels.chunks_mut(width).enumerate() {
                     for (x, dst) in row.iter_mut().enumerate() {
-                        let c = word(vram, ((base + y * stride) & !3) + x * bpp);
+                        let c = vram.word(((base + y * stride) & !3) + x * bpp);
                         let rgb = match format {
                             0 => {
                                 (((c >> 10) & 31) << 19)
@@ -195,63 +195,92 @@ fn shift(pixels: &mut [u32], delta: i32, border: u32) {
     }
 }
 
-/// Pre-packed 32-bit word rows for narrow-VRAM framebuffer commit.
-/// Built on the PVR worker thread so the main thread only writes
-/// pre-packed words into the narrow bank-interleaved aperture.
+/// A picture in the format that the guest finds in memory, ready to go to the
+/// narrow bus. The render thread makes it, so that the CPU's only has to copy
+/// it, if it is ever needed there.
 pub(super) struct PackedCommit {
-    base: usize,
+    /// Address on the narrow bus of the first row.
+    start: usize,
     pitch: usize,
-    top: usize,
-    x_byte_offset: usize,
     row_words: usize,
     words: Vec<[u8; 4]>,
+    /// Bytes from the start of the first row to the end of the last.
+    len: usize,
 }
 
 impl PackedCommit {
+    pub(super) fn new(start: usize, pitch: usize, row_words: usize, words: Vec<[u8; 4]>) -> Self {
+        let rows = words.len().checked_div(row_words).unwrap_or(0);
+        let len = rows.saturating_sub(1) * pitch + row_words * 4;
+        Self {
+            start: start & 0x7f_ffff,
+            pitch,
+            row_words,
+            words,
+            len,
+        }
+    }
+
     pub(super) fn into_buf(self) -> Vec<[u8; 4]> {
         self.words
     }
 
-    pub(super) fn apply(&self, vram: &mut [u8]) -> bool {
+    /// Whether an address of the narrow bus is between its first and last word.
+    #[inline(always)]
+    pub(super) fn reaches(&self, addr: usize) -> bool {
+        addr.wrapping_sub(self.start) & 0x7f_ffff < self.len
+    }
+
+    /// What it has for the longword at an address of the narrow bus.
+    pub(super) fn longword(&self, addr: usize) -> Option<[u8; 4]> {
+        if !self.reaches(addr) {
+            return None;
+        }
+        let offset = addr.wrapping_sub(self.start) & 0x7f_ffff;
+        let (row, column) = (offset / self.pitch, offset % self.pitch / 4);
+        (column < self.row_words).then(|| self.words[row * self.row_words + column])
+    }
+
+    /// Whether it leaves nothing to see of `other`.
+    pub(super) fn covers(&self, other: &Self) -> bool {
+        let layout = |p: &Self| (p.start, p.pitch, p.row_words);
+        layout(self) == layout(other) && self.words.len() >= other.words.len()
+    }
+
+    /// Start and length of the range of the wide bus that it is in. That may
+    /// go past the end of memory, and then wraps.
+    pub(super) fn extent(&self) -> (usize, usize) {
+        // Consecutive longwords of one bank are eight bytes apart.
+        ((self.start & 0x3f_fffc) * 2, self.len * 2 + 8)
+    }
+
+    pub(super) fn apply(&self, vram: &mut [u8]) {
         if self.row_words == 0 {
-            return true;
+            return;
         }
-        let Ok(vram8) = <&mut [u8; 0x80_0000]>::try_from(vram) else {
-            return false;
+        let vram8 = <&mut [u8; 0x80_0000]>::try_from(vram).expect("all of VRAM");
+        let v64 = vram8.as_chunks_mut::<4>().0.as_chunks_mut::<2>().0;
+        // Rows without gaps are as good as one long one.
+        let row_words = if self.pitch == self.row_words * 4 {
+            self.words.len()
+        } else {
+            self.row_words
         };
-        let v32 = vram8.as_chunks_mut::<4>().0;
-        let v64 = v32.as_chunks_mut::<2>().0;
-        let row_bytes = self.row_words * 4;
-        let first_addr = self.base + self.top * self.pitch + self.x_byte_offset;
-        let total_bytes = self.words.len() * 4;
-        if self.pitch == row_bytes && (first_addr & 0x3ffffc) + total_bytes <= 0x400000 {
-            let bank = (first_addr >> 22) & 1;
-            let start = (first_addr & 0x3ffffc) >> 2;
-            for (dst, &word) in v64[start..start + self.words.len()]
-                .iter_mut()
-                .zip(&self.words)
-            {
-                dst[bank] = word;
-            }
-            return true;
-        }
-        for (i, src_row) in self.words.chunks_exact(self.row_words).enumerate() {
-            let row_addr = self.base + (self.top + i) * self.pitch + self.x_byte_offset;
-            let off = row_addr & 0x3ffffc;
-            if off + row_bytes <= 0x400000 {
-                let bank = (row_addr >> 22) & 1;
-                let start = off >> 2;
-                for (dst, &word) in v64[start..start + self.row_words].iter_mut().zip(src_row) {
+        for (i, row) in self.words.chunks_exact(row_words).enumerate() {
+            let addr = self.start + i * self.pitch;
+            let first = (addr & 0x3f_fffc) >> 2;
+            if first + row_words <= 0x10_0000 {
+                let bank = (addr >> 22) & 1;
+                for (dst, &word) in v64[first..first + row_words].iter_mut().zip(row) {
                     dst[bank] = word;
                 }
             } else {
-                for (j, &word) in src_row.iter().enumerate() {
-                    let addr = row_addr + j * 4;
-                    v64[(addr & 0x3ffffc) >> 2][(addr >> 22) & 1] = word;
+                for (j, &word) in row.iter().enumerate() {
+                    let addr = addr + j * 4;
+                    v64[(addr & 0x3f_fffc) >> 2][(addr >> 22) & 1] = word;
                 }
             }
         }
-        true
     }
 }
 
@@ -443,7 +472,7 @@ impl Surface {
     // The display scaler runs after tiling and before clipped writeback.
     // Render-to-texture bypasses it. Keep rows padded to the TA grid so
     // that pending renders retain a single in-memory layout.
-    pub fn resolve(&mut self, p: &Pvr, vram: &[u8]) {
+    pub fn resolve(&mut self, p: &Pvr, vram: &impl Words) {
         let scaler = if self.base & 0x1000000 == 0 {
             p.read(0xf4)
         } else {
@@ -518,14 +547,7 @@ impl Surface {
         if left >= x_end || top >= bottom {
             words.clear();
             return (
-                Some(PackedCommit {
-                    base: self.base,
-                    pitch,
-                    top,
-                    x_byte_offset: 0,
-                    row_words: 0,
-                    words,
-                }),
+                Some(PackedCommit::new(self.base, pitch, 0, words)),
                 Vec::new(),
             );
         }
@@ -597,39 +619,14 @@ impl Surface {
             }
         }
         (
-            Some(PackedCommit {
-                base: self.base,
+            Some(PackedCommit::new(
+                self.base + top * pitch + left * bpp,
                 pitch,
-                top,
-                x_byte_offset: left * bpp,
                 row_words,
                 words,
-            }),
+            )),
             Vec::new(),
         )
-    }
-
-    pub(super) fn commit_with_packed(
-        self,
-        vram: &mut [u8],
-        packed: Option<PackedCommit>,
-        spare: Vec<[u8; 4]>,
-    ) -> Vec<[u8; 4]> {
-        // Not packed ahead if the machine was copied or restored since the
-        // render, or if its layout cannot be. Packing now still beats going
-        // pixel by pixel.
-        let (packed, spare) = match packed {
-            Some(packed) => (Some(packed), spare),
-            None => self.prepare_commit(spare),
-        };
-        let Some(packed) = packed else {
-            self.commit(vram);
-            return spare;
-        };
-        if !packed.apply(vram) {
-            self.commit(vram);
-        }
-        packed.into_buf()
     }
 
     #[allow(
@@ -806,8 +803,22 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 assert_eq!(packed.is_some(), whole);
                 let (start, len) = surface.extent();
                 surface.clone().commit(&mut expected);
-                buf = surface.commit_with_packed(&mut actual, packed, leftover);
-                assert!(buf.capacity() > 0, "packed buffer recycled");
+                buf = if let Some(packed) = packed {
+                    packed.apply(&mut actual);
+                    for addr in (0..0x80_0000).step_by(if packed.reaches(0) { 4 } else { 0x1004 }) {
+                        let there = std::array::from_fn(|i| expected[narrow(addr + i)]);
+                        let has = packed.longword(addr);
+                        assert_eq!(has.unwrap_or(there), there, "{addr:x}");
+                        assert!(has.is_some() || there == [0x5a; 4], "{addr:x}");
+                    }
+                    let (first, reach) = packed.extent();
+                    assert!(first >= start && first + reach <= start + len);
+                    packed.into_buf()
+                } else {
+                    surface.commit(&mut actual);
+                    leftover
+                };
+                assert!(buf.capacity() > 0, "packed buffer kept");
                 let mut untouched = expected.clone();
                 for i in start..start + len {
                     untouched[i % 0x80_0000] = 0x5a;

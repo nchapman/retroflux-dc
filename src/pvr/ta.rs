@@ -4,7 +4,7 @@
 //! What arrives is only kept, and followed far enough to know when a list
 //! ends. Whoever draws it makes the geometry, on another thread. Flycast
 //! 6c97987, core/hw/pvr/ta.cpp and ta_ctx.cpp, divides the work there too.
-use super::{Pvr, narrow, word};
+use super::{Pvr, Words, narrow};
 use std::collections::BTreeMap;
 
 mod state;
@@ -261,7 +261,7 @@ impl Ta {
         if ctx.rewound || ctx.parser.is_some() || ctx.bytes + 32 > MOST_BYTES {
             return false;
         }
-        self.tracker.follow(word(burst, 0));
+        self.tracker.follow(burst.word(0));
         ctx.raw.push(*burst);
         ctx.bytes += 32;
         true
@@ -282,7 +282,7 @@ impl Ta {
             while let Some((burst, after)) = rest.split_first_chunk::<32>()
                 && ctx.bytes + 32 <= MOST_BYTES
             {
-                irq |= self.tracker.follow(word(burst, 0));
+                irq |= self.tracker.follow(burst.word(0));
                 ctx.raw.push(*burst);
                 ctx.bytes += 32;
                 rest = after;
@@ -586,30 +586,27 @@ impl Parser {
 }
 
 impl Pvr {
-    fn regions(&self, vram: &[u8]) -> (usize, usize) {
+    fn regions(&self, vram: &impl Words) -> (usize, usize) {
         let mut addr = self.read(0x2c) as usize;
         let mut size = if self.read(0x7c) & (1 << 21) == 0 {
             20
         } else {
             24
         };
-        if (4..size)
-            .step_by(4)
-            .all(|i| word(vram, addr + i) >> 31 != 0)
-        {
+        if (4..size).step_by(4).all(|i| vram.word(addr + i) >> 31 != 0) {
             addr += size;
         }
-        if word(vram, addr) & (1 << 29) != 0 {
+        if vram.word(addr) & (1 << 29) != 0 {
             size = 24;
         }
         (addr, size)
     }
-    pub(super) fn region_clip(&self, vram: &[u8]) -> Option<[usize; 4]> {
+    pub(super) fn region_clip(&self, vram: &impl Words) -> Option<[usize; 4]> {
         let (mut address, step) = self.regions(vram);
         let mut bounds = [usize::MAX, usize::MAX, 0, 0];
         // Bound the walk even if the CPU has not terminated the region array.
         for _ in 0..=3000 {
-            let flags = word(vram, address);
+            let flags = vram.word(address);
             let x = (flags as usize >> 2 & 63) * 32;
             let y = (flags as usize >> 8 & 63) * 32;
             bounds[0] = bounds[0].min(x);
@@ -642,7 +639,7 @@ impl Pvr {
         }
         pass.rewound = pass.bytes != 0;
         let (region, size) = self.regions(vram);
-        let empty = word(vram, region + size * self.ta.pass + 4) >> 31 != 0;
+        let empty = vram.word(region + size * self.ta.pass + 4) >> 31 != 0;
         let tiles = self.read(0x13c) as usize;
         let count = ((tiles & 63) + 1) * (((tiles >> 16) & 15) + 1);
         let mut addr = base as usize;
@@ -666,23 +663,23 @@ impl Pvr {
             addr += count * block;
         }
     }
-    pub(super) fn take_passes(&mut self, vram: &[u8]) -> Vec<Pass> {
+    pub(super) fn take_passes(&mut self, vram: &impl Words) -> Vec<Pass> {
         let (mut addr, size) = self.regions(vram);
-        let tile = word(vram, addr) & 0x3ffc;
+        let tile = vram.word(addr) & 0x3ffc;
         let mut passes = Vec::new();
         for _ in 0..10 {
-            let flags = word(vram, addr);
+            let flags = vram.word(addr);
             if flags & 0x3ffc != tile {
                 break;
             }
             let Some(opb) = (4..size)
                 .step_by(8)
-                .map(|i| word(vram, addr + i))
+                .map(|i| vram.word(addr + i))
                 .find(|a| a >> 31 == 0)
             else {
                 break;
             };
-            let key = word(vram, opb as usize);
+            let key = vram.word(opb as usize);
             if let Some(mut p) = self.ta.contexts.remove(&key) {
                 if self.ta.current == Some(key) && p.parser.is_none() && !p.raw.is_empty() {
                     let parser = std::mem::replace(&mut self.ta.parser, Parser::reset());
@@ -695,7 +692,7 @@ impl Pvr {
                     self.read(0x98) & 1 == 0
                 };
                 p.keep_z = flags & (1 << 30) != 0;
-                p.shared = word(vram, addr + 8) == word(vram, addr + 16);
+                p.shared = vram.word(addr + 8) == vram.word(addr + 16);
                 passes.push(p);
             } else if passes.is_empty() {
                 break;
@@ -707,10 +704,10 @@ impl Pvr {
         }
         passes
     }
-    pub(super) fn background(&self, vram: &[u8]) -> [Triangle; 2] {
+    pub(super) fn background(&self, vram: &impl Words) -> [Triangle; 2] {
         let tag = self.read(0x8c) as usize;
         let base = (self.read(0x20) as usize & 0xf00000) + ((tag >> 3) & 0x1fffff) * 4;
-        let read = |i| word(vram, base + i * 4);
+        let read = |i| vram.word(base + i * 4);
         let isp = read(0);
         let pcw = (isp >> 22) & 15 | ((tag >> 20) as u32 & 128);
         let m = Material {

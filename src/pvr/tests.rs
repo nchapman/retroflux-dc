@@ -414,6 +414,9 @@ fn flycast_trace() {
     assert_eq!(trace, include_str!("trace.txt"));
 }
 
+fn word(v: &[u8], addr: usize) -> u32 {
+    v.word(addr)
+}
 fn write_word(v: &mut Vram, addr: usize, value: u32) {
     for (i, b) in value.to_le_bytes().into_iter().enumerate() {
         v[narrow(addr + i)] = b;

@@ -119,6 +119,12 @@ impl Queue {
         }
     }
 
+    /// Somewhere to pack a picture.
+    fn spare(&mut self, vram: &mut Vram) -> Vec<[u8; 4]> {
+        let spare = self.packed_buf.take();
+        spare.or_else(|| vram.spare()).unwrap_or_default()
+    }
+
     pub(super) fn take_buffers(&mut self) -> Option<Buffers> {
         self.buffers.pop()
     }
@@ -210,7 +216,7 @@ impl Pvr {
         }
     }
 
-    /// Put a completed render's pixels in VRAM before anything uses it.
+    /// Have a completed render's pixels in VRAM before anything uses it.
     #[inline(always)]
     pub(crate) fn land(&mut self, vram: &mut Vram) {
         if vram.is_awaiting() {
@@ -225,6 +231,9 @@ impl Pvr {
         if vram.awaits(index) {
             self.commit_render(vram);
         }
+        if vram.holds(index) {
+            vram.put_held();
+        }
     }
 
     #[inline(never)]
@@ -234,11 +243,20 @@ impl Pvr {
         let _span = span(Span::HostCommit);
         let packed = self.queue.take_packed_commit();
         if let Some(surface) = self.pending.take() {
-            let (start, len) = surface.extent();
-            let vram = vram.written(start, len);
-            let spare = self.queue.packed_buf.take().unwrap_or_default();
-            let buf = surface.commit_with_packed(vram, packed, spare);
-            self.queue.recycle_packed_buf(buf);
+            // Not packed ahead if the machine was copied or restored since the
+            // render, or if its layout cannot be. Packing now still beats
+            // going pixel by pixel.
+            let packed = packed.or_else(|| {
+                let (packed, rest) = surface.prepare_commit(self.queue.spare(vram));
+                self.queue.recycle_packed_buf(rest);
+                packed
+            });
+            if let Some(packed) = packed {
+                vram.hold(packed);
+            } else {
+                let (start, len) = surface.extent();
+                surface.commit(vram.written(start, len));
+            }
         }
     }
 
@@ -271,7 +289,7 @@ impl Pvr {
         let mut mirror = self.queue.mirror.take().unwrap_or_default();
         mirror.update(vram);
         self.queue.target = Surface::footprint(self);
-        let packed_buf = self.queue.packed_buf.take().unwrap_or_default();
+        let packed_buf = self.queue.spare(vram);
         let rendering = self.queue.gpu().start(move |seat| {
             let _span = span(Span::Render);
             let mut passes = passes;
