@@ -2,8 +2,8 @@
 mod state;
 #[cfg(test)]
 mod tests;
-use crate::board::Board;
-use crate::sh4::{Bus, Cpu, Deadlines, Lap};
+use crate::board::{Board, Horizon};
+use crate::sh4::{Bus, Cpu, Deadlines, Fault, Lap, Recompiler};
 use crate::timeline::{Span, span};
 
 // Flycast 6c97987, core/hw/sh4/sh4_sched.h and interpr/sh4_interpreter.cpp.
@@ -14,7 +14,11 @@ const ENTRY: u32 = 0x8c01_0000;
 /// When to look for a loop to pass over: less and less often where there has
 /// been none. This only saves time, as it makes no difference to the guest.
 #[derive(Clone)]
-struct Probes(Box<[Probe; 1024]>);
+struct Probes {
+    all: Box<[Probe; 1024]>,
+    /// Doublings of the wait after each miss.
+    step: u8,
+}
 
 #[derive(Clone, Copy, Default)]
 struct Probe {
@@ -25,13 +29,23 @@ struct Probe {
 
 impl Default for Probes {
     fn default() -> Self {
-        Self(Box::new([Probe::default(); 1024]))
+        Self {
+            all: Box::new([Probe::default(); 1024]),
+            step: 1,
+        }
     }
 }
 
 impl Probes {
+    /// Forget where there were loops, but be slow to look for them again:
+    /// that is for one field, and most addresses come up once in it.
+    fn restart(&mut self) {
+        self.all.fill(Probe { wait: 1, misses: 0 });
+        self.step = 4;
+    }
+
     fn at(&mut self, pc: u32) -> &mut Probe {
-        &mut self.0[(pc >> 1 ^ pc >> 11) as usize % 1024]
+        &mut self.all[(pc >> 1 ^ pc >> 11) as usize % 1024]
     }
 
     fn due(&mut self, pc: u32) -> bool {
@@ -42,11 +56,36 @@ impl Probes {
     }
 
     fn note(&mut self, pc: u32, found: bool) {
+        let step = self.step;
         let probe = self.at(pc);
         // Looking costs about as much as a short wait does, so it pauses for
         // up to 255 of the stops at which this address could be looked at.
-        probe.misses = if found { 0 } else { (probe.misses + 1).min(8) };
+        probe.misses = if found {
+            0
+        } else {
+            (probe.misses + step).min(8)
+        };
         probe.wait = (1 << probe.misses) - 1;
+    }
+}
+
+/// What runs the SH-4.
+#[derive(Default)]
+enum Engine {
+    /// With exact timing.
+    #[default]
+    Interpreter,
+    /// Made when it is first needed.
+    Recompiler(Option<Box<Recompiler>>),
+}
+
+impl Clone for Engine {
+    /// Code stays with the memory it came from.
+    fn clone(&self) -> Self {
+        match self {
+            Self::Interpreter => Self::Interpreter,
+            Self::Recompiler(_) => Self::Recompiler(None),
+        }
     }
 }
 
@@ -66,6 +105,7 @@ pub struct Dreamcast {
         allow(dead_code, reason = "profile builds step via step_decoded")
     )]
     blocks: crate::sh4::BlockCache,
+    engine: Engine,
     probes: Probes,
     /// A panic interrupted execution, so devices may be half way through
     /// something. Only a reset is safe.
@@ -132,6 +172,7 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
+            engine: Engine::default(),
             probes: Probes::default(),
             failed: false,
         }
@@ -163,6 +204,7 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
+            engine: Engine::default(),
             probes: Probes::default(),
             failed: false,
         })
@@ -226,6 +268,23 @@ impl Dreamcast {
         Some((picture, image.rate))
     }
 
+    /// Whether to run generated code from now on, which is much faster but loose
+    /// about time. Returns whether this host can do as asked.
+    pub fn recompile(&mut self, on: bool) -> bool {
+        if on == matches!(self.engine, Engine::Recompiler(_)) {
+            return true;
+        }
+        self.engine = Engine::Interpreter;
+        if on {
+            let Some(recompiler) = Recompiler::new() else {
+                return false;
+            };
+            self.engine = Engine::Recompiler(Some(Box::new(recompiler)));
+        }
+        self.board.forget_code();
+        true
+    }
+
     fn run_budget(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
         if self.failed {
             return Err("execution panicked earlier; reset the machine".into());
@@ -243,6 +302,15 @@ impl Dreamcast {
             .requested
             .checked_add(u64::from(cycles))
             .ok_or("guest clock exhausted")?;
+        if let Engine::Recompiler(recompiler) = &mut self.engine {
+            // Passing over a loop takes another time than running it does. So
+            // where that happens must not depend on what came before.
+            self.probes.restart();
+            if recompiler.is_none() {
+                *recompiler = Recompiler::new().map(Box::new);
+                self.board.forget_code();
+            }
+        }
         let mut quiet = self.board.quiet_slices(SLICE as u32);
         while self.ticks < self.requested {
             // Nothing observes the clock between device deadlines, nor at
@@ -254,17 +322,11 @@ impl Dreamcast {
                 .saturating_add(u64::from(quiet) * SLICE)
                 .min(self.requested);
             let mut elapsed = 0u32;
-            #[cfg_attr(
-                feature = "profile",
-                allow(unused_mut, reason = "only the block interpreter shortens it")
-            )]
             let mut budget = horizon.saturating_sub(self.ticks) as u32;
-            #[cfg(not(feature = "profile"))]
-            if !self.cpu.sleeping && budget > 0 {
-                let past = self.ticks as i64 - self.next_slice as i64;
-                self.board.set_ahead(quiet > 0, past, SLICE as u32);
-                let run = self.blocks.run(&mut self.cpu, &mut self.board, budget);
-                self.board.set_ahead(false, 0, 0);
+            if !self.cpu.sleeping
+                && budget > 0
+                && let Some(run) = self.run_engine(&mut quiet, horizon)
+            {
                 match run {
                     Ok(cost) => elapsed = cost,
                     Err((fault, consumed)) => {
@@ -346,6 +408,40 @@ impl Dreamcast {
             return Err("SPG did not complete a field before the audio deadline".into());
         }
         Ok(())
+    }
+
+    /// Run the CPU until about `horizon`, past `quiet` deadlines. Returns the
+    /// cycles that took, also with a fault. Devices may have caught up with
+    /// some of them. `None` if it has to be stepped, to count its work.
+    fn run_engine(&mut self, quiet: &mut u32, horizon: u64) -> Option<Result<u32, (Fault, u32)>> {
+        if let Engine::Recompiler(Some(recompiler)) = &mut self.engine {
+            let mut ahead = Horizon {
+                next: self.next_slice,
+                quiet: *quiet,
+                slice: SLICE as u32,
+            };
+            let (now, result) = recompiler.run(
+                &mut self.cpu,
+                &mut self.board,
+                &mut ahead,
+                self.ticks,
+                horizon,
+            );
+            (self.next_slice, *quiet) = (ahead.next, ahead.quiet);
+            let elapsed = (now - self.ticks) as u32;
+            return Some(result.map(|()| elapsed).map_err(|fault| (fault, elapsed)));
+        }
+        #[cfg(feature = "profile")]
+        return None;
+        #[cfg(not(feature = "profile"))]
+        {
+            let past = self.ticks as i64 - self.next_slice as i64;
+            self.board.set_ahead(*quiet > 0, past, SLICE as u32);
+            let budget = (horizon - self.ticks) as u32;
+            let run = self.blocks.run(&mut self.cpu, &mut self.board, budget);
+            self.board.set_ahead(false, 0, 0);
+            Some(run)
+        }
     }
 
     /// Update the devices at a deadline the CPU has reached, then let it take
@@ -467,6 +563,7 @@ impl Dreamcast {
         };
         fresh.board.pvr.inherit_gpu(&self.board.pvr);
         fresh.load_vmu(self.vmu());
+        fresh.engine = self.engine.clone();
         *self = fresh;
     }
 

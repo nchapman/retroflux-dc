@@ -710,6 +710,7 @@ dependencies = [
  "retroflux-dc-vulkan",
  "retroflux-dsp",
  "retroflux-libretro",
+ "retroflux-recompiler",
  "retroflux-recording",
  "retroflux-sdk",
  "retroflux-state",
@@ -796,6 +797,15 @@ version = "0.2.0"
 source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
 dependencies = [
  "ash",
+]
+
+[[package]]
+name = "retroflux-recompiler"
+version = "0.2.0"
+source = "git+https://github.com/nchapman/retroflux.git?rev=fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449#fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449"
+dependencies = [
+ "libc",
+ "retroflux-cpu",
 ]
 
 [[package]]

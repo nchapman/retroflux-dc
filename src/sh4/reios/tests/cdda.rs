@@ -9,10 +9,10 @@ const OUT: u32 = PARAM + 32;
 const TICK: u32 = 4535;
 
 fn gd(board: &mut Board, op: u32, a: u32, b: u32) -> u32 {
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         pc: 0xac00_10f2,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.r[4..8].copy_from_slice(&[a, b, 0, op]);
     board.bios(&mut cpu).unwrap();
     cpu.r[0]

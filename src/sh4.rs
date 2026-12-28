@@ -7,6 +7,7 @@ mod control;
 mod differential;
 mod fpu;
 mod lap;
+mod recompiler;
 pub(crate) mod reios;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ mod timing;
 mod transfer;
 
 pub(crate) use lap::{Counter, Deadlines, Lap, Place, Still};
+pub(crate) use recompiler::Recompiler;
 pub(crate) use threaded::BlockCache;
 
 use control::Flow;
@@ -41,9 +43,11 @@ pub(crate) enum Fault {
     Unsupported = 0xffff_ffff,
 }
 
-crate::snapshot::record!(Cpu {pc,r,bank,sr,ssr,spc,sgr,gbr,vbr,dbr,pr,mach,macl,fr,xf,fpul,fpscr,timing,sleeping}
- skip {fault,scratch_t,scratch_target,scratch_link,scratch_chain,scratch_epoch}
+crate::snapshot::record!(Registers {pc,r,bank,sr,ssr,spc,sgr,gbr,vbr,dbr,pr,mach,macl,fr,xf,fpul,fpscr}
+ skip {t}
  check |c| c.sr & !SR_MASK == 0 => crate::snapshot::invalid("reserved SH-4 status bits"));
+crate::snapshot::record!(Cpu {regs,timing,sleeping}
+ skip {fault,scratch_t,scratch_target,scratch_link,scratch_chain,scratch_epoch});
 
 impl Fault {
     fn in_slot(self) -> Self {
@@ -112,9 +116,10 @@ const BLOCKED: u32 = 1 << 28;
 const PRIVILEGED_BANK: u32 = 3 << 29;
 const SR_MASK: u32 = 0x7000_83f3;
 
+/// Registers as one block of words, so that generated code can name them.
 #[repr(C)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Cpu {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct Registers {
     r: [u32; 16],
     fr: [u32; 16],
     xf: [u32; 16],
@@ -125,13 +130,32 @@ pub(crate) struct Cpu {
     macl: u32,
     fpul: u32,
     fpscr: u32,
+    // T of SR while generated code runs. Zero otherwise.
+    t: u32,
+    gbr: u32,
     bank: [u32; 8],
     ssr: u32,
     spc: u32,
     sgr: u32,
-    gbr: u32,
     vbr: u32,
     dbr: u32,
+}
+
+impl Default for Registers {
+    fn default() -> Self {
+        Self {
+            pc: 0xa000_0000,
+            sr: 0x7000_00f0,
+            fpscr: 0x40001,
+            ..bytemuck::Zeroable::zeroed()
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cpu {
+    regs: Registers,
     timing: Timing,
     pub(crate) sleeping: bool,
     // Why a threaded block stopped inside, or no fault if its code changed.
@@ -143,34 +167,27 @@ pub(crate) struct Cpu {
     pub(super) scratch_epoch: u32,
 }
 
-impl Default for Cpu {
-    fn default() -> Self {
+impl std::ops::Deref for Cpu {
+    type Target = Registers;
+
+    #[inline(always)]
+    fn deref(&self) -> &Registers {
+        &self.regs
+    }
+}
+
+impl std::ops::DerefMut for Cpu {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Registers {
+        &mut self.regs
+    }
+}
+
+impl From<Registers> for Cpu {
+    fn from(regs: Registers) -> Self {
         Self {
-            pc: 0xa000_0000,
-            r: [0; 16],
-            bank: [0; 8],
-            sr: 0x7000_00f0,
-            ssr: 0,
-            spc: 0,
-            sgr: 0,
-            gbr: 0,
-            vbr: 0,
-            dbr: 0,
-            pr: 0,
-            mach: 0,
-            macl: 0,
-            fr: [0; 16],
-            xf: [0; 16],
-            fpul: 0,
-            fpscr: 0x40001,
-            timing: Timing::default(),
-            sleeping: false,
-            fault: None,
-            scratch_t: 0,
-            scratch_target: 0,
-            scratch_link: 0,
-            scratch_chain: 0,
-            scratch_epoch: 0,
+            regs,
+            ..Self::default()
         }
     }
 }
@@ -185,13 +202,15 @@ impl Cpu {
     fn update_bank(&mut self, old: u32) {
         let banked = |sr: u32| sr & PRIVILEGED_BANK == PRIVILEGED_BANK;
         if banked(old) != banked(self.sr) {
-            self.r[..8].swap_with_slice(&mut self.bank);
+            let regs = &mut self.regs;
+            regs.r[..8].swap_with_slice(&mut regs.bank);
         }
     }
 
     fn set_fpscr(&mut self, value: u32) {
         if (value ^ self.fpscr) & (1 << 21) != 0 {
-            std::mem::swap(&mut self.fr, &mut self.xf);
+            let regs = &mut self.regs;
+            std::mem::swap(&mut regs.fr, &mut regs.xf);
         }
         // Flycast clears cause bits at status writes rather than on the next FPU op.
         self.fpscr = value & !0x3f000;

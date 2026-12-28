@@ -50,12 +50,12 @@ fn encoding_holes_are_illegal() {
 }
 
 fn assert_precision_noops(mode: u32, ops: &[u16]) {
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         fr: [4f32.to_bits(); 16],
         xf: [2f32.to_bits(); 16],
         fpul: 3f32.to_bits(),
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.set_fpscr(mode);
     let before = cpu.clone();
     let mut bus = Memory::default();
@@ -184,10 +184,10 @@ fn truncate_saturates_and_raw_transfers_keep_nan_payload() {
 
 #[test]
 fn round_toward_zero_and_flush_signed_denormals() {
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         fpul: 16_777_219,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.set_fpscr(0);
     run(&mut cpu, 0xf12d);
     assert_eq!(cpu.fr[1], 16_777_220f32.to_bits());

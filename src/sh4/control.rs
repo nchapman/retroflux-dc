@@ -95,36 +95,37 @@ impl Cpu {
         if special && matches!(sel, 5 | 6) && self.sr & 0x8000 != 0 {
             return Err(Fault::Disabled);
         }
+        let regs = &mut self.regs;
         let reg = match (special, sel) {
-            (false, 0) => &mut self.sr,
-            (false, 1) => &mut self.gbr,
-            (false, 2) => &mut self.vbr,
-            (false, 3) => &mut self.ssr,
-            (false, 4) => &mut self.spc,
-            (false, 8..=15) => &mut self.bank[sel - 8],
-            (true, 0) => &mut self.mach,
-            (true, 1) => &mut self.macl,
-            (true, 2) => &mut self.pr,
-            (true, 3) => &mut self.sgr,
-            (true, 5) => &mut self.fpul,
-            (true, 6) => &mut self.fpscr,
-            (true, 15) => &mut self.dbr,
+            (false, 0) => &mut regs.sr,
+            (false, 1) => &mut regs.gbr,
+            (false, 2) => &mut regs.vbr,
+            (false, 3) => &mut regs.ssr,
+            (false, 4) => &mut regs.spc,
+            (false, 8..=15) => &mut regs.bank[sel - 8],
+            (true, 0) => &mut regs.mach,
+            (true, 1) => &mut regs.macl,
+            (true, 2) => &mut regs.pr,
+            (true, 3) => &mut regs.sgr,
+            (true, 5) => &mut regs.fpul,
+            (true, 6) => &mut regs.fpscr,
+            (true, 15) => &mut regs.dbr,
             _ => return Err(Fault::Illegal),
         };
         match access {
-            Access::Read => self.r[n] = *reg,
+            Access::Read => regs.r[n] = *reg,
             Access::Push => {
-                let addr = self.r[n].wrapping_sub(4);
+                let addr = regs.r[n].wrapping_sub(4);
                 bus.write32(addr, *reg)?;
-                self.r[n] = addr;
+                regs.r[n] = addr;
             }
             Access::Write | Access::Pop => {
                 let value = if matches!(access, Access::Pop) {
-                    let value = bus.read32(self.r[n])?;
-                    self.r[n] = self.r[n].wrapping_add(4);
+                    let value = bus.read32(regs.r[n])?;
+                    regs.r[n] = regs.r[n].wrapping_add(4);
                     value
                 } else {
-                    self.r[n]
+                    regs.r[n]
                 };
                 match (special, sel) {
                     (false, 0) => {

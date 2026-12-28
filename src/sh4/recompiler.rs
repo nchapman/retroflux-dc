@@ -1,0 +1,393 @@
+//! Runs the SH-4 as generated code, with the SDK's `retroflux-recompiler`.
+//!
+//! Registers and memory hold what the interpreter would leave there. When
+//! things happen is loose:
+//!
+//! - A block runs to its end, so interrupts and devices can be late by one.
+//! - Devices catch up when a program looks at them, and otherwise when one of
+//!   them is due.
+//! - Issue pairing starts afresh with each block, and blocks end elsewhere.
+//! - A store queue that overwrites the rest of its own block shows once that
+//!   runs again.
+//!
+//! What a block does and how long it takes depends on nothing but its code and
+//! the state of the machine, so a loaded state goes on as when it was saved.
+use super::{Bus, Cpu, Fault, Registers, SR_MASK, Timing};
+use crate::board::{Board, Horizon};
+use retroflux_recompiler::{
+    At, Clock, Compiler, Layout, Machine, Next, Parts, Region, Stats, record,
+};
+use std::mem::{offset_of, size_of};
+
+mod record;
+#[cfg(test)]
+mod tests;
+
+// The words of `Registers`, which generated code goes by.
+macro_rules! slots {
+    ($($name:ident = $field:ident;)*) => {
+        $(const $name: usize = offset_of!(Registers, $field) / 4;)*
+    };
+}
+slots! {
+    R = r;
+    FR = fr;
+    XF = xf;
+    SR = sr;
+    PR = pr;
+    MACH = mach;
+    MACL = macl;
+    FPUL = fpul;
+    FPSCR = fpscr;
+    T = t;
+    GBR = gbr;
+    BANK = bank;
+    SSR = ssr;
+    SPC = spc;
+    SGR = sgr;
+    VBR = vbr;
+    DBR = dbr;
+}
+const SLOTS: usize = size_of::<Registers>() / 4;
+
+// Status bits other than T.
+const S_BIT: u32 = 1 << 1;
+const Q_BIT: u32 = 1 << 8;
+const M_BIT: u32 = 1 << 9;
+/// Privileged mode, the register bank and whether the FPU is off.
+const PRIVILEGES: u32 = 3 << 29 | 1 << 15;
+
+// What blocks depend on besides their code. FPSCR, as far as it matters:
+/// It rounds toward zero.
+const CHOPS: u32 = 1;
+const FLUSHES: u32 = 1 << 1;
+const DOUBLES: u32 = 1 << 2;
+/// Moves take two registers.
+const PAIRS: u32 = 1 << 3;
+/// `xf` is in front, not `fr`. So changing banks moves nothing.
+const SWAPPED: u32 = 1 << 4;
+/// The status register disables the FPU.
+const NO_FPU: u32 = 1 << 5;
+
+/// The bits of FPSCR in there.
+const MODES: u32 = 0xf << 18 | 3;
+/// These read as zero after every write.
+const CAUSES: u32 = 0x3f000;
+
+const fn of_fpscr(value: u32) -> u32 {
+    (value & 3 == 1) as u32 | (value >> 18 & 15) << 1
+}
+
+const RAM: u8 = 0;
+const QUEUES: u8 = 1;
+const RAM_SIZE: u32 = 16 << 20;
+/// While addresses are not translated.
+const REGIONS: [Region; 2] = [
+    Region {
+        mask: 0x5c00_0000,
+        value: 0x0c00_0000,
+        size: RAM_SIZE,
+        holds_code: true,
+    },
+    Region {
+        mask: 0xfc00_0000,
+        value: 0xe000_0000,
+        size: 64,
+        holds_code: false,
+    },
+];
+
+const MOST_INSTRUCTIONS: u32 = 64;
+
+// What `Machine::call` is asked for. The first takes an address.
+const FLUSH: u32 = 0;
+/// With an instruction in the low half, and above that whether banks are
+/// swapped.
+const COMPUTE: u32 = 1 << 17;
+
+/// How a checker can tell how far generated code got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "for tests")]
+enum Counting {
+    None,
+    /// Every instruction takes one cycle.
+    AsTime,
+}
+
+struct Session<'a> {
+    cpu: &'a mut Cpu,
+    board: &'a mut Board,
+    horizon: &'a mut Horizon,
+    /// Something changed what devices do next, or went wrong.
+    stopped: bool,
+    fault: Option<Fault>,
+}
+
+impl Session<'_> {
+    /// Before anything that depends on what devices have done until now.
+    fn settle(&mut self, now: u64) {
+        if let Err(fault) = self.board.settle(self.horizon, now) {
+            self.fault = Some(fault);
+        }
+    }
+
+    fn stop(&mut self, clock: &mut Clock<'_>) {
+        self.stopped = true;
+        clock.stop();
+    }
+
+    // The interpreter expects the bank in front to be where it belongs.
+    fn compute(&mut self, op: u16, swapped: bool) {
+        if swapped {
+            self.cpu.regs.swap_banks();
+        }
+        if let Err(fault) = self.cpu.fpu(op, self.board) {
+            self.fault = Some(fault);
+        }
+        if swapped {
+            self.cpu.regs.swap_banks();
+        }
+    }
+}
+
+impl Machine for Session<'_> {
+    #[inline]
+    fn parts(&mut self) -> Parts<'_> {
+        let (ram, queues, code_map) = self.board.parts();
+        Parts {
+            registers: self.cpu.regs.words(),
+            regions: [ram, queues],
+            code_map,
+        }
+    }
+
+    fn load(&mut self, clock: &mut Clock<'_>, addr: u32, width: u32, _: u8) -> Option<u32> {
+        if self.board.is_timed(addr, None) {
+            self.settle(clock.now());
+        }
+        let value = match width {
+            1 => self.board.read8(addr).map(u32::from),
+            2 => self.board.read16(addr).map(u32::from),
+            _ => self.board.read32(addr),
+        };
+        value.ok()
+    }
+
+    fn store(&mut self, clock: &mut Clock<'_>, addr: u32, width: u32, value: u32) -> Option<()> {
+        let timed = self.board.is_timed(addr, Some(value));
+        if timed {
+            self.settle(clock.now());
+        }
+        let done = match width {
+            1 => self.board.write8(addr, value as u8),
+            2 => self.board.write16(addr, value as u16),
+            _ => self.board.write32(addr, value),
+        };
+        if timed && !Board::is_sound_memory(addr) {
+            self.stop(clock);
+        }
+        done.ok()
+    }
+
+    fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
+        if id != FLUSH {
+            self.compute(id as u16, id & 1 << 16 != 0);
+            // T has a slot of its own, and only comparisons may change it.
+            if id & 0xf00e == 0xf004 {
+                self.cpu.t = self.cpu.sr & 1;
+            }
+            self.cpu.sr &= !1;
+            return 0;
+        }
+        if arg >> 26 != 0x38 {
+            return 0;
+        }
+        let timed = self.board.burst_is_timed(arg);
+        if timed {
+            self.settle(clock.now());
+        }
+        if let Err(fault) = self.board.pref_fast(arg) {
+            self.fault = Some(fault);
+        }
+        if timed || self.fault.is_some() {
+            self.stop(clock);
+        }
+        0
+    }
+}
+
+impl Registers {
+    fn words(&mut self) -> &mut [u32] {
+        bytemuck::cast_slice_mut(std::slice::from_mut(self))
+    }
+
+    fn swap_banks(&mut self) {
+        std::mem::swap(&mut self.fr, &mut self.xf);
+    }
+
+    /// Take registers apart as generated code has them, and say in which
+    /// context.
+    fn unpack(&mut self) -> u32 {
+        self.t = self.sr & 1;
+        self.sr &= !1;
+        let context = of_fpscr(self.fpscr) | if self.sr & 0x8000 != 0 { NO_FPU } else { 0 };
+        if context & SWAPPED != 0 {
+            self.swap_banks();
+        }
+        context
+    }
+
+    fn pack(&mut self, context: u32) {
+        self.sr = (self.sr | self.t) & SR_MASK;
+        self.t = 0;
+        if context & SWAPPED != 0 {
+            self.swap_banks();
+        }
+    }
+}
+
+/// The CPU as generated code.
+pub(crate) struct Recompiler {
+    compiler: Compiler,
+    counting: Counting,
+}
+
+impl Recompiler {
+    /// `None` if this host cannot run generated code.
+    pub(crate) fn new() -> Option<Self> {
+        let compiler = Compiler::new(layout())?;
+        Some(Self {
+            compiler,
+            counting: Counting::None,
+        })
+    }
+
+    /// Forget all code, for example because all of memory is another.
+    pub(crate) fn clear(&mut self, board: &mut Board) {
+        self.compiler.clear(board.parts().2);
+    }
+
+    #[allow(dead_code, reason = "for tests and tuning")]
+    pub(crate) fn stats(&self) -> Stats {
+        self.compiler.stats()
+    }
+
+    /// Run until about `deadline`, or until something changes what devices do
+    /// next. Returns when that is, also with a fault.
+    pub(crate) fn run(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        horizon: &mut Horizon,
+        mut now: u64,
+        deadline: u64,
+    ) -> (u64, Result<(), Fault>) {
+        cpu.timing = Timing::default();
+        while now < deadline && !cpu.sleeping {
+            if board.runs_directly() {
+                let (left, stopped, fault) = self.enter(cpu, board, horizon, now, deadline);
+                now = left.0;
+                if let Some(fault) = fault {
+                    return (now, Err(fault));
+                }
+                if stopped {
+                    break;
+                }
+                if left.1 == Next::Run {
+                    continue;
+                }
+            }
+            if let Err(fault) = board.settle(horizon, now) {
+                return (now, Err(fault));
+            }
+            let quick = board.runs_directly() && stays_inside(board, cpu.pc);
+            let result = cpu.step_decoded(board);
+            cpu.timing = Timing::default();
+            match result {
+                Ok(cost) => now += u64::from(cost),
+                Err(fault) => return (now, Err(fault)),
+            }
+            if !quick {
+                break;
+            }
+        }
+        (now, Ok(()))
+    }
+
+    #[inline]
+    fn enter(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        horizon: &mut Horizon,
+        now: u64,
+        deadline: u64,
+    ) -> ((u64, Next), bool, Option<Fault>) {
+        let at = At {
+            pc: cpu.pc,
+            context: cpu.regs.unpack(),
+        };
+        let counting = self.counting;
+        let mut session = Session {
+            cpu,
+            board,
+            horizon,
+            stopped: false,
+            fault: None,
+        };
+        let left = self
+            .compiler
+            .run(&mut session, at, now, deadline, |session, builder| {
+                record(
+                    &mut recorder(session, counting),
+                    builder,
+                    at,
+                    MOST_INSTRUCTIONS,
+                );
+            });
+        let Session { stopped, fault, .. } = session;
+        cpu.regs.pack(left.context);
+        cpu.pc = left.pc;
+        ((left.now, left.next), stopped, fault)
+    }
+}
+
+fn layout() -> Layout {
+    Layout {
+        slots: SLOTS,
+        lines: 0,
+        regions: REGIONS.to_vec(),
+        shortest: 2,
+        exact: false,
+    }
+}
+
+fn recorder<'a>(session: &'a mut Session<'_>, counting: Counting) -> record::Recorder<'a> {
+    let live = session.cpu.regs.words().try_into().expect("that many");
+    record::Recorder {
+        board: session.board,
+        live,
+        counting,
+        timing: Timing::default(),
+        last: None,
+    }
+}
+
+/// Whether interpreting the instruction there changes only the CPU, so that
+/// devices are due when they were before.
+fn stays_inside(board: &Board, pc: u32) -> bool {
+    let word = |pc: u32| {
+        board
+            .code_ram_phys(pc)
+            .map(|_| board.code_word(pc))
+            .unwrap_or_default()
+    };
+    match word(pc) {
+        // RTE runs its slot too.
+        0x002b => {
+            let slot = word(pc.wrapping_add(2));
+            super::timing::handler(slot) == super::Handler::Alu || slot == 9
+        }
+        op => op & 0xf0ff == 0x400e || op & 0xf0ff == 0x406a,
+    }
+}

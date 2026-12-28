@@ -176,7 +176,11 @@ fn main() -> Result<()> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    let mut session = NativeSession::load_path(&disc, &[], &[])?;
+    // Which CPU to run, as the option has it.
+    let cpu = env::var("DC_CPU").unwrap_or_default();
+    let options = [("retroflux_dc_cpu", cpu.as_str())];
+    let options = &options[..usize::from(!cpu.is_empty())];
+    let mut session = NativeSession::load_path(&disc, options, &[])?;
     let mut window = None;
     let (frames, case) = if windowed {
         let mut loaded = window::Window::load(Path::new(&recording), &session)?;
@@ -200,7 +204,7 @@ fn main() -> Result<()> {
             case["counters"] = json!(timeline::finish());
         }
         drop(session);
-        session = NativeSession::load_path(&disc, &[], &[])?;
+        session = NativeSession::load_path(&disc, options, &[])?;
         if let Some(w) = &window {
             w.restore(&mut session)?;
         }

@@ -64,10 +64,10 @@ fn run(board: &mut Board, code: &[u16], values: &Values) -> Values {
     for (at, &op) in (CODE..).step_by(2).zip(code) {
         board.write16(at, op).unwrap();
     }
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         pc: CODE,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.r.copy_from_slice(values.registers());
     cpu.sr |= values.0[T] | values.0[QM];
     (cpu.mach, cpu.macl) = (values.0[MACH], values.0[MACL]);

@@ -617,3 +617,79 @@ fn waiting_for_a_timer_read_as_a_float_ends() {
     dc.run_cycles(3_800).unwrap();
     assert!(dc.pc() >= ENTRY + 26, "still waiting at {:x}", dc.pc());
 }
+
+/// Counts at `ENTRY + 20` forever, by the immediate of the second word.
+#[cfg(test)]
+fn counter() -> Dreamcast {
+    // MOVA +20,R0; ADD #1,R1; MOV.L R1,@R0; BRA to the ADD; NOP.
+    let words = [0xc704u16, 0x7101, 0x2012, 0xaffc, 9];
+    let program: Vec<u8> = words.iter().flat_map(|op| op.to_le_bytes()).collect();
+    Dreamcast::from_program(&program).unwrap()
+}
+
+#[cfg(test)]
+fn count_after(dc: &mut Dreamcast, cycles: u32) -> u32 {
+    let before = dc.board.read32(ENTRY + 20).unwrap();
+    dc.run_cycles(cycles).unwrap();
+    dc.board.read32(ENTRY + 20).unwrap() - before
+}
+
+#[test]
+fn generated_code_is_charged_about_as_much_as_interpreted_code() {
+    let (mut interpreted, mut compiled) = (counter(), counter());
+    if !compiled.recompile(true) {
+        return;
+    }
+    let expected = count_after(&mut interpreted, 1_000_000);
+    let count = count_after(&mut compiled, 1_000_000);
+    assert!(expected > 100_000);
+    assert!(
+        count.abs_diff(expected) < expected / 4,
+        "{count} {expected}"
+    );
+}
+
+#[test]
+fn generated_code_goes_when_a_state_replaces_it() {
+    let mut dc = counter();
+    if !dc.recompile(true) {
+        return;
+    }
+    let state = dc.save_state().unwrap();
+    let expected = count_after(&mut dc, 100_000);
+    dc.board.write16(ENTRY + 2, 0x7102).unwrap();
+    let doubled = count_after(&mut dc, 100_000);
+    assert!(doubled.abs_diff(2 * expected) < 40, "{doubled} {expected}");
+    dc.restore_state(&state).unwrap();
+    assert_eq!(count_after(&mut dc, 100_000), expected);
+}
+
+#[test]
+fn a_loaded_state_goes_on_as_the_machine_that_saved_it() {
+    let mut dc = counter();
+    if !dc.recompile(true) {
+        return;
+    }
+    dc.run_cycles(12_345).unwrap();
+    let state = dc.save_state().unwrap();
+    dc.run_cycles(1_000_000).unwrap();
+    let mut other = counter();
+    other.recompile(true);
+    other.restore_state(&state).unwrap();
+    other.run_cycles(1_000_000).unwrap();
+    assert!(other.save_state().unwrap() == dc.save_state().unwrap());
+}
+
+#[test]
+fn the_cpu_can_change_while_a_program_runs() {
+    let mut dc = counter();
+    for on in [true, false, true, false] {
+        // Code changes while the other one does not look.
+        dc.board.write16(ENTRY + 2, 0x7101).unwrap();
+        let once = count_after(&mut dc, 50_000);
+        dc.recompile(on);
+        dc.board.write16(ENTRY + 2, 0x7103).unwrap();
+        let thrice = count_after(&mut dc, 50_000);
+        assert!(thrice > 2 * once, "{on}: {once} {thrice}");
+    }
+}

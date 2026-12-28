@@ -108,11 +108,11 @@ fn loads_scale_unsigned_offsets_and_sign_extend_narrow_data() {
         (0x92ff, 2, 768, 2),
         (0xd2ff, 4, 1276, 2),
     ] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             gbr: 0xffff_ff80,
             pc: 256,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         cpu.r[0] = 16;
         cpu.r[3] = 64;
         assert_eq!(
@@ -146,10 +146,10 @@ fn stores_truncate_at_the_bus_and_do_not_change_base_registers() {
         (0xc1ff, 2, 382),
         (0xc2ff, 4, 892),
     ] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             gbr: 0xffff_ff80,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         cpu.r[0] = if op < 0x1000 { 16 } else { 0x1234_ab80 };
         cpu.r[2] = 0x1234_ab80;
         cpu.r[3] = 64;
@@ -186,10 +186,10 @@ fn auto_update_wraps_and_uses_original_operands_when_aliased() {
 #[test]
 fn mova_aligns_after_adding_to_the_advanced_pc_without_reading() {
     for (pc, expected) in [(0x100, 0x10c), (0x102, 0x110), (0xffff_fffe, 12)] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             pc,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         assert!(run(&mut cpu, 0xc703, &[]).is_empty());
         assert_eq!(cpu.r[0], expected);
         assert_eq!(run(&mut cpu, 0xd103, &[0]), [Read(4, expected)]);
@@ -198,11 +198,11 @@ fn mova_aligns_after_adding_to_the_advanced_pc_without_reading() {
 
 #[test]
 fn memory_logic_uses_wrapped_gbr_plus_r0_and_only_test_sets_t() {
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         gbr: u32::MAX,
         sr: 0x301,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.r[0] = 8;
     for (op, result) in [(0xcd33, 0x21), (0xce33, 0x96), (0xcf33, 0xb7)] {
         assert_eq!(
@@ -231,11 +231,11 @@ fn mac_reads_in_width_specific_order_and_accumulates_signed_products() {
         (0x012f, [Read(4, 8), Read(4, 16)]),
         (0x412f, [Read(2, 16), Read(2, 8)]),
     ] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             mach: 1,
             macl: 1,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         cpu.r[1] = 16;
         cpu.r[2] = 8;
         assert_eq!(run(&mut cpu, op, &[0xffff_fffe, 3]), order);
@@ -248,11 +248,11 @@ fn mac_reads_in_width_specific_order_and_accumulates_signed_products() {
 #[test]
 fn mac_alias_reads_adjacent_elements_and_wraps_the_accumulator() {
     for (op, size) in [(0x011f, 4u8), (0x411f, 2)] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             mach: u32::MAX,
             macl: u32::MAX,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         let addr = 0u32.wrapping_sub(size.into());
         cpu.r[1] = addr;
         assert_eq!(
@@ -271,12 +271,12 @@ fn saturation_limits_long_to_signed_48_bits_and_word_to_signed_32() {
         (0x412f, 0x1234, 0x7fff_ffff, 1),
         (0x412f, 0x1234, 0x8000_0000, u32::MAX),
     ] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             sr: 3,
             mach: hi,
             macl: lo,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         run(&mut cpu, op, &[factor, 1]);
         assert_eq!((cpu.mach, cpu.macl, cpu.sr), (hi, lo, 3));
     }
@@ -294,12 +294,12 @@ fn faults_stop_accesses_without_register_or_flag_writeback() {
         (0x012f, 2, Fault::Read),
         (0x411f, 2, Fault::Read),
     ] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             sr: 0,
             mach: 1,
             macl: 2,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         cpu.r[1] = 8;
         cpu.r[2] = 12;
         let before = cpu.clone();

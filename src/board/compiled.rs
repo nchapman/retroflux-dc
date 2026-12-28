@@ -1,0 +1,83 @@
+//! What generated code needs of the board. It says when it accesses a device,
+//! so that those can catch up first, instead of stopping at each deadline as
+//! in Flycast 6c97987, core/hw/sh4/interpr/sh4_interpreter.cpp.
+use super::{Board, Fault, ahead::needs_clock};
+use retroflux_recompiler::CodeMap;
+
+/// How far the CPU can go before a device does more than count.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Horizon {
+    /// The first deadline that devices have not reached.
+    pub next: u64,
+    /// How many deadlines from there on are only for counting.
+    pub quiet: u32,
+    /// Cycles between them.
+    pub slice: u32,
+}
+
+impl Board {
+    /// RAM, store queues, and what is compiled.
+    #[inline(always)]
+    pub(crate) fn parts(&mut self) -> (&mut [u8], &mut [u8], &mut CodeMap) {
+        (
+            &mut self.ram[..],
+            &mut self.queues[..],
+            self.code.compiled(),
+        )
+    }
+
+    /// Memory is about to be used by something that knows no code from it.
+    pub(crate) fn forget_code(&mut self) {
+        self.code.forget();
+    }
+
+    /// Whether code can reach memory without translation or a privilege check.
+    #[inline(always)]
+    pub(crate) fn runs_directly(&self) -> bool {
+        self.maps_directly()
+    }
+
+    /// Whether an access depends on what devices have done until now, or
+    /// changes what they do next. `value` is what a write stores.
+    #[inline(always)]
+    pub(crate) fn is_timed(&self, addr: u32, value: Option<u32>) -> bool {
+        needs_clock(physical(addr), value)
+    }
+
+    /// Whether an address leads to the memory of the sound chip, which it has
+    /// to have caught up for. A write to it changes no deadline.
+    pub(crate) fn is_sound_memory(addr: u32) -> bool {
+        matches!(physical(addr) >> 23, 1)
+    }
+
+    /// Whether sending the store queue at `addr` is such an access.
+    pub(crate) fn burst_is_timed(&self, addr: u32) -> bool {
+        let dst = self.queue_target(addr);
+        let queue = (dst & 32) as usize;
+        if matches!(dst >> 24, 0x10 | 0x12) {
+            return self.pvr.ta_may_raise(dst, &self.queues[queue..queue + 32]);
+        }
+        needs_clock(dst, Some(0))
+    }
+
+    /// Bring devices up to `now`, as far as they only count until then.
+    #[inline]
+    pub(crate) fn settle(&mut self, horizon: &mut Horizon, now: u64) -> Result<(), Fault> {
+        if horizon.quiet == 0 || now < horizon.next {
+            return Ok(());
+        }
+        let slice = u64::from(horizon.slice);
+        let passed = ((now - horizon.next) / slice + 1).min(horizon.quiet.into());
+        horizon.next += passed * slice;
+        horizon.quiet -= passed as u32;
+        self.advance_quiet((passed * slice) as u32)
+    }
+}
+
+fn physical(addr: u32) -> u32 {
+    if addr >= 0xe000_0000 {
+        addr
+    } else {
+        addr & 0x1fff_ffff
+    }
+}

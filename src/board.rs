@@ -8,6 +8,7 @@
 //! storeq.cpp and flashrom.{h,cpp} carry Flycast GPL-2.0-or-later notices.
 
 pub(crate) mod ahead;
+mod compiled;
 #[cfg(test)]
 mod differential;
 mod dma;
@@ -23,6 +24,7 @@ mod ram;
 mod tests;
 
 use crate::sh4::{Bus, Fault};
+pub(crate) use compiled::Horizon;
 use flash::Flash;
 use holly::Holly;
 pub(crate) use mmu::Access;

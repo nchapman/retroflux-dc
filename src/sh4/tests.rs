@@ -44,10 +44,10 @@ fn program_at(pc: u32, words: &[u16]) -> (Cpu, Board) {
     for (i, word) in words.iter().enumerate() {
         board.write16(pc + 2 * i as u32, *word).unwrap();
     }
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         pc,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.set_sr(0x4000_0000);
     (cpu, board)
 }
@@ -254,7 +254,8 @@ fn fault_after_a_chain_is_charged_to_the_block_that_raised_it() {
     cpu.r[1] = START + 0x2_0000;
     let mut blocks = BlockCache::default();
     for pc in [CODE, CODE, c] {
-        let mut cpu = Cpu { pc, ..cpu.clone() };
+        let mut cpu = cpu.clone();
+        cpu.pc = pc;
         blocks.run(&mut cpu, &mut board, 448).unwrap();
         assert!(cpu.sleeping);
     }
@@ -517,10 +518,10 @@ fn a_wait_keeps_what_it_stores_before_it_reads_the_timer() {
         board.write16(at, word).unwrap();
     }
     board.write32(TMU + 12, 0x7000_000a).unwrap();
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         pc: CODE,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.set_sr(0x4000_0000);
     cpu.r[1..8].copy_from_slice(&[7, 0x28, u32::MAX, 0, SCRATCH + 4, SCRATCH, TMU + 12]);
     let deadlines = Deadlines {
@@ -650,10 +651,10 @@ fn random_loops(timer: Option<u32>) -> [u32; 4] {
         words.push(branch | back as u16 & 255);
         words.push(if random(2) == 0 { 0x7101 } else { 9 });
         words.extend([0xaffe, 9]);
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             pc: CODE,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         cpu.set_sr(0x4000_0000);
         // A stray store may have turned address translation on.
         if board.write32(CODE, 0).is_err() {

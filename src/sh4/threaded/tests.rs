@@ -48,7 +48,7 @@ fn float(random: &mut impl FnMut() -> u32) -> u32 {
 }
 
 fn state(random: &mut impl FnMut() -> u32, fpscr: u32) -> Cpu {
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         pc: PC,
         r: std::array::from_fn(|_| operand(random)),
         bank: std::array::from_fn(|_| random()),
@@ -65,8 +65,8 @@ fn state(random: &mut impl FnMut() -> u32, fpscr: u32) -> Cpu {
         sgr: random(),
         dbr: random(),
         fpscr,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.set_sr(0x4000_0000 | random() & 0x303);
     cpu
 }
@@ -176,7 +176,8 @@ fn arithmetic_matches_in_every_mode_and_at_every_edge() {
             for sparse in [false, false, true] {
                 let mut cpu = state(&mut random, fpscr);
                 if sparse {
-                    for v in cpu.xf.iter_mut().chain(&mut cpu.fr) {
+                    let regs = &mut cpu.regs;
+                    for v in regs.xf.iter_mut().chain(&mut regs.fr) {
                         *v =
                             [0, 0x3f80_0000, *v & 0xbfff_ffff | 0x3000_0000][random() as usize % 3];
                     }
@@ -436,10 +437,10 @@ fn sharing_a_slot(body: &[u16]) -> (Cpu, Board) {
             board.write16(pc + 2 * i as u32, word).unwrap();
         }
     }
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         pc: PC,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     (cpu.r[1], cpu.r[2]) = (other, PC);
     (cpu, board)
 }

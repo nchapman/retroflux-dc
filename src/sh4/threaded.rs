@@ -4537,7 +4537,8 @@ fn op_frchg<N: Follow>(
     cycles: i32,
     _d: u64,
 ) -> i32 {
-    cpu.fr.swap_with_slice(&mut cpu.xf);
+    let regs = &mut cpu.regs;
+    std::mem::swap(&mut regs.fr, &mut regs.xf);
     cpu.fpscr ^= 1 << 21;
     N::go(cpu, board, arena, ip, cycles)
 }

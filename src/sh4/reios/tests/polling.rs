@@ -27,10 +27,10 @@ fn waiting() -> (Cpu, Board) {
     for (addr, word) in (PARAM..).step_by(4).zip([150, 1, DATA, 0]) {
         board.write32(addr, word).unwrap();
     }
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         pc: VECTOR + 2,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.set_sr(0x4000_0000);
     cpu.r[4..8].copy_from_slice(&[0x11, PARAM, 0, 0]);
     board.bios(&mut cpu).unwrap();

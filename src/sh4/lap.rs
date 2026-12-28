@@ -616,12 +616,10 @@ impl Lap {
         let ends = first.steps.iter().map(|&(elapsed, _)| elapsed).collect();
         let steps = first.steps.iter().zip(second.cpus);
         let steps = steps
-            .map(|((_, first), again)| Step {
-                gain: gains(first.registers(), &again.r),
-                cpu: Cpu {
-                    r: *first.registers(),
-                    ..again
-                },
+            .map(|((_, first), mut again)| {
+                let gain = gains(first.registers(), &again.r);
+                again.r = *first.registers();
+                Step { gain, cpu: again }
             })
             .collect();
         Some(Self {

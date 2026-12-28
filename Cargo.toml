@@ -4,6 +4,7 @@ resolver = "3"
 
 [workspace.dependencies]
 retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449" }
+retroflux-recompiler = { git = "https://github.com/nchapman/retroflux.git", rev = "fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449" }
 retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449" }
 retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449" }
 retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449" }
@@ -37,10 +38,11 @@ timeline = []
 
 [dependencies]
 blake3 = "1.8"
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-cpu.workspace = true
 retroflux-dsp.workspace = true
+retroflux-recompiler.workspace = true
 retroflux-state.workspace = true
 retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true

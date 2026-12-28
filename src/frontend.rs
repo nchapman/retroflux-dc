@@ -9,7 +9,7 @@ use crate::{
 use display::{DISPLAY, Guest, Lender};
 use retroflux_dc_vulkan::Picture;
 use retroflux_sdk::{
-    AvInfo, Button, Content, Control, CoreError, CoreInfo, Device, Emulator, Firmware,
+    AvInfo, Button, Content, Control, CoreError, CoreInfo, CoreOption, Device, Emulator, Firmware,
     FrameContext, Geometry, InputDescriptor, Joypad, Output, PathContent, Step, StereoSample,
     Video,
 };
@@ -232,6 +232,8 @@ fn present(
     frame.present_xrgb8888(&scaled, size.width, size.height, width)
 }
 
+const CPU: &str = "retroflux_dc_cpu";
+
 impl Emulator for Core {
     const VIDEO: Video = DISPLAY.video();
     const INFO: CoreInfo = CoreInfo {
@@ -242,6 +244,13 @@ impl Emulator for Core {
     };
     const NEED_FULLPATH: bool = true;
     const STATE_BYTES: usize = STATE_SIZE;
+    const OPTIONS: &'static [CoreOption] = &[CoreOption {
+        key: CPU,
+        description: "CPU (recompiler = faster, loose timing, reload required)",
+        default: "interpreter",
+        values: &["interpreter", "recompiler"],
+    }];
+    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[CPU];
     const ATOMIC_RESTORE: bool = true;
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &[
         button(Button::B, "A"),
@@ -273,12 +282,18 @@ impl Emulator for Core {
             Content::Bytes(_) => Err("Dreamcast needs a CHD path".into()),
         }
     }
+    // The program that runs without a disc has no CPU to choose.
+    fn load_configured(content: Content<'_>, _: &[(&str, &str)]) -> Result<Self, CoreError> {
+        Self::load(content)
+    }
     fn load_path(
         content: PathContent,
-        _: &[(&str, &str)],
+        options: &[(&str, &str)],
         _: Firmware<'_>,
     ) -> Result<Self, CoreError> {
-        let dc = Dreamcast::from_chd_file(content.file)?;
+        let mut dc = Dreamcast::from_chd_file(content.file)?;
+        // Without it there is always the interpreter.
+        dc.recompile(options.contains(&(CPU, "recompiler")));
         Ok(Self(Mode::Console(Box::new(Console::new(dc)))))
     }
     fn system_ram(&self) -> &[u8] {

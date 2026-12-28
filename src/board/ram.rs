@@ -30,6 +30,8 @@ pub(super) struct CodeMap {
     // Longwords that changed after code came to depend on them. They are
     // likely to change again, so code that could copy one reads it instead.
     changing: HashSet<usize>,
+    // What generated code comes from, once there is any.
+    compiled: Option<Box<retroflux_recompiler::CodeMap>>,
 }
 
 impl CodeMap {
@@ -48,6 +50,29 @@ impl CodeMap {
     pub(super) fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.words.fill(0);
+    }
+
+    /// Stop keeping track for anyone. Whoever compiles or decodes starts over.
+    pub(super) fn forget(&mut self) {
+        self.compiled = None;
+        self.invalidate();
+    }
+
+    /// Bytes that differ were stored in RAM.
+    #[inline(always)]
+    fn changed(&mut self, at: usize) {
+        if let Some(map) = &mut self.compiled {
+            let was = map.is_stale();
+            map.wrote(at as u32);
+            if map.is_stale() && !was {
+                self.note_change(at);
+            }
+        }
+    }
+
+    pub(super) fn compiled(&mut self) -> &mut retroflux_recompiler::CodeMap {
+        self.compiled
+            .get_or_insert_with(|| Box::new(retroflux_recompiler::CodeMap::new(RAM_SIZE)))
     }
 
     /// Whether decoded code depends on any of `len` bytes at a physical address.
@@ -69,6 +94,7 @@ impl Default for CodeMap {
             direct: Self::INDIRECT,
             words: vec![0; RAM_SIZE / 32].try_into().unwrap(),
             changing: HashSet::new(),
+            compiled: None,
         }
     }
 }
@@ -101,7 +127,7 @@ impl Board {
 
     /// Whether store queues need neither translation nor a privilege check.
     #[inline(always)]
-    fn maps_directly(&self) -> bool {
+    pub(super) fn maps_directly(&self) -> bool {
         self.code.direct == RAM_AREA
     }
 
@@ -116,9 +142,12 @@ impl Board {
     #[inline]
     pub(super) fn store_ram(&mut self, addr: u32, size: usize, value: u32) {
         let at = addr as usize & MASK;
-        if self.code.contains(at) && super::get(&self.ram[..], at, size) != value & low_bits(size) {
-            self.code.note_change(at);
-            self.code.invalidate();
+        if super::get(&self.ram[..], at, size) != value & low_bits(size) {
+            if self.code.contains(at) {
+                self.code.note_change(at);
+                self.code.invalidate();
+            }
+            self.code.changed(at);
         }
         super::put(&mut self.ram[..], at, size, value);
     }
@@ -127,6 +156,13 @@ impl Board {
     pub(super) fn device_wrote(&mut self, start: u32, len: u32) {
         if self.code.covers(start, len) {
             self.code.invalidate();
+        }
+        if start & AREA == RAM_AREA
+            && let Some(map) = &mut self.code.compiled
+        {
+            for at in (start & !3..start.saturating_add(len)).step_by(4) {
+                map.wrote(at & MASK as u32);
+            }
         }
     }
 
@@ -186,6 +222,22 @@ impl Board {
         let phys = self.code_ram_phys(addr)?;
         self.mark_code_word(phys);
         Some(self.ram_opcode(phys))
+    }
+
+    /// Whether the constant there, if it is one, can become part of code. Not
+    /// if it changed before. Returns its offset.
+    pub(crate) fn constant(&self, addr: u32, size: u32) -> Option<u32> {
+        let at = self.direct_ram(addr, size)?;
+        (!self.code.changing.contains(&(at & !3))).then_some(at as u32)
+    }
+
+    pub(crate) fn ram_value(&self, at: u32, size: u32) -> u32 {
+        super::get(&self.ram[..], at as usize, size as usize)
+    }
+
+    /// The instruction at an address for which `code_ram_phys` gives one.
+    pub(crate) fn code_word(&self, addr: u32) -> u16 {
+        self.ram_opcode(addr & !1)
     }
 
     /// The value of a constant that decoded code may hold: it is dropped if
@@ -294,7 +346,13 @@ impl Board {
         if !self.maps_directly() {
             return self.cache(0x0083, addr);
         }
+        self.flush_queue(self.queue_target(addr))
+    }
+
+    /// Where the store queue at `addr` goes without translation.
+    #[inline(always)]
+    pub(super) fn queue_target(&self, addr: u32) -> u32 {
         let qacr = self.mmu.read(if addr & 32 == 0 { 0x38 } else { 0x3c });
-        self.flush_queue((qacr & 0x1c) << 24 | addr & 0x03ff_ffe0)
+        (qacr & 0x1c) << 24 | addr & 0x03ff_ffe0
     }
 }

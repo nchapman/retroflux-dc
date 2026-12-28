@@ -48,11 +48,19 @@ const VERSION: u16 = 6;
 const HEADER: usize = 4 + 2 + 32;
 const DIGEST: usize = 32;
 
-record!(Dreamcast {requested,ticks,next_slice,cpu,board} skip {program,content_id,blocks,probes,failed}
+record!(Dreamcast {requested,ticks,next_slice,cpu,board} skip {program,content_id,blocks,engine,probes,failed}
     check |d| d.ticks>=d.requested && d.ticks-d.requested<SLICE && d.next_slice.is_multiple_of(SLICE)
         && d.next_slice>d.ticks && d.next_slice-d.ticks<=SLICE => invalid("invalid scheduler phase"));
 
 impl Dreamcast {
+    /// Use the one that `other` has, without its code.
+    fn keep_compiler(&mut self, other: &mut Self) {
+        self.engine = std::mem::take(&mut other.engine);
+        if let super::Engine::Recompiler(Some(recompiler)) = &mut self.engine {
+            recompiler.clear(&mut self.board);
+        }
+    }
+
     fn check_usable(&self) -> Result<()> {
         if self.failed {
             return Err(invalid("execution panicked earlier; reset the machine"));
@@ -107,6 +115,7 @@ impl Dreamcast {
         candidate.load(&mut r)?;
         candidate.board.drain_restored_caches();
         r.finish()?;
+        candidate.keep_compiler(self);
         *self = candidate;
         Ok(())
     }

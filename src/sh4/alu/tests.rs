@@ -156,12 +156,12 @@ fn multiply_width_and_mac_writeback() {
         (0x301d, MAX, MAX, MAX - 1),
         (0x0028, MAX, 0, 0),
     ] {
-        let mut cpu = Cpu {
+        let mut cpu = Cpu::from(crate::sh4::Registers {
             mach: 42,
             macl: 1,
             sr: BASE,
-            ..Cpu::default()
-        };
+            ..crate::sh4::Registers::default()
+        });
         cpu.r[0] = input;
         cpu.r[1] = 2;
         assert!(cpu.alu(op));
@@ -171,10 +171,10 @@ fn multiply_width_and_mac_writeback() {
 
 #[test]
 fn status_bits_and_division_setup() {
-    let mut cpu = Cpu {
+    let mut cpu = Cpu::from(crate::sh4::Registers {
         sr: BASE,
-        ..Cpu::default()
-    };
+        ..crate::sh4::Registers::default()
+    });
     cpu.r[1] = SIGN;
     for (op, flags) in [
         (0x0048, 0x300),

@@ -169,11 +169,11 @@ fn flycast_step_registers_effects_and_issue_cycles() {
             bus.bytes.resize(4096, 0);
             ccn = Ccn::default();
             elapsed = 0;
-            expected = Cpu {
+            expected = Cpu::from(crate::sh4::Registers {
                 sr: 0,
                 fpscr: 0,
-                ..Cpu::default()
-            };
+                ..crate::sh4::Registers::default()
+            });
             continue;
         }
         let mut effects = Vec::new();
