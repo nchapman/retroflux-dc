@@ -62,6 +62,25 @@ impl Fault {
     }
 }
 
+/// See [`Bus::write_all`].
+pub(crate) fn write_each(bus: &mut impl Bus, mut addr: u32, mut bytes: &[u8]) -> Result<(), Fault> {
+    while !bytes.is_empty() {
+        let n = if addr & 3 == 0 && bytes.len() >= 4 {
+            bus.write32(addr, u32::from_le_bytes(bytes.as_chunks::<4>().0[0]))?;
+            4
+        } else if addr & 1 == 0 && bytes.len() >= 2 {
+            bus.write16(addr, u16::from_le_bytes([bytes[0], bytes[1]]))?;
+            2
+        } else {
+            bus.write8(addr, bytes[0])?;
+            1
+        };
+        bytes = &bytes[n..];
+        addr = addr.wrapping_add(n as u32);
+    }
+    Ok(())
+}
+
 pub(crate) trait Bus {
     #[cfg(feature = "profile")]
     fn count_dispatch(&self, op: u16, fpscr: u32) {
@@ -84,6 +103,13 @@ pub(crate) trait Bus {
     fn write8(&mut self, addr: u32, value: u8) -> Result<(), Fault>;
     fn write16(&mut self, addr: u32, value: u16) -> Result<(), Fault>;
     fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault>;
+    /// Store bytes in a row, each as part of the widest store that fits.
+    fn write_all(&mut self, addr: u32, bytes: &[u8]) -> Result<(), Fault>
+    where
+        Self: Sized,
+    {
+        write_each(self, addr, bytes)
+    }
     fn read64(&mut self, addr: u32) -> Result<u64, Fault> {
         let lo = self.read32(addr)?;
         let hi = self.read32(addr.wrapping_add(4))?;

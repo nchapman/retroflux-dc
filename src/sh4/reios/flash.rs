@@ -1,4 +1,4 @@
-use super::{Bus, Cpu, ERROR, Fault, RAM, crc16, store};
+use super::{Bus, Cpu, ERROR, Fault, RAM, crc16};
 
 const FLASH: u32 = 0xa020_0000;
 const PARTITIONS: [(u32, u32); 5] = [
@@ -45,7 +45,7 @@ pub(super) fn sysinfo(bus: &mut impl Bus, boot: bool) -> Result<(), Fault> {
     if boot {
         settings(bus, &mut data[16..])?;
     }
-    store(bus, RAM + 0x68, &data)
+    bus.write_all(RAM + 0x68, &data)
 }
 
 pub(super) fn system(cpu: &mut Cpu, bus: &mut impl Bus) -> Result<(), Fault> {

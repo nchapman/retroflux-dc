@@ -4,7 +4,7 @@
 use super::onchip::is_count;
 use super::{
     Board, Fault,
-    ahead::needs_clock,
+    ahead::{needs_clock, suspends_dma},
     get, put,
     ram::{AREA, RAM_AREA},
 };
@@ -128,6 +128,7 @@ impl Board {
                 };
                 put(&mut sound.wave, phys as usize & 0x1f_ffff, size, value);
             }
+            0 if suspends_dma(phys) => self.write_system(phys & 0xffff, value),
             _ => return false,
         }
         true

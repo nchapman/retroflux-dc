@@ -1121,6 +1121,29 @@ fn ram_is_direct_only_while_privileged_and_untranslated() {
 }
 
 #[test]
+fn suspending_sound_dma_needs_no_clock() {
+    let mut b = Board::default();
+    let suspends = [0xa05f_781c_u32, 0xa05f_783c, 0xa05f_785c, 0xa05f_787c];
+    for addr in suspends {
+        assert!(!b.is_timed(addr, Some(1)), "{addr:x}");
+        for settled in [false, true] {
+            assert!(b.simple_store(settled, addr, 4, 1), "{addr:x}");
+        }
+    }
+    for addr in suspends {
+        assert_eq!(b.read32(addr), Ok(1), "{addr:x}");
+        assert!(b.simple_store(true, addr, 4, 2));
+        assert_eq!(b.read32(addr), Ok(0), "{addr:x}");
+    }
+    // It shows whether a transfer has ended, and others start one.
+    assert!(b.is_timed(0xa05f_781c, None));
+    for addr in [0xa05f_7808, 0xa05f_7814, 0xa05f_7818] {
+        assert!(b.is_timed(addr, Some(1)), "{addr:x}");
+        assert!(!b.simple_store(true, addr, 4, 1), "{addr:x}");
+    }
+}
+
+#[test]
 fn a_simple_access_does_what_an_ordinary_one_does() {
     let mut simple = Board::default();
     simple.write32(0xff00_001c, 0x20).unwrap(); // On-chip RAM.
@@ -1204,4 +1227,84 @@ fn a_simple_access_does_what_an_ordinary_one_does() {
     // Without on-chip RAM, there is nothing at its address.
     simple.write32(0xff00_001c, 0).unwrap();
     assert_eq!(simple.simple_load(true, 0x7c00_0000, 4), None);
+}
+
+#[test]
+fn bytes_in_a_row_are_stored_as_one_by_one() {
+    let bytes: Vec<u8> = (0..300u32).map(|i| (i * 7 + 1) as u8).collect();
+    // Over the end of RAM too, where its mirror starts.
+    for start in [0x1000, 0x1001, 0x101e, 0x101f, 0x00ff_fff1] {
+        for len in [0, 1, 31, 32, 33, 64, 300] {
+            let [mut all, mut each] = [(); 2].map(|()| {
+                let mut board = Board::default();
+                board.refresh_direct_ram();
+                board.write8(RAM + 0x1060, 5).unwrap();
+                board
+            });
+            all.write_all(RAM + start, &bytes[..len]).unwrap();
+            for (at, &byte) in (RAM + start..).zip(&bytes[..len]) {
+                each.write8(at, byte).unwrap();
+            }
+            assert!(all.ram == each.ram, "{len} from {start:x}");
+        }
+    }
+}
+
+#[test]
+fn bytes_in_a_row_overwrite_code_only_if_they_differ() {
+    let mut board = Board::default();
+    for (at, stored, changes) in [(0x1040, 0, false), (0x1044, 9, true), (0x1064, 9, true)] {
+        board.mark_code_word(RAM + at);
+        let before = board.global_code_epoch();
+        let mut bytes = [0; 128];
+        bytes[at as usize - 0x1010] = stored;
+        board.write_all(RAM + 0x1010, &bytes).unwrap();
+        assert_eq!(board.global_code_epoch() != before, changes, "{at:x}");
+    }
+}
+
+#[test]
+fn dma_from_ram_copies_all_of_it() {
+    // Longer than what is copied at once, by an odd rest.
+    const LENGTH: u32 = 0x0a20;
+    let word = |i: u32| i.wrapping_mul(0x0101_0011) ^ 0x5a5a_0000;
+    let filled = |start: u32| {
+        let mut board = Board::default();
+        for i in (0..LENGTH).step_by(4) {
+            let at = (start + i) & 0xff_ffff;
+            board.write32(RAM + at, word(i)).unwrap();
+        }
+        board
+    };
+    // To video memory over both buses, also from the end of RAM.
+    for (dst, seen) in [(0x1100_0100, 0x0400_0100), (0x1100_0100, 0x0500_0100)] {
+        for start in [0x2000, 0x00ff_fe00] {
+            let mut board = filled(start);
+            let narrow = u32::from(seen >> 24 == 5);
+            board.write32(SB + 0x6884, narrow).unwrap();
+            board.write32(DMA + 0x20, RAM + start).unwrap();
+            board.write32(DMA + 0x40, 0x8201).unwrap();
+            for (offset, value) in [(0x6800, dst), (0x6804, LENGTH), (0x6808, 1)] {
+                board.write32(SB + offset, value).unwrap();
+            }
+            for i in (0..LENGTH).step_by(4) {
+                assert_eq!(board.read32(seen + i).unwrap(), word(i), "{seen:x} + {i:x}");
+            }
+        }
+    }
+    let mut board = filled(0x2000);
+    let sound = [
+        (0, 0x0080_0040),
+        (4, RAM + 0x2000),
+        (8, LENGTH),
+        (20, 1),
+        (24, 1),
+    ];
+    for (offset, value) in sound {
+        board.write32(SB + 0x7800 + offset, value).unwrap();
+    }
+    for i in (0..LENGTH).step_by(4) {
+        assert_eq!(board.read32(0x0080_0040 + i).unwrap(), word(i), "{i:x}");
+    }
+    assert_eq!(board.read32(0x0080_0040 + LENGTH).unwrap(), 0);
 }

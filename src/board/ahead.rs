@@ -7,14 +7,21 @@
 use super::{Access, Board, Bus, Fault};
 use crate::sh4::{Cpu, Still, reios};
 
+/// Whether this is a register that suspends DMA of the sound hardware or of
+/// another device on its bus. Games write them all before each access to sound
+/// memory. As in Flycast, that keeps a bit and suspends nothing.
+pub(super) fn suspends_dma(phys: u32) -> bool {
+    matches!(phys, 0x5f_781c | 0x5f_783c | 0x5f_785c | 0x5f_787c)
+}
+
 /// Whether an access depends on the devices' clock, or can change when they
 /// next act. `value` is what a write stores.
 pub(super) fn needs_clock(phys: u32, value: Option<u32>) -> bool {
     match phys >> 24 {
         // RAM, both VRAM buses, on-chip RAM, store queues.
         0x04..=0x07 | 0x0c..=0x0f | 0x11 | 0x13 | 0x7c..=0x7f | 0xe0..=0xe3 => false,
-        // The boot ROM.
-        0x00 => phys >= 0x20_0000,
+        // The boot ROM, and what only keeps a bit.
+        0x00 => phys >= 0x20_0000 && !(value.is_some() && suspends_dma(phys)),
         0xf0..=0xf7 => false,
         // The MMU and cache registers. Leave MMUCR to the slice boundary:
         // running ahead relies on translation being off.

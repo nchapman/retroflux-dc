@@ -299,13 +299,17 @@ impl Dreamcast {
             return true;
         }
         self.engine = Engine::Interpreter;
+        self.board.forget_code();
         if on {
+            // Generated code counts no work.
+            if cfg!(feature = "profile") {
+                return false;
+            }
             let Some(recompiler) = Recompiler::new() else {
                 return false;
             };
             self.engine = Engine::Recompiler(Some(Box::new(recompiler)));
         }
-        self.board.forget_code();
         true
     }
 

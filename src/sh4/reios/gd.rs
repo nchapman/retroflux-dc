@@ -1,6 +1,6 @@
 //! Single-request BIOS GD server. Command completion is consumed by polling,
 //! independent of the drive's packet interface and of DMA transfer callbacks.
-use super::{Bus, Cpu, ERROR, Fault, GdBus, sectors, store};
+use super::{Bus, Cpu, ERROR, Fault, GdBus, sectors};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -278,7 +278,7 @@ impl Server {
                 for word in table.as_chunks_mut::<4>().0 {
                     word.reverse();
                 }
-                store(bus, b, &table)?;
+                bus.write_all(b, &table)?;
             }
             0x14..=0x17 | 0x1b | 0x21 => bus.drive().hle_audio(self.command, self.args),
             0x18 => {
@@ -310,7 +310,7 @@ impl Server {
             0x22 => {
                 let data = bus.drive().hle_subcode(&mut self.current, a);
                 if b == u32::from(data[3]) {
-                    store(bus, c, &data[..b as usize])?;
+                    bus.write_all(c, &data[..b as usize])?;
                     self.result[2] = b;
                 } else {
                     self.state = State::Failed;
@@ -324,7 +324,7 @@ impl Server {
                 }
                 self.result[2] = 10;
             }
-            0x28 => store(bus, a, b"GDC Version 1.10 1999-03-31\x02")?,
+            0x28 => bus.write_all(a, b"GDC Version 1.10 1999-03-31\x02")?,
             DMA_CHUNK | PIO_CHUNK => self.chunk(self.command == DMA_CHUNK, cpu, bus)?,
             // GETTOC (old), REQ_SES and unrecognized commands complete without data.
             _ => (),
@@ -355,8 +355,7 @@ impl Server {
         while left != 0 {
             bus.read_sector(stream.fad, &mut sector)?;
             let size = left.min(2048 - stream.offset);
-            store(
-                bus,
+            bus.write_all(
                 dest,
                 &sector[stream.offset as usize..(stream.offset + size) as usize],
             )?;

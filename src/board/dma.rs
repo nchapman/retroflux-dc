@@ -6,6 +6,8 @@ use super::{Board, Holly};
 const DMAOR: usize = 16;
 const ADDRESS_ERROR: u32 = 4;
 const COMPLETE: u32 = 2;
+/// Bytes that DMA copies at once.
+const PIECE: usize = 1024;
 
 fn memory(addr: u32) -> bool {
     matches!(
@@ -136,7 +138,7 @@ impl Board {
                 }
                 return;
             }
-            0x781c => (h.reg(addr) & 16) | (value & 1),
+            0x781c | 0x783c | 0x785c | 0x787c => (h.reg(addr) & 16) | (value & 1),
             _ => return,
         };
         h.set(addr, data);
@@ -157,9 +159,14 @@ impl Board {
                 0x6888
             };
             let target = (0x0400_0000 | (self.holly.reg(path) << 24)) | (dst & 0xff_ffff);
-            for i in (0..length).step_by(4) {
-                let value = self.load(0x0c00_0000 | ((src + i) & 0xff_ffff), 4);
-                self.store((target & !0xff_ffff) | ((target + i) & 0xff_ffff), 4, value);
+            // Both go on at the start of their 16 MiB.
+            let mut done = 0;
+            while done < length {
+                let [from, to] = [src, target].map(|at| (at + done) & 0xff_ffff);
+                let most = 0x100_0000 - from.max(to);
+                let len = most.min(length - done).min(PIECE as u32);
+                self.copy_from_ram(from, target & !0xff_ffff | to, len as usize);
+                done += len;
             }
             self.holly.set(0x6800, 0xa000_0000 | (target + length));
         } else {
@@ -237,7 +244,23 @@ impl Board {
         } else {
             crate::profile::Counter::DmaSoundBytes
         };
-        for i in (0..length).step_by(4) {
+        let mut done = 0;
+        // Areas are larger than a piece, so its ends tell where all of it is.
+        while length - done >= PIECE as u32 {
+            let [from, to] = [src, dst].map(|at| at + done);
+            let is_ram = |at: u32| at >> 26 == 3;
+            let last = PIECE as u32 - 1;
+            let leaves_ram =
+                is_ram(from) && is_ram(from + last) && !is_ram(to) && !is_ram(to + last);
+            if !leaves_ram || !memory(to) || !memory(to + last) {
+                break;
+            }
+            self.copy_from_ram(from, to, PIECE);
+            #[cfg(feature = "profile")]
+            crate::profile::add(channel, PIECE as u64);
+            done += PIECE as u32;
+        }
+        for i in (done..length).step_by(4) {
             if !memory(src + i) || !memory(dst + i) {
                 return false;
             }
@@ -247,6 +270,21 @@ impl Board {
             crate::profile::add(channel, 4);
         }
         true
+    }
+    /// Copy up to a piece from RAM to physical addresses elsewhere.
+    fn copy_from_ram(&mut self, from: u32, to: u32, len: usize) {
+        let mut piece = [0; PIECE];
+        let piece = &mut piece[..len];
+        let at = from as usize & 0xff_ffff;
+        if let Some(bytes) = self.ram.get(at..at + len) {
+            piece.copy_from_slice(bytes);
+            self.store_all(to, piece);
+            return;
+        }
+        for i in (0..len as u32).step_by(4) {
+            let value = self.load(from + i, 4);
+            self.store(to + i, 4, value);
+        }
     }
     fn pvr_dma(&mut self) {
         let length = self.holly.reg(0x7c08);

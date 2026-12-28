@@ -1,4 +1,4 @@
-use super::{BASE, Bus, Cpu, Fault, GdBus, OPCODE, RAM, Reios, flash, sectors, store};
+use super::{BASE, Bus, Cpu, Fault, GdBus, OPCODE, RAM, Reios, flash, sectors};
 
 impl Reios {
     pub(crate) fn boot_rom() -> Box<[u8]> {
@@ -32,7 +32,7 @@ impl Reios {
         bus.write32(0x8080_0000, 0xeaff_fffe)?;
         let mut header = [0; 2048];
         bus.read_sector(BASE, &mut header)?;
-        store(bus, RAM + 0x8000, &header)?;
+        bus.write_all(RAM + 0x8000, &header)?;
         sectors(bus, BASE + 1, 15 * 2048, RAM + 0x8800)?;
         let name = header[0x60..0x70]
             .split(|&b| b == 0)

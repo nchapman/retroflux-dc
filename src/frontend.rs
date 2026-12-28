@@ -273,9 +273,9 @@ impl Emulator for Core {
     const STATE_BYTES: usize = STATE_SIZE;
     const OPTIONS: &'static [CoreOption] = &[CoreOption {
         key: CPU,
-        description: "CPU (recompiler = faster, loose timing, reload required)",
-        default: "interpreter",
-        values: &["interpreter", "recompiler"],
+        description: "CPU (interpreter = slower, exact timing, reload required)",
+        default: "recompiler",
+        values: &["recompiler", "interpreter"],
     }];
     const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[CPU];
     const ATOMIC_RESTORE: bool = true;
@@ -319,7 +319,7 @@ impl Emulator for Core {
         _: Firmware<'_>,
     ) -> Result<Self, CoreError> {
         let mut dc = Dreamcast::from_chd_file(content.file)?;
-        // Without it there is always the interpreter.
+        // Hosts that forbid generated code get the interpreter anyway.
         dc.recompile(options.contains(&(CPU, "recompiler")));
         Ok(Self(Mode::Console(Box::new(Console::new(dc)))))
     }

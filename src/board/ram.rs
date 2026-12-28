@@ -184,8 +184,33 @@ impl Board {
     /// Store 32 aligned bytes from a store queue, as `store_ram` would.
     #[inline]
     pub(super) fn store_burst(&mut self, addr: u32, queue: usize) {
+        let burst = self.queues[queue..queue + 32].try_into().expect("32 bytes");
+        self.store_line(addr, burst);
+    }
+
+    /// Store any bytes in RAM, as `store_ram` would.
+    pub(super) fn store_ram_all(&mut self, addr: u32, bytes: &[u8]) {
+        let before = (addr.wrapping_neg() & 31) as usize;
+        let (first, rest) = bytes.split_at(before.min(bytes.len()));
+        let (lines, last) = rest.as_chunks::<32>();
+        let mut addr = addr;
+        for &byte in first {
+            self.store_ram(addr, 1, byte.into());
+            addr += 1;
+        }
+        for &line in lines {
+            self.store_line(addr, line);
+            addr += 32;
+        }
+        for &byte in last {
+            self.store_ram(addr, 1, byte.into());
+            addr += 1;
+        }
+    }
+
+    #[inline]
+    fn store_line(&mut self, addr: u32, burst: [u8; 32]) {
         let at = addr as usize & MASK;
-        let burst: [u8; 32] = self.queues[queue..queue + 32].try_into().expect("32 bytes");
         if self.code.words[at >> 5] != 0 {
             for (i, word) in (0..).step_by(4).zip(burst.as_chunks().0) {
                 self.store_ram(addr + i, 4, u32::from_le_bytes(*word));

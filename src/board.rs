@@ -339,6 +339,34 @@ impl Board {
         }
     }
 
+    /// Store longwords from an aligned physical address on.
+    fn store_all(&mut self, addr: u32, bytes: &[u8]) {
+        let len = bytes.len();
+        match addr >> 24 {
+            0x0c..=0x0f => return self.store_ram_all(addr, bytes),
+            0x04..=0x07 | 0x11 | 0x13 if !self.vram.is_awaiting() => {
+                let (index, banked) = self.video_offset(addr);
+                if !banked && index + len <= 0x80_0000 {
+                    let memory = self.vram.written(index, len);
+                    memory[index..index + len].copy_from_slice(bytes);
+                    return;
+                }
+            }
+            0x00 | 0x02 if addr & 0x80_0000 != 0 => {
+                let wave = &mut self.sound.settle().wave;
+                let at = addr as usize & 0x1f_ffff;
+                if let Some(memory) = wave.get_mut(at..at + len) {
+                    memory.copy_from_slice(bytes);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        for (to, word) in (addr..).step_by(4).zip(bytes.as_chunks().0) {
+            self.store(to, 4, u32::from_le_bytes(*word));
+        }
+    }
+
     // P1 and P2 bypass translation even with AT set. Ordinary P0 accesses
     // bypass it only with AT clear; leave on-chip RAM, queues, faults and
     // translated pages to the MMU, including all exception bookkeeping.
@@ -454,6 +482,18 @@ impl Bus for Board {
         self.sync(phys.wrapping_add(4), Some((value >> 32) as u32))?;
         self.store(phys, 4, value as u32);
         self.store(phys.wrapping_add(4), 4, (value >> 32) as u32);
+        Ok(())
+    }
+    fn write_all(&mut self, addr: u32, bytes: &[u8]) -> Result<(), Fault> {
+        let len = bytes.len() as u32;
+        let is_ram = |at: u32| self.direct_mapping(at) && at << 3 >> 29 == 3;
+        let last = addr.wrapping_add(len.saturating_sub(1));
+        if len == 0 || len > 1 << 24 || !is_ram(addr) || !is_ram(last) {
+            return crate::sh4::write_each(self, addr, bytes);
+        }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::BusWrites, u64::from(len / 4));
+        self.store_ram_all(addr & 0x1fff_ffff, bytes);
         Ok(())
     }
     fn write8(&mut self, addr: u32, value: u8) -> Result<(), Fault> {

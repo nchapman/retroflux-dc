@@ -90,24 +90,6 @@ impl Reios {
     }
 }
 
-fn store(bus: &mut impl Bus, mut addr: u32, mut bytes: &[u8]) -> Result<(), Fault> {
-    while !bytes.is_empty() {
-        let n = if addr & 3 == 0 && bytes.len() >= 4 {
-            bus.write32(addr, u32::from_le_bytes(bytes.as_chunks::<4>().0[0]))?;
-            4
-        } else if addr & 1 == 0 && bytes.len() >= 2 {
-            bus.write16(addr, u16::from_le_bytes([bytes[0], bytes[1]]))?;
-            2
-        } else {
-            bus.write8(addr, bytes[0])?;
-            1
-        };
-        bytes = &bytes[n..];
-        addr = addr.wrapping_add(n as u32);
-    }
-    Ok(())
-}
-
 fn sectors(bus: &mut impl GdBus, fad: u32, size: u32, dest: u32) -> Result<(), Fault> {
     let mut sector = [0; 2048];
     for offset in (0..size).step_by(2048) {
@@ -115,11 +97,8 @@ fn sectors(bus: &mut impl GdBus, fad: u32, size: u32, dest: u32) -> Result<(), F
             fad.checked_add(offset / 2048).ok_or(Fault::Read)?,
             &mut sector,
         )?;
-        store(
-            bus,
-            dest.wrapping_add(offset),
-            &sector[..(size - offset).min(2048) as usize],
-        )?;
+        let len = (size - offset).min(2048) as usize;
+        bus.write_all(dest.wrapping_add(offset), &sector[..len])?;
     }
     Ok(())
 }
