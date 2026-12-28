@@ -73,6 +73,13 @@ impl CodeMap {
         }
     }
 
+    /// Whether `changed` has any use for changes to this aligned burst.
+    #[inline(always)]
+    fn follows(&self, at: usize) -> bool {
+        (FOLLOWS && self.changes.is_some())
+            || (self.compiled.as_ref()).is_some_and(|map| map.has_code(at as u32))
+    }
+
     pub(super) fn compiled(&mut self) -> &mut retroflux_recompiler::CodeMap {
         self.compiled
             .get_or_insert_with(|| Box::new(retroflux_recompiler::CodeMap::new(RAM_SIZE)))
@@ -186,6 +193,11 @@ impl Board {
             return;
         }
         let ram = &mut self.ram[at..at + 32];
+        if !self.code.follows(at) {
+            // Nor is there a need to fetch what was there.
+            ram.copy_from_slice(&burst);
+            return;
+        }
         let words = ram.as_chunks::<4>().0.iter().zip(burst.as_chunks::<4>().0);
         for (i, (old, new)) in words.enumerate() {
             if old != new {
