@@ -184,6 +184,31 @@ fn generate(b: &mut Board) -> bool {
 }
 
 #[test]
+fn a_timer_reads_the_same_whether_devices_have_caught_up_or_not() {
+    const TMU: u32 = 0xffd8_0000;
+    let mut b = Board::default();
+    b.write32(TMU + 0xc, 1_000_000).unwrap();
+    b.write16(TMU + 0x10, 1).unwrap();
+    b.write8(TMU + 4, 1).unwrap();
+    b.advance(100);
+    let horizon = super::Horizon {
+        next: 300,
+        quiet: 5,
+        slice: 448,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for now in (0..4000).step_by(37).chain([299, 300, 747, 748]) {
+        let (mut settled, mut after) = (b.clone(), horizon);
+        settled.settle(&mut after, now).unwrap();
+        let value = settled.read32(TMU + 0xc).unwrap();
+        assert_eq!(b.count_at(&horizon, now, TMU + 0xc), Some(value), "{now}");
+        seen.insert(value);
+    }
+    assert_eq!(seen.len(), 6);
+    assert_eq!(b.count_at(&horizon, 0, TMU + 8), None, "not a counter");
+}
+
+#[test]
 fn a_maple_reply_drops_generated_code() {
     let mut b = maple_poll();
     b.write32(RAM + 0x200, 0x0009_0009).unwrap();

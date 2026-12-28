@@ -431,6 +431,24 @@ fn waiting_goes_on_while_the_drive_fills_memory() {
     }
 }
 
+/// Generated code logs the same, if not at the same time. `ahead` is whether
+/// it gets answers from the disc server without the devices.
+fn compare_recompiled(machine: &Dreamcast, ahead: bool) {
+    let [mut interpreted, mut generated] = [machine.clone(), machine.clone()];
+    if !generated.recompile(true) {
+        return;
+    }
+    ANSWERED.set(0);
+    generated.run_cycles(200_000).unwrap();
+    assert_eq!(ANSWERED.get() > 1_000, ahead);
+    interpreted.run_cycles(200_000).unwrap();
+    let logs = [&interpreted, &generated].map(|m| m.ram()[0x10_0000..].as_chunks::<4>().0);
+    let both = |&i: &usize| logs.iter().all(|log| log[i] != [0; 4]);
+    let logged = (0..logs[0].len()).take_while(both).count();
+    assert!(logged > 1_000, "{logged}");
+    assert!(logs[0][..logged] == logs[1][..logged]);
+}
+
 #[test]
 fn asking_the_disc_server_about_nothing_does_not_wait_for_the_devices() {
     const VECTOR: u32 = 0x8c00_1006;
@@ -455,6 +473,7 @@ fn asking_the_disc_server_about_nothing_does_not_wait_for_the_devices() {
         let cpu = &mut machine.cpu;
         cpu.pc = ENTRY;
         cpu.set_general([(8, 0), (9, to), (10, LOG), (13, VECTOR), (15, STACK)]);
+        compare_recompiled(&machine, ahead);
         ANSWERED.set(0);
         compare_machine("server", machine, false);
         let answered = ANSWERED.get();

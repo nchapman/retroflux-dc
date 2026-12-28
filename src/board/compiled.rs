@@ -1,6 +1,7 @@
 //! What generated code needs of the board. It says when it accesses a device,
 //! so that those can catch up first, instead of stopping at each deadline as
 //! in Flycast 6c97987, core/hw/sh4/interpr/sh4_interpreter.cpp.
+use super::onchip::is_count;
 use super::{
     Board, Fault,
     ahead::needs_clock,
@@ -19,6 +20,17 @@ pub(crate) struct Horizon {
     pub quiet: u32,
     /// Cycles between them.
     pub slice: u32,
+}
+
+impl Horizon {
+    /// How many deadlines that are only for counting are due.
+    fn passed(&self, now: u64) -> u32 {
+        if self.quiet == 0 || now < self.next {
+            return 0;
+        }
+        let due = (now - self.next) / u64::from(self.slice) + 1;
+        due.min(self.quiet.into()) as u32
+    }
 }
 
 impl Board {
@@ -121,14 +133,24 @@ impl Board {
     /// Bring devices up to `now`, as far as they only count until then.
     #[inline]
     pub(crate) fn settle(&mut self, horizon: &mut Horizon, now: u64) -> Result<(), Fault> {
-        if horizon.quiet == 0 || now < horizon.next {
+        let passed = horizon.passed(now);
+        if passed == 0 {
             return Ok(());
         }
-        let slice = u64::from(horizon.slice);
-        let passed = ((now - horizon.next) / slice + 1).min(horizon.quiet.into());
-        horizon.next += passed * slice;
-        horizon.quiet -= passed as u32;
-        self.advance_quiet((passed * slice) as u32)
+        horizon.next += u64::from(passed) * u64::from(horizon.slice);
+        horizon.quiet -= passed;
+        self.advance_quiet(passed * horizon.slice)
+    }
+
+    /// What a timer counter reads once devices are up to `now`, without
+    /// bringing them there. `None` if `addr` is not one. No timer underflows
+    /// before the horizon.
+    #[inline]
+    pub(crate) fn count_at(&self, horizon: &Horizon, now: u64, addr: u32) -> Option<u32> {
+        is_count(addr).then(|| {
+            self.chip
+                .count_after(addr, horizon.passed(now) * horizon.slice)
+        })
     }
 }
 

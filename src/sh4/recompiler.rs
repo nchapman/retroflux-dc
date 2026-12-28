@@ -223,6 +223,12 @@ impl Machine for Session<'_> {
     }
 
     fn load(&mut self, clock: &mut Clock<'_>, addr: u32, width: u32, _: u8) -> Option<u32> {
+        if width == 4
+            && let Some(count) = self.board.count_at(self.horizon, clock.now(), addr)
+        {
+            self.tell(|follower, _| follower.loaded(addr, width, count));
+            return Some(count);
+        }
         if self.board.is_timed(addr, None) {
             self.settle(clock.now());
         }
@@ -389,10 +395,13 @@ impl Recompiler {
                     continue;
                 }
             }
-            if let Err(fault) = board.settle(horizon, now) {
+            let direct = board.runs_directly();
+            // Games ask the BIOS about the disc all the time.
+            let answers = direct && board.answers_ahead(cpu);
+            if !answers && let Err(fault) = board.settle(horizon, now) {
                 return (now, Err(fault));
             }
-            let quick = board.runs_directly() && stays_inside(board, cpu.pc);
+            let quick = answers || direct && stays_inside(board, cpu.pc);
             let result = cpu.step_decoded(board);
             cpu.timing = Timing::default();
             match result {
