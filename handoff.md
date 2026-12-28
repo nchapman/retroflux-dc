@@ -2,7 +2,7 @@
 
 ## Goal and constraints
 
-Beat the pinned macOS Flycast build on **both** the full 4,920-frame Crazy Taxi 2 replay and driving (frames 4501–4920), in repeated, alternating measurements. Keep one static Rust machine behind the native SDK and libretro export, drawing on the host GPU. No dynarec, JIT, runtime machine-code generation, title-specific shortcuts, relaxed comparisons or changed pins.
+Beat the pinned macOS Flycast build on **both** the full 4,920-frame Crazy Taxi 2 replay and driving (frames 4501–4920), in repeated, alternating measurements. Keep one Rust machine behind the native SDK and libretro export, drawing on the host GPU. The next direction is a dynarec; it is not started. No title-specific shortcuts, relaxed comparisons or changed pins.
 
 Read `AGENTS.md`, `PLAN.md` and `ROADMAP.md` first. Use pinned Flycast source for behavioral guidance, not copied code. The macOS recording uses `6c97987589022eb883dcdc02c02ed69f1c44d247`; the Linux probe has a different pin. Keep content, recordings, saves, binaries and private configuration out of Git.
 
@@ -70,12 +70,12 @@ Folding ARM7 idle loops is not worth building: a review found nothing to fold in
 
 **Next steps**:
 
-1. SH-4 work in Dynamite Cop, Soulcalibur and Street Fighter Alpha 3. Arithmetic that rounds toward zero is in runs that take 42% of handler time in Soulcalibur.
+1. Integrate a dynarec. The most SH-4 time to gain is in Dynamite Cop, Soulcalibur and Street Fighter Alpha 3. Arithmetic that rounds toward zero is in runs that take 42% of handler time in Soulcalibur.
 2. Restore into a reusable spare machine. A save takes about 15 ms and a restore 25 ms, too slow for run-ahead.
 3. Take render-to-texture off the stepping thread, and keep targets of several sizes.
 4. Test more titles, with random delays injected into the worker threads. One title hid several drawing errors.
 
-A static interpreter beats Flycast as recorded in most of these games. Three expert reviews did not expect it to beat threaded Flycast; so far it does in one.
+The threaded interpreter beats Flycast as recorded in most of these games. Three expert reviews did not expect it to beat threaded Flycast; so far it does in one.
 
 ## Reproduction and gates
 

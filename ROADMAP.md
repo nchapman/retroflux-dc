@@ -52,12 +52,11 @@ without shrinking the scope to one game's needs.
 
 ## Performance direction
 
-Keep the static Rust interpreter as the production engine, including on iOS.
-Profile complete workloads and measure changes against repeatable replay and
-CPU benchmarks. Compare with the PSX interpreter experiments before choosing
-an optimization. Defer native code generation unless measured bottlenecks
-remain after optimizing the JIT-free path. Matching Flycast's guest block
-timing does not require compiling host code.
+Integrate a dynarec that compiles guest code to host code at run time. The
+threaded interpreter is the production engine until then. Profile complete
+workloads and measure changes against repeatable replay and CPU benchmarks.
+Compare with the PSX interpreter experiments before choosing an interpreter
+optimization.
 
 Once the machine is working, read the Retroflux profiler documentation and
 review the PSX integration. Add `profile`-only hooks across CPU execution,

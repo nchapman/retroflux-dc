@@ -2,7 +2,7 @@
 
 A Sega Dreamcast emulator core in Rust, ported from
 [Flycast](https://github.com/flyinghead/flycast) for Retroflux and libretro.
-It interprets the SH-4 and ARM7 without a JIT, draws on the GPU with Vulkan and
+It interprets the SH-4 and ARM7, draws on the GPU with Vulkan and
 starts discs without BIOS files.
 
 Work in progress: it runs commercial games, but no frozen acceptance suite

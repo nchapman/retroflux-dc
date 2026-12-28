@@ -11,8 +11,8 @@
     clippy::cognitive_complexity,
     reason = "flat direct-threaded SH-4 block compiler and tail-call handlers avoid extra indirection"
 )]
-//! Static direct-threaded pre-decoded SH-4 basic-block interpreter.
-//! Pure ahead-of-time compiled Rust function pointers (no JIT / no runtime codegen).
+//! Direct-threaded pre-decoded SH-4 basic-block interpreter.
+//! Each op holds a pointer to the Rust function that runs it.
 
 mod fused;
 #[cfg(test)]

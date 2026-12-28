@@ -23,8 +23,8 @@ latches, reset control and elapsed clocks belong to the board, not the CPU.
   one 16-bit register. `LDRSH` uses one word transaction there, two bytes in RAM.
 - At 22,579,200 Hz, budget 512 clocks per 44,100 Hz sound sample. Run whole
   blocks until credit is **negative**, carry overshoot to the next sample,
-  then advance timers and audio. Production follows the Mac arm64 dispatcher
-  without generating host code. Sample FIQ at block entry. A possible PC
+  then advance timers and audio. Production follows the timing of the
+  Mac arm64 dispatcher. Sample FIQ at block entry. A possible PC
   write ends a block even if predicated off; otherwise split at 32 words.
   The recompiler charges static costs even on failed conditions (including
   branches); fallback instructions use their actual interpreter cost.
