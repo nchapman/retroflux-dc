@@ -301,10 +301,11 @@ fn overwrite(random: &mut Random, at: u32) -> [u16; 5] {
 /// Some steps of a division, usually with three different registers.
 fn division(random: &mut Random) -> Vec<u16> {
     let [low, high, divisor] = [(); 3].map(|()| random.below(8) as u16);
-    let start = [0x0019, 0x2007 | high << 8 | divisor << 4, 9][random.below(3) as usize];
+    let start = [0x0019, 0x0019, 0x2007 | high << 8 | divisor << 4, 9][random.below(4) as usize];
     let steps = [32, 16, 1 + random.below(40)][random.below(3) as usize];
     let step = [0x4024 | low << 8, 0x3004 | high << 8 | divisor << 4];
-    [vec![start], step.repeat(steps as usize)].concat()
+    // MOV #0,Rhigh
+    [vec![0xe000 | high << 8, start], step.repeat(steps as usize)].concat()
 }
 
 fn program(random: &mut Random, encodings: &[Vec<u16>]) -> Vec<u16> {
@@ -437,6 +438,26 @@ fn a_division_is_done_at_once() {
     }
     assert_eq!(subject.cpu.r[1], 1_000_003 / 7);
     assert_eq!(subject.divided, 1);
+}
+
+#[test]
+fn a_plain_division_gives_what_its_steps_do() {
+    let Some(mut lockstep) = Lockstep::new(layout()) else {
+        return;
+    };
+    let values = [0, 1, 2, 3, 7, 10, 0x7fff_ffff, 1 << 31, u32::MAX];
+    // MOV.L the last two of these,R0 and R1; MOV #0,R2; DIV0U; 32 times
+    // ROTCL R1 and DIV1 R0,R2; MOVT R3; ROTCL R1; BRA over them; NOP.
+    let steps = [0x4124, 0x3204].repeat(32);
+    let start = [0xd023, 0xd124, 0xe200, 0x0019];
+    let code = [&start[..], &steps, &[0x0329, 0x4124, 0xa004, 9]].concat();
+    for divisor in values {
+        for dividend in values {
+            let half = |n: u32| [n as u16, (n >> 16) as u16];
+            let words = [&code[..], &half(divisor), &half(dividend)].concat();
+            check(&mut lockstep, 0, &words).unwrap();
+        }
+    }
 }
 
 /// Where the CPU gets to with code from before a division goes on for longer,

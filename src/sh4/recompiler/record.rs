@@ -64,12 +64,24 @@ impl Recorder<'_> {
             .map(|pair| (pair, steps))
     }
 
-    fn divide(&mut self, builder: &Builder, here: &Here<'_>, pair: Pair, steps: u32) -> u32 {
+    /// Whether a division at `pc` starts with DIV0U and nothing in `high`.
+    fn is_plain(&self, builder: &Builder, pc: u32, high: usize) -> bool {
+        // T is only known if this block has run what is before the division.
+        self.board.code_word(pc.wrapping_sub(2)) == 0x0019
+            && builder.get(T).known() == Some(0)
+            && builder.get(R + high).known() == Some(0)
+    }
+
+    fn divide<'b>(&mut self, builder: &'b Builder, here: &Here<'b>, pair: Pair, steps: u32) -> u32 {
         let Pair { low, high, divisor } = pair;
-        let arg = steps << 12 | (low << 8 | high << 4 | divisor) as u32;
-        let changes = [R + low, R + high, SR, T];
-        let reads = [R + low, R + high, SR, T, R + divisor];
-        builder.call_with(DIVIDE, imm(arg), here.clock, &reads, &changes);
+        if steps == 32 && self.is_plain(builder, here.pc, high) {
+            divide_plainly(builder, here, pair);
+        } else {
+            let arg = steps << 12 | (low << 8 | high << 4 | divisor) as u32;
+            let changes = [R + low, R + high, SR, T];
+            let reads = [R + low, R + high, SR, T, R + divisor];
+            builder.call_with(DIVIDE, imm(arg), here.clock, &reads, &changes);
+        }
         if self.counting == Counting::AsTime {
             return 2 * steps;
         }
@@ -80,6 +92,22 @@ impl Recorder<'_> {
         });
         first + rest.sum::<u32>()
     }
+}
+
+/// 32 steps from DIV0U on, with nothing in the upper half of the dividend. As
+/// `Division::steps`, with what is known about these put in.
+fn divide_plainly<'b>(builder: &'b Builder, here: &Here<'b>, pair: Pair) {
+    let [dividend, divisor] = [pair.low, pair.divisor].map(|n| builder.get(R + n));
+    here.interpret_if(divisor.is_zero());
+    let (quotient, rest) = dividend.divide(divisor, false);
+    let odd = quotient & imm(1);
+    // The last step takes too much away if that bit is zero.
+    let excess = divisor & odd.wrapping_sub(imm(1));
+    let sr = builder.get(SR) & imm(!Q_BIT);
+    builder.set(R + pair.low, quotient.shr(imm(1)));
+    builder.set(R + pair.high, rest.wrapping_sub(excess));
+    builder.set(SR, sr | (odd ^ imm(1)).wrapping_shl(8));
+    builder.set(T, odd);
 }
 
 impl Guest for Recorder<'_> {

@@ -21,10 +21,10 @@ of L2. A field may take 16.7 ms. No side draws: blank pictures here, the
 | Flycast, one thread | 22.9 (24.3) | 22.8 (24.3) | 15.7 (20.2) |
 | Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) | 14.7 (18.2) |
 | `4f5bcb4`, before the toolkit was tuned | 21.4 (23.2) | 22.6 (25.4) | 29.6 (40.3) |
-| **Now** | **14.4 (16.7)** | **15.9 (18.8)** | **16.0 (21.1)** |
+| **Now** | **14.4 (16.7)** | **15.9 (18.8)** | **15.1 (19.7)** |
 
 - The threaded row and the one for `4f5bcb4` are from earlier rounds that day.
-- **Dynamite Cop is not ahead of Flycast yet**, and well behind it with threaded
+- **Dynamite Cop is only 4% ahead of Flycast**, and behind it with threaded
   rendering. It waits in a loop that reads a timer ten times, divides each time
   and asks the BIOS about the disc twice.
 - **Two games are fast enough on average, but not in every field.** More than one
@@ -106,7 +106,7 @@ rest:** what streams through it on one core slows all others.
 | Blocks that end with a choice of two check the time once | About 0.1 ms |
 | Constants that keep changing are read, not compiled in | Stops the same blocks from being made again and again |
 | A larger table of computed targets, 65,536 entries | Fewer lookups in the slow path. More gained nothing |
-| Divisions done in one go | Dynamite Cop: 5 ms. The interpreter had it already |
+| Divisions done in one go, plain ones by the host's own | Dynamite Cop: 6 ms, for 13,000 per field |
 | Timers read, and the BIOS asked, without stopping for devices | Dynamite Cop: 4 ms |
 | Stopping every second sound sample | 0.6 ms. More gained nothing |
 
@@ -130,8 +130,8 @@ Each ends with the checks above and a time on the board.
    builds here and times there are not in the repository yet.
 2. **First blocks.** Done.
 3. **Floating point.** Done.
-4. **Speed.** Ahead of Flycast in two of three timed games. Left: Dynamite Cop,
-   and whatever the other seven show.
+4. **Speed.** Ahead of Flycast on one thread in all three timed games. Left: the
+   slowest fields, and whatever the other seven show.
 5. **Sound.** Profile the worker. If the ARM7 dominates, make it the toolkit's
    next guest; if mixing does, fix that instead.
 6. **Default.** The `retroflux_dc_cpu` option chooses the CPU, and states load in
