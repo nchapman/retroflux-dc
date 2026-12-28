@@ -18,17 +18,18 @@ of L2. A field may take 16.7 ms. No side draws: blank pictures here, the
 | Milliseconds per field | Soulcalibur | Crazy Taxi 2 | Dynamite Cop |
 | --- | ---: | ---: | ---: |
 | Interpreter, before any of this (one run) | 40.4 (47.0) | 41.6 (44.7) | |
-| Flycast, one thread | 22.9 (24.3) | 22.8 (24.3) | 15.7 (20.2) |
-| Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) | 14.7 (18.2) |
+| Flycast, one thread | 22.9 (24.3) | 22.8 (24.3) | 15.8 (20.3) |
+| Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) | 14.6 (18.1) |
 | `4f5bcb4`, before the toolkit was tuned | 21.4 (23.2) | 22.6 (25.4) | 29.6 (40.3) |
-| **Now** | **14.4 (16.7)** | **15.9 (18.8)** | **15.1 (19.7)** |
+| **Now** | **14.4 (16.7)** | **15.9 (18.8)** | **12.8 (16.6)** |
 
-- The threaded row and the one for `4f5bcb4` are from earlier rounds that day.
-- **Dynamite Cop is only 4% ahead of Flycast**, and behind it with threaded
-  rendering. It waits in a loop that reads a timer ten times, divides each time
-  and asks the BIOS about the disc twice.
-- **Two games are fast enough on average, but not in every field.** More than one
-  field in twenty takes longer than 16.7 ms in Crazy Taxi 2 and Dynamite Cop.
+- The threaded times of the first two games and the row for `4f5bcb4` are from
+  earlier rounds that day.
+- **Crazy Taxi 2 is fast enough on average, but not in every field.** More than
+  one in twenty takes longer than 16.7 ms. Most of those are at the start of its
+  window, where all code is new. Dynamite Cop has such a burst where its scene
+  changes: up to 130 ms, then slower fields for a quarter of a second. Flycast
+  takes 23 ms at most there.
 - Soulcalibur feeds the clock into its random numbers. One more cycle now and
   then sends its fight elsewhere, in the interpreter too, so no two emulators do
   quite the same work there. Crazy Taxi 2 is the fairer comparison.
@@ -90,7 +91,11 @@ digest, also after loading a state.
   to timers and status registers. Only what changes the next event stops it.
 - **Left to the interpreter:** address translation, `LDTLB`, `SLEEP`, REIOS
   traps, `RTE`, double precision at first, and any fault.
-- Loops that wait are still passed over by `src/sh4/lap.rs`, between runs.
+- Loops that wait are still passed over by `src/sh4/lap.rs`, between runs. Where
+  that finds no proof, `src/sh4/standstill.rs` runs the code on the side with the
+  clock stopped. If it gets nowhere, up to 100,000 cycles pass at once before it
+  runs again. It can be late by about twice that, or 1 ms, for a time of its own.
+  Only loose timing allows that, so the interpreter does without.
 
 ## What the board taught
 
@@ -108,6 +113,7 @@ rest:** what streams through it on one core slows all others.
 | A larger table of computed targets, 65,536 entries | Fewer lookups in the slow path. More gained nothing |
 | Divisions done in one go, plain ones by the host's own | Dynamite Cop: 6 ms, for 13,000 per field |
 | Timers read, and the BIOS asked, without stopping for devices | Dynamite Cop: 4 ms |
+| Time passes at once in code that only watches the clock | Dynamite Cop: 2.3 ms. A lap there takes 2,374 instructions |
 | Stopping every second sound sample | 0.6 ms. More gained nothing |
 
 | Tried and dropped | |
@@ -130,8 +136,9 @@ Each ends with the checks above and a time on the board.
    builds here and times there are not in the repository yet.
 2. **First blocks.** Done.
 3. **Floating point.** Done.
-4. **Speed.** Ahead of Flycast on one thread in all three timed games. Left: the
-   slowest fields, and whatever the other seven show.
+4. **Speed.** Ahead of Flycast in all three timed games, also with its
+   threaded rendering. Left: the slowest fields, above all where much code is
+   new, and whatever the other seven show.
 5. **Sound.** Profile the worker. If the ARM7 dominates, make it the toolkit's
    next guest; if mixing does, fix that instead.
 6. **Default.** The `retroflux_dc_cpu` option chooses the CPU, and states load in

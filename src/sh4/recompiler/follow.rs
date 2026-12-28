@@ -513,6 +513,7 @@ mod tests {
                 next: u64::MAX,
                 quiet: 0,
                 slice: 448,
+                timed: 0,
             };
             let mut now = 0;
             while now < 200_000 {

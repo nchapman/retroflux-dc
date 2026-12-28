@@ -175,6 +175,7 @@ fn generate(b: &mut Board) -> bool {
         next: u64::MAX,
         quiet: 0,
         slice: 448,
+        timed: 0,
     };
     let (_, result) = recompiler.run(&mut cpu, b, &mut horizon, 0, 1000);
     result.unwrap();
@@ -195,6 +196,7 @@ fn a_timer_reads_the_same_whether_devices_have_caught_up_or_not() {
         next: 300,
         quiet: 5,
         slice: 448,
+        timed: 0,
     };
     let mut seen = std::collections::BTreeSet::new();
     for now in (0..4000).step_by(37).chain([299, 300, 747, 748]) {

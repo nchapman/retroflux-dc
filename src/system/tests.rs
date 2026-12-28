@@ -1,5 +1,5 @@
 use super::{Dreamcast, ENTRY};
-use crate::board::ahead::{ANSWERED, ASKED, CARRIED, HELD, LOCKSTEP, PASSED};
+use crate::board::ahead::{ANSWERED, ASKED, CARRIED, HELD, LOCKSTEP, PASSED, STOOD};
 use crate::gdrom::tests::{Image, packet};
 use crate::sh4::Bus;
 
@@ -742,4 +742,214 @@ fn the_cpu_can_change_while_a_program_runs() {
         let thrice = count_after(&mut dc, 50_000);
         assert!(thrice > 2 * once, "{on}: {once} {thrice}");
     }
+}
+
+const COUNTER: u32 = 0xffd8_000c;
+/// Where a transfer of so many bytes ends.
+const LAST: u32 = 0x8c08_0000 + SIX_SECTORS - 4;
+const SIX_SECTORS: u32 = 6 * 2048;
+
+/// Goes around the instructions with R9 at a timer that runs, R10 at the log,
+/// R11 at another word of RAM and interrupts open. `None` if this host cannot
+/// generate code.
+fn around(lap: &[u16]) -> Option<Dreamcast> {
+    // MOV.L @R14+ to R0, R1, R2, R9, R10, R11 and R12; MOV.B R1,@R2
+    // starts the timer; LDC R0,SR changes banks
+    let mut code = vec![0x60e6u16, 0x61e6, 0x62e6, 0x69e6, 0x6ae6, 0x6be6, 0x6ce6];
+    code.extend([0x2210, 0x400e]);
+    code.extend(lap);
+    // BRA to the first; NOP. Then BRA to itself; NOP.
+    code.extend([0xa000 | (0xffe - lap.len() as u16) & 0xfff, 9, 0xaffe, 9]);
+    let bytes: Vec<u8> = code.iter().flat_map(|op| op.to_le_bytes()).collect();
+    let mut dc = Dreamcast::from_program(&bytes).unwrap();
+    let table = [
+        0x4000_0000,
+        1,
+        0xffd8_0004,
+        COUNTER,
+        LOG,
+        LAST,
+        u32::MAX - 300_000,
+    ];
+    for (addr, word) in (TABLE..).step_by(4).zip(table) {
+        dc.board.write32(addr, word).unwrap();
+    }
+    dc.cpu.set_general([(14, TABLE), (15, STACK)]);
+    STOOD.set(0);
+    dc.recompile(true).then_some(dc)
+}
+
+/// MOV.L @R9,R1; MOV.L @R9,R2; SUB R2,R1; MOV.L R1,@R10
+const TIMED_LAP: [u16; 4] = [0x6192, 0x6292, 0x3128, 0x2a12];
+
+/// The instructions and then so many that do nothing.
+fn padded(lap: &[u16], by: usize) -> Vec<u16> {
+    [lap, &vec![9; by]].concat()
+}
+
+#[test]
+fn time_passes_at_once_where_code_only_measures_it() {
+    let Some(mut dc) = around(&padded(&TIMED_LAP, 300)) else {
+        return;
+    };
+    dc.run_cycles(2_000_000).unwrap();
+    assert!(STOOD.get() > 50, "{}", STOOD.get());
+    // One count in 16 cycles, as if it had run all along.
+    let counted = u32::MAX - dc.board.read32(COUNTER).unwrap();
+    assert!((124_000..=125_100).contains(&counted), "{counted}");
+}
+
+#[test]
+fn fields_end_on_time_where_time_passes_at_once() {
+    let Some(mut dc) = around(&padded(&TIMED_LAP, 300)) else {
+        return;
+    };
+    let mut interpreted = around(&padded(&TIMED_LAP, 300)).unwrap();
+    interpreted.recompile(false);
+    for _ in 0..3 {
+        let [left, expected] = [&mut dc, &mut interpreted].map(|dc| {
+            dc.run_field().unwrap();
+            dc.board.read32(COUNTER).unwrap()
+        });
+        assert!(left.abs_diff(expected) < 200, "{left} {expected}");
+    }
+    assert!(STOOD.get() > 50, "{}", STOOD.get());
+}
+
+#[test]
+fn time_does_not_pass_at_once_where_code_gets_on() {
+    // ADD #1,R3 or, in memory, MOV.L @R11,R3; ADD #1,R3; MOV.L R3,@R11
+    // and MOV #0,R3
+    for on in [&[0x7301u16][..], &[0x63b2, 0x7301, 0x2b32, 0xe300]] {
+        let Some(mut dc) = around(&padded(&[&TIMED_LAP, on].concat(), 300)) else {
+            return;
+        };
+        dc.run_cycles(2_000_000).unwrap();
+        assert_eq!(STOOD.get(), 0);
+    }
+}
+
+#[test]
+fn code_that_gets_on_once_it_is_time_is_not_held_up() {
+    // MOV.L @R9,R2; CMP/HI R2,R12; BF over ADD #1,R3; MOV R3,R0;
+    // CMP/EQ #100,R0; MOV.L R2,@R10; BT over the branch back.
+    let mut lap = vec![9; 300];
+    lap.extend([
+        0x6292, 0x3c26, 0x8b00, 0x7301, 0x6033, 0x8864, 0x2a22, 0x8901,
+    ]);
+    let Some(mut dc) = around(&lap) else {
+        return;
+    };
+    dc.run_cycles(8_000_000).unwrap();
+    assert!(STOOD.get() > 50, "{}", STOOD.get());
+    let counted = u32::MAX - dc.board.read32(LOG).unwrap();
+    // 100 times around take up to 2,000 counts.
+    assert!((300_000..305_000).contains(&counted), "{counted}");
+}
+
+#[test]
+fn a_handler_that_reads_the_clock_does_not_hold_up_other_code() {
+    // LDC R8,VBR; MOV.L @R9,R2; MOV.L R2,@R10; CMP/HI R2,R12; BT over what
+    // follows: MOV #3,R3; SHLL8 R3; DT R3; MOV.L R3,@R11; BF to that.
+    let lap = [
+        0x482e, 0x6292, 0x2a22, 0x3c26, 0x8906, 0xe303, 0x4318, 0x4310, 0x2b32, 0x8bfc,
+    ];
+    let Some(mut dc) = around(&lap) else {
+        return;
+    };
+    // MOV.L @R9,R6; MOV #32,R0; MOV.W R0,@R13; RTE; NOP
+    for (at, op) in (VECTORS + 0x600..)
+        .step_by(2)
+        .zip([0x6692, 0xe020, 0x2d01, 0x002b, 9])
+    {
+        dc.board.write16(at, op).unwrap();
+    }
+    dc.cpu.set_general([(8, VECTORS), (13, 0xffd8_001c)]);
+    // Two timers, and an interrupt from the other every 48,000 cycles.
+    dc.board.write32(TABLE + 4, 3).unwrap();
+    dc.board.write32(0xffd8_0014, 3_000).unwrap();
+    dc.board.write32(0xffd8_0018, 3_000).unwrap();
+    dc.board.write16(0xffd8_001c, 0x20).unwrap();
+    dc.board.write16(0xffd0_0004, 0x0f00).unwrap();
+    dc.run_cycles(8_000_000).unwrap();
+    assert!(STOOD.get() > 50, "{}", STOOD.get());
+    let counted = u32::MAX - dc.board.read32(LOG).unwrap();
+    assert!((300_000..303_000).contains(&counted), "{counted}");
+}
+
+#[test]
+fn code_that_waits_for_a_time_of_its_own_is_not_very_late() {
+    // Once the timer is below R12, CMP/HI R2,R12; BT over the branch back. Or
+    // once a bit of it is clear: SHLL8 and SHLL of R2; CMP/PZ R2; BT.
+    let below: &[u16] = &[0x3c26, 0x8901];
+    let clear: &[u16] = &[0x4218, 0x4200, 0x4200, 0x4211, 0x8901];
+    for (test, due) in [(below, 300_000), (clear, 1 << 21)] {
+        // The CPU can be anywhere between looking at the clock and the test.
+        for between in [0, 1, 3, 100, 300] {
+            // MOV.L @R9,R1; MOV.L @R9,R2; MOV.L R2,@R10
+            let looks = padded(&[0x6192, 0x6292, 0x2a22], between);
+            let mut lap = vec![9; 300 - between];
+            lap.extend(looks);
+            lap.extend(test);
+            let Some(mut dc) = around(&lap) else {
+                return;
+            };
+            dc.run_cycles(16 * due + 4_000_000).unwrap();
+            assert!(STOOD.get() > 50, "{}", STOOD.get());
+            let counted = u32::MAX - dc.board.read32(LOG).unwrap();
+            // Twice 65,536 cycles and a few times around.
+            assert!(
+                (due..due + 8_500).contains(&counted),
+                "{due} {between} {counted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn code_that_gets_work_from_the_disc_is_not_held_up() {
+    // MOV.L @R9,R1; MOV.L @R9,R2; MOV.L @R11,R3; TST R3,R3; BT over
+    // ADD #1,R4; MOV.L R4,@R10
+    let mut lap = vec![9; 300];
+    lap.extend([0x6192, 0x6292, 0x63b2, 0x2338, 0x8900, 0x7401, 0x2a42]);
+    let Some(mut dc) = around(&lap) else {
+        return;
+    };
+    let image = Image::new();
+    dc.board.drive = image.gdi();
+    let drive = &mut dc.board.drive;
+    drive.write(0x7084, 1, 1);
+    packet(drive, &[0x31, 0x20, 0, 0xb0, 0x5e, 0, 0, 6]);
+    let target = (LAST & 0x1fff_ffff) + 4 - SIX_SECTORS;
+    for (register, value) in [
+        (0x7404, target),
+        (0x7408, SIX_SECTORS),
+        (0x740c, 1),
+        (0x7414, 1),
+        (0x7418, 1),
+    ] {
+        drive.write(register, 4, value);
+    }
+    // The last word arrives in the first third.
+    dc.run_cycles(3_600_000).unwrap();
+    assert!(STOOD.get() > 50, "{}", STOOD.get());
+    let worked = dc.board.read32(LOG).unwrap();
+    // That leaves time for 14,000, or half of it where each step is followed.
+    assert!(worked > 5_000, "{worked}");
+}
+
+#[test]
+fn a_loaded_state_lets_time_pass_as_the_saving_machine_does() {
+    let Some(mut dc) = around(&padded(&TIMED_LAP, 300)) else {
+        return;
+    };
+    dc.run_cycles(1_234_567).unwrap();
+    let mut other = around(&padded(&TIMED_LAP, 300)).unwrap();
+    other.restore_state(&dc.save_state().unwrap()).unwrap();
+    for dc in [&mut dc, &mut other] {
+        STOOD.set(0);
+        dc.run_cycles(1_000_000).unwrap();
+        assert!(STOOD.get() > 20, "{}", STOOD.get());
+    }
+    assert!(other.save_state().unwrap() == dc.save_state().unwrap());
 }

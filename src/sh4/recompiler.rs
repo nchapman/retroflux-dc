@@ -226,6 +226,7 @@ impl Machine for Session<'_> {
         if width == 4
             && let Some(count) = self.board.count_at(self.horizon, clock.now(), addr)
         {
+            self.horizon.timed += 1;
             self.tell(|follower, _| follower.loaded(addr, width, count));
             return Some(count);
         }

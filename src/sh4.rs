@@ -10,6 +10,7 @@ mod fpu;
 mod lap;
 mod recompiler;
 pub(crate) mod reios;
+mod standstill;
 #[cfg(test)]
 mod tests;
 mod threaded;
@@ -18,6 +19,7 @@ mod transfer;
 
 pub(crate) use lap::{Counter, Deadlines, Lap, Place, Still};
 pub(crate) use recompiler::{FOLLOWS, Recompiler};
+pub(crate) use standstill::Standstill;
 pub(crate) use threaded::BlockCache;
 
 use control::Flow;
@@ -225,6 +227,11 @@ impl Cpu {
         bus.status(self.sr);
         self.pc = self.vbr.wrapping_add(vector);
         self.sleeping = false;
+    }
+
+    /// Whether there is no interrupt that it would leave for later.
+    pub(crate) fn takes_interrupts(&self) -> bool {
+        self.sr & (BLOCKED | 0xf0) == 0
     }
 
     /// The pending interrupt that the CPU would take now.

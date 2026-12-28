@@ -20,6 +20,8 @@ pub(crate) struct Horizon {
     pub quiet: u32,
     /// Cycles between them.
     pub slice: u32,
+    /// How often generated code has read a timer.
+    pub timed: u32,
 }
 
 impl Horizon {

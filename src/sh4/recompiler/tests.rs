@@ -91,6 +91,7 @@ impl Subjected {
             next: u64::MAX,
             quiet: 0,
             slice: 448,
+            timed: 0,
         };
         let mut session = Session {
             cpu: &mut self.cpu,
@@ -485,6 +486,7 @@ fn before_and_after(adds: usize, pairs: usize) -> Option<[(u64, Vec<u32>); 2]> {
             next: u64::MAX,
             quiet: 0,
             slice: 448,
+            timed: 0,
         };
         let mut now = 0;
         while now < 50_000 {
@@ -646,6 +648,7 @@ fn a_store_that_turns_on_translation_reaches_the_next_load() {
         next: u64::MAX,
         quiet: 0,
         slice: 448,
+        timed: 0,
     };
     let mut run = |cpu: &mut Cpu| {
         let mut now = 0;

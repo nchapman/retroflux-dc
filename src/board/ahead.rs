@@ -56,6 +56,8 @@ thread_local! {
     pub(crate) static LOCKSTEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Slices whose updates were made together or late.
     pub(crate) static PASSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many deadlines passed while code only waited for time.
+    pub(crate) static STOOD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Deadlines that an idle loop was carried over.
     pub(crate) static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Cycles of loops that were passed over, unless in lockstep.

@@ -3,7 +3,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 use crate::board::{Board, Horizon};
-use crate::sh4::{Bus, Cpu, Deadlines, Fault, Lap, Recompiler};
+use crate::sh4::{Bus, Cpu, Deadlines, Fault, Lap, Recompiler, Standstill};
 use crate::timeline::{Span, span};
 
 // Flycast 6c97987, core/hw/sh4/sh4_sched.h and interpr/sh4_interpreter.cpp.
@@ -18,6 +18,15 @@ struct Probes {
     all: Box<[Probe; 1024]>,
     /// Doublings of the wait after each miss.
     step: u8,
+    /// How often code has read a timer since the last look at whether it only
+    /// waits for time, and how often it takes for the next.
+    timed: u32,
+    patience: u32,
+    looks: u32,
+    /// An interrupt came before the code could see what time it is.
+    interrupted: bool,
+    /// What it was found in last.
+    waits: Option<Standstill>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -27,11 +36,21 @@ struct Probe {
     misses: u8,
 }
 
+/// How often code reads a timer before it could be waiting for that.
+const TIMED: u32 = 16;
+/// How often to look in one field. Each time can take a millisecond.
+const LOOKS: u32 = 4;
+
 impl Default for Probes {
     fn default() -> Self {
         Self {
             all: Box::new([Probe::default(); 1024]),
             step: 1,
+            timed: 0,
+            patience: TIMED,
+            looks: LOOKS,
+            interrupted: false,
+            waits: None,
         }
     }
 }
@@ -42,6 +61,11 @@ impl Probes {
     fn restart(&mut self) {
         self.all.fill(Probe { wait: 7, misses: 0 });
         self.step = 4;
+        self.timed = 0;
+        self.patience = TIMED;
+        self.looks = LOOKS;
+        self.interrupted = false;
+        self.waits = None;
     }
 
     fn at(&mut self, pc: u32) -> &mut Probe {
@@ -382,7 +406,17 @@ impl Dreamcast {
                     .saturating_add(u64::from(quiet) * SLICE)
                     .min(self.requested)
                     .saturating_sub(self.ticks);
-                if left >= SLICE / 2 {
+                // An interrupt has to be able to end a standstill.
+                if self.probes.timed >= self.probes.patience && self.cpu.takes_interrupts() {
+                    if self.stand_still(stop_at_field)? {
+                        return Ok(());
+                    }
+                    quiet = self.quiet_slices();
+                    if let Some(waits) = &self.probes.waits {
+                        // Come back once it has seen what time it is.
+                        quiet = quiet.min((waits.lap / SLICE) as u32 + 1);
+                    }
+                } else if left >= SLICE / 2 {
                     let pc = self.cpu.pc;
                     if self.probes.due(pc) {
                         let start = self.ticks;
@@ -419,6 +453,7 @@ impl Dreamcast {
                 next: self.next_slice,
                 quiet: *quiet,
                 slice: SLICE as u32,
+                timed: 0,
             };
             let (now, result) = recompiler.run(
                 &mut self.cpu,
@@ -428,6 +463,7 @@ impl Dreamcast {
                 horizon,
             );
             (self.next_slice, *quiet) = (ahead.next, ahead.quiet);
+            self.probes.timed += ahead.timed;
             let elapsed = (now - self.ticks) as u32;
             return Some(result.map(|()| elapsed).map_err(|fault| (fault, elapsed)));
         }
@@ -549,6 +585,53 @@ impl Dreamcast {
             reached = stored.is_none().then_some(place);
             #[cfg(test)]
             crate::board::ahead::HELD.set(crate::board::ahead::HELD.get() + 1);
+        }
+    }
+
+    /// Let a while pass if the CPU does nothing but wait for that. Returns
+    /// whether the request ended with the field.
+    fn stand_still(&mut self, stop_at_field: bool) -> Result<bool, String> {
+        self.probes.timed = 0;
+        let known = &self.probes.waits;
+        if !known
+            .as_ref()
+            .is_some_and(|waits| waits.is_back(&self.cpu, &self.board))
+        {
+            let looks = self.probes.looks > 0;
+            self.probes.looks -= u32::from(looks);
+            self.probes.waits = looks
+                .then(|| Standstill::find(&self.cpu, &self.board))
+                .flatten();
+        } else if std::mem::take(&mut self.probes.interrupted) {
+            // Only the handler may have read a timer. This is the code again.
+            return Ok(false);
+        }
+        let Some(waits) = &self.probes.waits else {
+            self.probes.patience = self.probes.patience.saturating_mul(16);
+            return Ok(false);
+        };
+        // It has to come around once before the next time.
+        self.probes.patience = waits.timed.max(1);
+        let until = self.requested.min(self.ticks + waits.span);
+        #[cfg(test)]
+        crate::board::ahead::STOOD.set(crate::board::ahead::STOOD.get() + 1);
+        loop {
+            let quiet = self.quiet_slices();
+            let deadline = self.next_slice + u64::from(quiet) * SLICE;
+            if deadline > until {
+                self.ticks = self.ticks.max(until);
+                self.catch_up(quiet)?;
+                return Ok(false);
+            }
+            self.ticks = self.ticks.max(deadline);
+            self.catch_up(quiet)?;
+            let ended = self.reach_deadline(stop_at_field)?;
+            let interrupted = self.cpu.accepted(&self.board).is_some();
+            self.cpu.poll_interrupt(&mut self.board);
+            if ended || interrupted {
+                self.probes.interrupted = interrupted;
+                return Ok(ended);
+            }
         }
     }
 
