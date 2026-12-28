@@ -55,10 +55,13 @@ These checks take the place of matching digests. Each finds what the others miss
 
 1. **Random programs** through both engines, with the toolkit's `Lockstep`:
    registers and memory have to match, cycles do not.
-2. **Follow mode**, on real games. The recompiler notes where it stopped and what
-   devices answered. The interpreter takes the same path with the same answers,
-   and registers and memory writes have to match. Drift cannot fail this, and a
-   mistake is pinned to one block.
+2. **Follow mode**, on real games: `mise run follow -- LIST [GAME ...]`, with the
+   list that `mise run bottlenecks` takes. After each run of generated code, the
+   interpreter executes as many instructions, in memory of its own and with the
+   answers that devices gave. Registers, stores and requests to devices have to
+   match. Drift cannot fail this, and short runs pin a mistake to a block. It
+   counts each instruction as one cycle, so it says nothing about time. See
+   [the checker](../src/sh4/recompiler/follow.rs).
 3. **Whole games.** Other timing can carry a game away from its recorded inputs,
    so its digest says nothing. All ten have to run without faults, keep their
    field rate and sound, and look right next to Flycast at chosen points. This

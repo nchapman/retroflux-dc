@@ -4,6 +4,7 @@
 //! caches hold nothing, so an access reaches RAM whatever CCR says and OCBI,
 //! OCBP and OCBWB write nothing back. On-chip RAM and store queues remain.
 use super::{Board, Bus, Fault};
+use crate::sh4::FOLLOWS;
 use std::collections::HashSet;
 
 pub(super) const RAM_SIZE: usize = 16 << 20;
@@ -32,6 +33,9 @@ pub(super) struct CodeMap {
     changing: HashSet<usize>,
     // What generated code comes from, once there is any.
     compiled: Option<Box<retroflux_recompiler::CodeMap>>,
+    // Offsets and lengths of what was stored other than by generated code,
+    // while someone follows that.
+    changes: Option<Vec<(usize, usize)>>,
 }
 
 impl CodeMap {
@@ -64,6 +68,9 @@ impl CodeMap {
         if let Some(map) = &mut self.compiled {
             map.wrote(at as u32);
         }
+        if FOLLOWS && let Some(changes) = &mut self.changes {
+            changes.push((at & !3, 4));
+        }
     }
 
     pub(super) fn compiled(&mut self) -> &mut retroflux_recompiler::CodeMap {
@@ -81,6 +88,15 @@ impl CodeMap {
     pub(super) fn device_wrote(&mut self, start: u32, len: u32) {
         if self.covers(start, len) {
             self.invalidate();
+        }
+        if FOLLOWS
+            && start & AREA == RAM_AREA
+            && let Some(changes) = &mut self.changes
+        {
+            // It goes on at the start.
+            let (at, len) = (start as usize & MASK, len as usize);
+            let first = len.min(RAM_SIZE - at);
+            changes.extend([(at, first), (0, len - first)]);
         }
         if start & AREA == RAM_AREA
             && let Some(map) = &mut self.compiled
@@ -105,6 +121,7 @@ impl Default for CodeMap {
             words: vec![0; RAM_SIZE / 32].try_into().unwrap(),
             changing: HashSet::new(),
             compiled: None,
+            changes: None,
         }
     }
 }
@@ -117,6 +134,16 @@ impl Clone for CodeMap {
 }
 
 impl Board {
+    /// From now on, keep track of stores to RAM other than by generated code.
+    pub(crate) fn note_changes(&mut self) {
+        self.code.changes = Some(Vec::new());
+    }
+
+    /// Offsets and lengths of those since the last time, if that is known.
+    pub(crate) fn take_changes(&mut self) -> Option<Vec<(usize, usize)>> {
+        self.code.changes.as_mut().map(std::mem::take)
+    }
+
     #[inline(always)]
     pub(crate) fn mark_code_word(&mut self, addr: u32) {
         let offset = addr as usize & MASK;
@@ -181,6 +208,14 @@ impl Board {
             self.code.changed(at);
         }
         super::put(&mut self.ram[..], at, size, value);
+    }
+
+    /// As if a device had written the last 16 bytes of RAM and the first.
+    #[cfg(test)]
+    pub(crate) fn wrote_past_the_end(&mut self) {
+        self.ram[RAM_SIZE - 16..].fill(1);
+        self.ram[..16].fill(1);
+        self.code.device_wrote(0x0cff_fff0, 32);
     }
 
     #[cfg(test)]

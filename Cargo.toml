@@ -33,6 +33,8 @@ name = "native_retroflux_dc"
 
 [features]
 diagnostics = ["dep:retroflux-trace"]
+# Check generated code against the interpreter, block by block.
+follow = []
 profile = []
 timeline = []
 

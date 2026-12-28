@@ -84,6 +84,7 @@ impl Subjected {
             horizon: &mut horizon,
             stopped: false,
             fault: None,
+            follower: None,
         };
         let result = run(&mut session, clock);
         self.fault = self.fault.or(session.fault);

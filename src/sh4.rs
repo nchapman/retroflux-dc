@@ -16,7 +16,7 @@ mod timing;
 mod transfer;
 
 pub(crate) use lap::{Counter, Deadlines, Lap, Place, Still};
-pub(crate) use recompiler::Recompiler;
+pub(crate) use recompiler::{FOLLOWS, Recompiler};
 pub(crate) use threaded::BlockCache;
 
 use control::Flow;

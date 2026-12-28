@@ -65,6 +65,11 @@ impl Board {
         matches!(physical(addr) >> 23, 1)
     }
 
+    /// Where a store queue goes.
+    pub(crate) fn burst_target(&self, addr: u32) -> u32 {
+        self.queue_target(addr)
+    }
+
     /// Send the store queue at `addr` if that only adds to a list of the TA or
     /// goes to RAM, as nearly all do.
     #[inline]

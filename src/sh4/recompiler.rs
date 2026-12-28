@@ -12,13 +12,17 @@
 //!
 //! What a block does and how long it takes depends on nothing but its code and
 //! the state of the machine, so a loaded state goes on as when it was saved.
+pub(crate) use follow::FOLLOWS;
+
 use super::{Bus, Cpu, Fault, Registers, SR_MASK, Timing};
 use crate::board::{Board, Horizon};
+use follow::Follower;
 use retroflux_recompiler::{
     At, Clock, Compiler, Layout, Machine, Next, Parts, Region, Stats, record,
 };
 use std::mem::{offset_of, size_of};
 
+mod follow;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -33,6 +37,7 @@ slots! {
     R = r;
     FR = fr;
     XF = xf;
+    PC = pc;
     SR = sr;
     PR = pr;
     MACH = mach;
@@ -121,14 +126,24 @@ struct Session<'a> {
     /// Something changed what devices do next, or went wrong.
     stopped: bool,
     fault: Option<Fault>,
+    follower: Option<&'a mut Follower>,
 }
 
 impl Session<'_> {
+    /// Tell whoever checks this, if anyone.
+    #[inline(always)]
+    fn tell(&mut self, what: impl FnOnce(&mut Follower, &mut Board)) {
+        if FOLLOWS && let Some(follower) = &mut self.follower {
+            what(follower, self.board);
+        }
+    }
+
     /// Before anything that depends on what devices have done until now.
     fn settle(&mut self, now: u64) {
         if let Err(fault) = self.board.settle(self.horizon, now) {
             self.fault = Some(fault);
         }
+        self.tell(Follower::settled);
     }
 
     fn stop(&mut self, clock: &mut Clock<'_>) {
@@ -136,6 +151,24 @@ impl Session<'_> {
         // What comes next may no longer be only for counting.
         self.horizon.quiet = 0;
         clock.stop();
+    }
+
+    /// Send a store queue.
+    #[inline(always)]
+    fn flush(&mut self, clock: &mut Clock<'_>, addr: u32) {
+        if self.board.send_simple_burst(addr) {
+            return;
+        }
+        let timed = self.board.burst_is_timed(addr);
+        if timed {
+            self.settle(clock.now());
+        }
+        if let Err(fault) = self.board.pref_fast(addr) {
+            self.fault = Some(fault);
+        }
+        if timed || self.fault.is_some() {
+            self.stop(clock);
+        }
     }
 
     // The interpreter expects the bank in front to be where it belongs.
@@ -172,7 +205,9 @@ impl Machine for Session<'_> {
             2 => self.board.read16(addr).map(u32::from),
             _ => self.board.read32(addr),
         };
-        value.ok()
+        let value = value.ok()?;
+        self.tell(|follower, _| follower.loaded(addr, width, value));
+        Some(value)
     }
 
     fn store(&mut self, clock: &mut Clock<'_>, addr: u32, width: u32, value: u32) -> Option<()> {
@@ -191,6 +226,9 @@ impl Machine for Session<'_> {
             2 => self.board.write16(addr, value as u16),
             _ => self.board.write32(addr, value),
         };
+        if done.is_ok() {
+            self.tell(|follower, board| follower.stored(board, addr, width, value));
+        }
         if timed && !Board::is_sound_memory(addr) {
             self.stop(clock);
         }
@@ -207,19 +245,12 @@ impl Machine for Session<'_> {
             self.cpu.sr &= !1;
             return 0;
         }
-        if arg >> 26 != 0x38 || self.board.send_simple_burst(arg) {
+        if arg >> 26 != 0x38 {
             return 0;
         }
-        let timed = self.board.burst_is_timed(arg);
-        if timed {
-            self.settle(clock.now());
-        }
-        if let Err(fault) = self.board.pref_fast(arg) {
-            self.fault = Some(fault);
-        }
-        if timed || self.fault.is_some() {
-            self.stop(clock);
-        }
+        self.tell(|follower, board| follower.flushes(board, arg));
+        self.flush(clock, arg);
+        self.tell(Follower::flushed);
         0
     }
 }
@@ -258,21 +289,34 @@ impl Registers {
 pub(crate) struct Recompiler {
     compiler: Compiler,
     counting: Counting,
+    follower: Option<Box<Follower>>,
 }
 
 impl Recompiler {
     /// `None` if this host cannot run generated code.
     pub(crate) fn new() -> Option<Self> {
         let compiler = Compiler::new(layout())?;
-        Some(Self {
+        let mut recompiler = Self {
             compiler,
             counting: Counting::None,
-        })
+            follower: None,
+        };
+        if cfg!(feature = "follow") {
+            recompiler.follow();
+        }
+        Some(recompiler)
     }
 
     /// Forget all code, for example because all of memory is another.
     pub(crate) fn clear(&mut self, board: &mut Board) {
         self.compiler.clear(board.parts().2);
+    }
+
+    /// Check everything from now on. Returns what that covered until now, in
+    /// runs of generated code and in instructions.
+    pub(crate) fn follow(&mut self) -> (u64, u64) {
+        self.counting = Counting::AsTime;
+        self.follower.get_or_insert_default().covered()
     }
 
     #[allow(dead_code, reason = "for tests and tuning")]
@@ -331,17 +375,23 @@ impl Recompiler {
         now: u64,
         deadline: u64,
     ) -> ((u64, Next), bool, Option<Fault>) {
+        let mut deadline = deadline;
+        if FOLLOWS && let Some(follower) = &mut self.follower {
+            deadline = deadline.min(now + follower.start(cpu, board));
+        }
         let at = At {
             pc: cpu.pc,
             context: cpu.regs.unpack(),
         };
         let counting = self.counting;
+        let mut follower = self.follower.as_deref_mut().filter(|_| FOLLOWS);
         let mut session = Session {
             cpu,
             board,
             horizon,
             stopped: false,
             fault: None,
+            follower: follower.as_deref_mut(),
         };
         let left = self
             .compiler
@@ -356,6 +406,13 @@ impl Recompiler {
         let Session { stopped, fault, .. } = session;
         cpu.regs.pack(left.context);
         cpu.pc = left.pc;
+        if FOLLOWS && let Some(follower) = follower {
+            if fault.is_some() {
+                follower.lose();
+            } else if let Err(lost) = follower.finish(cpu, board, left.now - now) {
+                panic!("generated code went astray from {lost}");
+            }
+        }
         ((left.now, left.next), stopped, fault)
     }
 }

@@ -36,6 +36,13 @@ run = """
 cargo build --quiet --release --locked --example profile_replay --features timeline --target-dir target/timeline
 python3 tools/bottlenecks.py target/timeline/release/examples/profile_replay"""
 
+[tasks.follow]
+description = "Check generated code against the interpreter on real games: LIST [GAME ...]"
+depends = ["lock"]
+run = """
+cargo build --quiet --release --locked --example profile_replay --features follow --target-dir target/follow
+python3 tools/follow.py target/follow/release/examples/profile_replay"""
+
 [tasks."bench:suite"]
 description = "Build and time one frozen suite; pass --suite NAME after --"
 depends = ["build:export"]
