@@ -11,7 +11,8 @@ expected=$(python3 -c 'import tomllib; print(tomllib.load(open("retroflux.macos.
 actual=$(shasum -a 256 "$core")
 [[ ${actual%% *} == "$expected" ]] || { echo 'wrong Mac reference digest' >&2; exit 1; }
 options=$(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["reference_options"], sep="\n")' "$trial/plan.json")
-args=()
+# The recompiler is loose about time, so only the interpreter can match.
+args=(--candidate-option retroflux_dc_cpu=interpreter)
 while IFS= read -r option; do
     args+=(--reference-option "$option")
 done <<< "$options"

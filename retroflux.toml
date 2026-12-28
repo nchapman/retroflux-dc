@@ -13,3 +13,5 @@ sha256 = "98e2c354ce31af14f745d851785bdcd17c8d1950080e0e08f18e0ff8c90cd92d"
 [modes.ntsc]
 presets = "suites/gameplay/presets/ntsc.json"
 player = "model"
+# The interpreter is what has to match. It is not the default.
+candidate_options = ["retroflux_dc_cpu=interpreter"]

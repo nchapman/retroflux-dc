@@ -1,48 +1,46 @@
 # Recompiler plan
 
 Translate SH-4 code to host code with the SDK's
-[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/a0f9300516675027adb9739909030ae8d0065ad3/crates/retroflux-recompiler/README.md),
+[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/c23d975564aaa5f24d4db1fd04fb2b0b430bc747/crates/retroflux-recompiler/README.md),
 which already runs PSX. **Goal: less CPU time than pinned Flycast in every
 measured game on the reference handheld board, and full speed there.** The
 interpreter stays: it defines what is right, runs what the recompiler declines
-and is all there is on hosts that forbid generated code, such as iOS. Simplify
-its optimizations only once the recompiler is the default.
+and is all there is on hosts that forbid generated code, such as iOS. The
+recompiler is the default since 2026-12-28.
 
 ## Where it stands
 
 Reference board: Orange Pi Zero 3, four in-order Cortex-A53 at 1.4 GHz, 256 KiB
 of L2. A field may take 16.7 ms. No side draws: blank pictures here, the
-`norend` renderer in pinned Flycast. Measured on 2026-12-28, with the 95th
-percentile in brackets. The last row is one round, right before or after one of
-Flycast with one thread, which took as long as the row for that.
+`norend` renderer in pinned Flycast with one thread. Measured on 2026-12-28, one
+round each, ours and Flycast's in that order. A window is 420 to 600 fields of
+play, with the 95th percentile in brackets. The rest covers whole recordings
+from power-on.
 
-| Milliseconds per field | Soulcalibur | Crazy Taxi 2 | Dynamite Cop |
-| --- | ---: | ---: | ---: |
-| Interpreter, before any of this (one run) | 40.4 (47.0) | 41.6 (44.7) | |
-| Flycast, one thread | 22.9 (24.3) | 22.8 (24.3) | 15.8 (20.3) |
-| Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) | 14.6 (18.1) |
-| `4f5bcb4`, before the toolkit was tuned | 21.4 (23.2) | 22.6 (25.4) | 29.6 (40.3) |
-| **Now** | **14.4 (16.0)** | **15.0 (16.5)** | **12.5 (16.3)** |
+| Ours / Flycast | Window, ms per field | All, ms per field | Fields over 16.7 ms | Over 33 ms | Longest, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Crazy Taxi 2 | 14.7 (16.0) / 22.6 (24.0) | 11.3 / 15.8 | 78 / 1,118 | 14 / 12 | 163 / 184 |
+| Dynamite Cop | 12.5 (16.0) / 15.7 (20.3) | 12.2 / 17.2 | 738 / 4,101 | 20 / 20 | 190 / 210 |
+| Gunbird 2 | 7.6 (9.3) / 13.8 (15.3) | 7.6 / 14.5 | 37 / 183 | 20 / 11 | 147 / 168 |
+| Mars Matrix | 8.5 (9.9) / 12.6 (13.4) | 9.2 / 14.1 | 665 / 925 | 17 / 20 | 211 / 246 |
+| Marvel vs. Capcom 2 | 14.2 (15.8) / 18.0 (19.4) | 12.7 / 16.9 | 146 / 4,389 | 12 / 15 | 192 / 215 |
+| Power Stone | 10.1 (11.6) / 17.3 (19.2) | 8.5 / 14.5 | 30 / 2,076 | 10 / 11 | 254 / 308 |
+| Soulcalibur | 14.2 (15.6) / 22.9 (24.2) | 12.1 / 20.0 | 179 / 1,981 | 17 / 64 | 245 / 313 |
+| Street Fighter Alpha 3 | 10.0 (10.7) / 15.5 (16.2) | 10.1 / 15.3 | 130 / 299 | 7 / 10 | 358 / 510 |
+| Virtua Tennis | 16.2 (16.8) / 27.7 (28.0) | 14.9 / 24.8 | 1,395 / 5,621 | 27 / 39 | 194 / 227 |
+| Zombie Revenge | 11.1 (11.7) / 17.9 (18.8) | 9.5 / 15.9 | 73 / 4,121 | 17 / 13 | 454 / 656 |
 
-- The threaded times of the first two games and the row for `4f5bcb4` are from
-  earlier rounds that day.
-- These windows leave out the start of a game, where most stutters are. **Whole
-  recordings from power-on are still behind in two of three games**, against
-  Flycast with one thread:
-
-  | Fields over 33 ms (longest) | Fields | Now | Flycast |
-  | --- | ---: | ---: | ---: |
-  | Dynamite Cop | 6,600 | 25 (188) | 20 (210) |
-  | Crazy Taxi 2 | 4,900 | 15 to 23 (168) | 12 (184) |
-  | Soulcalibur | 3,000 | 12 (252) | 64 (313) |
-
-  The mean is 11.5 to 12.3 ms there, against 15.8 to 20.0 ms. What is left is
-  code that runs for the first time, and stores to video memory one by one.
+- **Faster in every game**, in the window, over all and in the longest field.
+  Flycast has fewer fields over 33 ms in three: Crazy Taxi 2, Gunbird 2 and
+  Zombie Revenge. What is left there is code that runs for the first time, and
+  video memory cleared by the longword in the first seconds.
+- Virtua Tennis leaves the least room: its 95th percentile is at the limit.
+- Three games were also timed against Flycast with threaded rendering, which
+  took 20.0 ms in Crazy Taxi 2, 14.6 in Dynamite Cop and 16.0 in Soulcalibur.
+- The interpreter took 41.6 ms in Crazy Taxi 2 and 40.4 in Soulcalibur.
 - Soulcalibur feeds the clock into its random numbers. One more cycle now and
   then sends its fight elsewhere, in the interpreter too, so no two emulators do
   quite the same work there. Crazy Taxi 2 is the fairer comparison.
-- The other seven recorded games have not been timed against Flycast on the
-  board. Dynamite Cop shows that they can be quite different.
 
 ## What has to be right
 
@@ -73,7 +71,7 @@ These checks take the place of matching digests. Each finds what the others miss
    match. Drift cannot fail this, and short runs pin a mistake to a block. It
    counts each instruction as one cycle, so it says nothing about time. Accesses
    take the long way here, because the short one tells nobody. Random programs
-   cover that one. See
+   cover that one. All ten recorded games pass. See
    [the checker](../src/sh4/recompiler/follow.rs).
 3. **Whole games.** Other timing can carry a game away from its recorded inputs,
    so its digest says nothing. All ten have to run without faults, keep their
@@ -83,7 +81,8 @@ These checks take the place of matching digests. Each finds what the others miss
    same. If a game parts, delay the interpreter by a cycle now and then. If that
    sends it elsewhere too, as with Soulcalibur, it only depends on time.
 4. **The interpreter** keeps its exact replay digests, so what the others compare
-   with cannot drift.
+   with cannot drift. It is not the default, so ask for it: `DC_CPU=interpreter`
+   for `profile_replay`, `--candidate-option retroflux_dc_cpu=interpreter` in Lab.
 
 Generated code also has to repeat itself: the same start and inputs give the same
 digest, also after loading a state.
@@ -128,7 +127,9 @@ rest:** what streams through it on one core slows all others.
 | Timers read, and the BIOS asked, without stopping for devices | Dynamite Cop: 4 ms |
 | Time passes at once in code that only watches the clock | Dynamite Cop: 2.3 ms. A lap there takes 2,374 instructions |
 | Short loops that wait for a device passed over, as those that wait for RAM | A quarter of a second at the start of Dynamite Cop. Exact, so the interpreter does it too |
-| Accesses to video, sound and on-chip memory answered without a full call | Clearing video memory: 65 to 37 ms per field |
+| Accesses to video, sound and on-chip memory answered without a full call | Clearing video memory: 65 to 35 ms per field |
+| Registers that suspend sound DMA written without stopping for devices | 55 to 26 ms where Crazy Taxi 2 loads its sound, with 41,000 such writes per field |
+| Disc reads and DMA copied by the line, not by the longword | Up to 20 ms in some fields that load. The interpreter gains too |
 | Stopping every second sound sample | 0.6 ms. More gained nothing |
 
 | Tried and dropped | |
@@ -137,6 +138,7 @@ rest:** what streams through it on one core slows all others.
 | Prefetching code, huge pages | No gain |
 | Testing one mirror of RAM first | Crazy Taxi 2 mixes both, and lost up to 4 ms |
 | Catching memory faults, as Flycast does | No gain worth it, and other frontends load the core |
+| Generating code on another thread | No gain. Loops run slowly until it is their turn, and some fields took twice as long |
 
 One more instruction per block costs Crazy Taxi 2 about 0.2 ms per field, at
 188,000 blocks. Use that to judge an idea before building it. What is left:
@@ -151,15 +153,14 @@ Each ends with the checks above and a time on the board.
    builds here and times there are not in the repository yet.
 2. **First blocks.** Done.
 3. **Floating point.** Done.
-4. **Speed.** Ahead of Flycast in all three timed games, also with its
-   threaded rendering. Left: the slowest fields, above all where much code is
-   new, and whatever the other seven show.
+4. **Speed.** Ahead of Flycast in all ten recorded games. Left:
+   the slowest fields, above all where much code is new or video memory is
+   cleared by the longword.
 5. **Sound.** Profile the worker. If the ARM7 dominates, make it the toolkit's
    next guest; if mixing does, fix that instead.
-6. **Default.** The `retroflux_dc_cpu` option chooses the CPU, and states load in
-   either. Left: time the other seven recorded games, then change the default
-   from `interpreter`. The random programs pass on emulated x86-64. Then review what the
-   interpreter still needs.
+6. **Default.** Done: `retroflux_dc_cpu` is `recompiler` unless set to
+   `interpreter`, and states load in either. The random programs pass on emulated
+   x86-64. Left: review which optimizations the interpreter still needs.
 
 ## Checking
 

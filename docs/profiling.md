@@ -13,8 +13,8 @@ cargo test --locked --features profile --test headless profile_sdk_frame
 
 ## Finding the bottleneck
 
-Work counters describe a different machine: they turn off the block
-interpreter and the sound worker. To see where the time goes, start here.
+Work counters describe a different machine: they turn off the recompiler, the
+block interpreter and the sound worker. To see where the time goes, start here.
 
 1. **Which thread holds the frame up?** `--features timeline` keeps the machine
    as it ships and records when each thread works and when the host thread
@@ -135,6 +135,7 @@ the optimized timing pass. Use a fresh output directory for each trial:
 
 ```sh
 export DC_TOOLCHAIN="$(rustc --version)" DC_REVISION="$(git rev-parse HEAD)-pgo"
+export DC_CPU=interpreter # as in the counter build
 mkdir target/held-out
 "$BIN/examples/profile_replay" --window "$DISC" "$HELD_OUT" >target/held-out/timing.json
 cargo run --locked --release --example profile_replay --features profile -- \

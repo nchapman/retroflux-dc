@@ -52,7 +52,7 @@ without shrinking the scope to one game's needs.
 
 ## Performance direction
 
-Integrate a dynarec that compiles guest code to host code at run time, as the
+SH-4 code is compiled to host code at run time, as the
 [recompiler plan](docs/recompiler.md) describes. The threaded interpreter
 stays as the reference and the fallback. Profile complete
 workloads and measure changes against repeatable replay and CPU benchmarks.

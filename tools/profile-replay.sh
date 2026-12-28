@@ -25,7 +25,10 @@ if [ -n "$(git status --porcelain)" ]; then
     DC_REVISION="$DC_REVISION-dirty"
 fi
 DC_TOOLCHAIN=$(rustc --version)
-export DC_REVISION DC_TOOLCHAIN
+# The build that counts work steps single instructions, so only the interpreter
+# does the same in both.
+DC_CPU=interpreter
+export DC_REVISION DC_TOOLCHAIN DC_CPU
 # Build both before timing. Do not relink the default export with profile hooks.
 cargo build --release --locked --example profile_replay
 cargo build --release --locked --example profile_replay --features profile

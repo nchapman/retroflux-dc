@@ -2,7 +2,7 @@
 
 ## Goal and constraints
 
-Beat the pinned macOS Flycast build on **both** the full 4,920-frame Crazy Taxi 2 replay and driving (frames 4501–4920), in repeated, alternating measurements. Keep one Rust machine behind the native SDK and libretro export, drawing on the host GPU. The next direction is a dynarec: see the [plan](docs/recompiler.md). The interpreter stays as reference and fallback. No title-specific shortcuts, relaxed comparisons or changed pins.
+Beat the pinned macOS Flycast build on **both** the full 4,920-frame Crazy Taxi 2 replay and driving (frames 4501–4920), in repeated, alternating measurements. Keep one Rust machine behind the native SDK and libretro export, drawing on the host GPU. SH-4 code is [recompiled](docs/recompiler.md) by default. The interpreter stays as reference and fallback. No title-specific shortcuts, relaxed comparisons or changed pins.
 
 Read `AGENTS.md`, `PLAN.md` and `ROADMAP.md` first. Use pinned Flycast source for behavioral guidance, not copied code. The macOS recording uses `6c97987589022eb883dcdc02c02ed69f1c44d247`; the Linux probe has a different pin. Keep content, recordings, saves, binaries and private configuration out of Git.
 
@@ -70,7 +70,7 @@ Folding ARM7 idle loops is not worth building: a review found nothing to fold in
 
 **Next steps**:
 
-1. Integrate a dynarec. The most SH-4 time to gain is in Dynamite Cop, Soulcalibur and Street Fighter Alpha 3. Arithmetic that rounds toward zero is in runs that take 42% of handler time in Soulcalibur.
+1. Shorten the slowest fields under the [recompiler](docs/recompiler.md), then profile the sound worker. Times above are the interpreter's; it has to be asked for now.
 2. Restore into a reusable spare machine. A save takes about 15 ms and a restore 25 ms, too slow for run-ahead.
 3. Take render-to-texture off the stepping thread, and keep targets of several sizes.
 4. Test more titles, with random delays injected into the worker threads. One title hid several drawing errors.
@@ -91,6 +91,6 @@ mise run profile -- --window "$SONIC_CHD" target/speed/sonic-val.bin "$SONIC_OUT
 `tools/profile-replay.sh` times the normal release build, then collects counters in a separate `--features profile` build that **bypasses the threaded interpreter**. Use temporary non-profile instrumentation or main-thread-only samples for production dispatch questions. Do not mistake worker CPU samples for wall-clock stalls.
 
 - Local held-out windows under `target/speed/`: `route-95.bin`, `route-2501.bin`, `taxi-val.bin`, `sonic-val.bin`. The first three use Taxi. Compare `cases[0].digest` between two builds on one machine, and build `--example profile_replay` anew each time, since building the workspace alone leaves the old program in place; the older `*-pivot1.json` digests include software-drawn pictures. Train PGO on `taxi.bin` and `sonic.bin` plus the `dynamite-cop`, `soulcalibur`, `virtua-tennis` and `mars-matrix` windows, never on a held-out window, using the Rust toolchain's `llvm-profdata`, not an older system LLVM. Local helpers `target/paired/train.sh` and `target/paired-perf.sh` are scratch scripts; inspect before reuse and use fresh output names to avoid overwrites.
-- Full replay expected Rust digest on an Apple M4 Max: `667465d6cbd6f529cfa58e3651c6aae15db9f57ea02bd814c15a0bfc33ff7b46`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `acd430a8…4c6b` when cache emulation was removed, `47758a70…0d37` when table fog and other drawing errors were fixed, and `602a8d24…79d4` before the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
+- Full replay expected Rust digest on an Apple M4 Max, with `DC_CPU=interpreter`: `667465d6cbd6f529cfa58e3651c6aae15db9f57ea02bd814c15a0bfc33ff7b46`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `acd430a8…4c6b` when cache emulation was removed, `47758a70…0d37` when table fog and other drawing errors were fixed, and `602a8d24…79d4` before the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
 - Before landing code: run `mise run check`, full workspace tests, `mise run build:export`, `mise run test:parity`, benchmarks and review. Use separate Cargo target directories for worktrees.
 - **Flycast acceptance is separate and blocked.** `mise run lab -- --local retroflux.local.toml verify` returned `no project suites match this selection`. See `docs/gl-investigation.md` and `suites/gameplay/README.md`. Do not claim Flycast parity from Rust digest matches. Do not substitute scripted input or change the pinned reference to manufacture a pass.

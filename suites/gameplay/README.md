@@ -186,6 +186,9 @@ mise run lab -- suite run "$trial/lock.json" --reference "$CORE" \
   --candidate "$CORE" "${self[@]}" --verbose-core-logs
 ```
 
+Name the CPU when this core is the candidate. The interpreter is the one that has
+to match: `--candidate-option retroflux_dc_cpu=interpreter`.
+
 Hand off the trial identity, exact revisions, digests, event step, channel
 results and replay command. Stop here. For later promotion, follow the
 [project guide](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/projects.md#prepare-a-new-trial)
