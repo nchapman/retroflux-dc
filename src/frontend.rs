@@ -42,7 +42,14 @@ struct Console {
     av: AvInfo,
     last_rumble: u16,
     audio: Vec<[i16; 2]>,
+    /// Which part of the memory card to compare next. `None`: all of it.
+    card_part: Option<usize>,
 }
+
+/// The parts that a memory card is compared in, one for each frame. Both cards
+/// together are as large as the cache of a small host, so comparing them for
+/// every frame slows down everything else.
+const CARD_PARTS: usize = 16;
 
 const fn button(key: Button, description: &'static str) -> InputDescriptor {
     InputDescriptor {
@@ -102,14 +109,13 @@ fn buttons(pad: Joypad) -> u16 {
     pressed
 }
 
-/// Whether shared memory has these bytes. This is done for every frame, so it
-/// compares many at a time.
+/// Whether shared memory has these bytes, compared many at a time.
 fn holds(shared: &[Cell<u8>], bytes: &[u8]) -> bool {
     let same = |(a, b): (&[Cell<u8>], &[u8])| {
         let differ = |all, (a, b): (&Cell<u8>, &u8)| all | (a.get() ^ b);
         a.iter().zip(b).fold(0, differ) == 0
     };
-    shared.len() == bytes.len() && shared.chunks(256).zip(bytes.chunks(256)).all(same)
+    shared.chunks(256).zip(bytes.chunks(256)).all(same)
 }
 
 impl Console {
@@ -120,6 +126,7 @@ impl Console {
             lender: None,
             opened: false,
             audio: Vec::new(),
+            card_part: None,
             av: AvInfo {
                 geometry: Geometry {
                     width: 640,
@@ -154,9 +161,17 @@ impl Console {
     }
 
     fn step(&mut self, frame: &mut FrameContext<'_>) -> Result<(), CoreError> {
-        // SDK save RAM, not the checkpoint, owns persistence. Import on every
-        // boundary: hosts may replace the card between any two frames.
-        if !holds(frame.save_ram(), self.dc.vmu()) {
+        // SDK save RAM, not the checkpoint, owns persistence. Hosts normally
+        // replace the card before the machine starts or goes on from a state.
+        // One that does so at another time is noticed a few frames later.
+        let (shared, card) = (frame.save_ram(), self.dc.vmu());
+        let part = self.card_part.map_or(0..card.len(), |part| {
+            let size = card.len() / CARD_PARTS;
+            part * size..(part + 1) * size
+        });
+        self.card_part = Some(self.card_part.map_or(0, |part| (part + 1) % CARD_PARTS));
+        let same = shared.len() == card.len() && holds(&shared[part.clone()], &card[part]);
+        if !same {
             let card: Vec<u8> = frame.save_ram().iter().map(Cell::get).collect();
             if !self.dc.load_vmu(&card) {
                 return Err("invalid A1 VMU size".into());
@@ -373,13 +388,17 @@ impl Emulator for Core {
                     return Err("invalid Dreamcast padding".into());
                 }
                 c.dc.restore_state(state)?;
+                c.card_part = None;
             }
         }
         Ok(())
     }
     fn reset(&mut self) {
         match &mut self.0 {
-            Mode::Console(c) => c.dc.reset(),
+            Mode::Console(c) => {
+                c.dc.reset();
+                c.card_part = None;
+            }
             Mode::Fixture(m) => *m = Machine::default(),
         }
     }

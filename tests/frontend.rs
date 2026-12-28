@@ -121,15 +121,60 @@ fn sdk_boot_replay_and_independent_a1_persistence() {
 
 #[test]
 fn the_host_gets_an_empty_card_back_formatted() {
-    let name = format!("retroflux-dc-card-{}.chd", std::process::id());
-    let path = std::env::temp_dir().join(name);
-    fs::write(&path, disc()).unwrap();
-    let mut host = load(&path);
-    fs::remove_file(path).unwrap();
+    let mut host = load_disc("card");
     let formatted = host.save_ram().unwrap();
     host.restore_save_ram(&vec![0; formatted.len()]).unwrap();
     host.run_frames(1).unwrap();
     assert!(host.save_ram().unwrap() == formatted);
+}
+
+fn load_disc(name: &str) -> TestHost<Core> {
+    let name = format!("retroflux-dc-{name}-{}.chd", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    fs::write(&path, disc()).unwrap();
+    let host = load(&path);
+    fs::remove_file(path).unwrap();
+    host
+}
+
+#[test]
+fn a_card_that_the_host_replaces_while_a_game_runs_arrives_soon() {
+    let mut host = load_disc("swap");
+    host.run_frames(5).unwrap();
+    let original = host.save_ram().unwrap();
+    // Wherever the first difference is.
+    for at in [0, original.len() / 2, original.len() - 1] {
+        let mut other = original.clone();
+        other[at] ^= 1;
+        host.restore_save_ram(&other).unwrap();
+        host.run_frames(16).unwrap();
+        assert!(contains(&host.capture_state().unwrap(), &other), "{at}");
+    }
+}
+
+#[test]
+fn a_card_that_the_host_replaces_before_going_on_arrives_at_once() {
+    let mut host = load_disc("replace");
+    host.run_frames(5).unwrap();
+    let state = host.capture_state().unwrap();
+    let mut card = host.save_ram().unwrap();
+    for resets in [false, true] {
+        *card.last_mut().unwrap() ^= 1;
+        host.restore_save_ram(&card).unwrap();
+        if resets {
+            host.reset().unwrap();
+        } else {
+            host.restore_state(&state).unwrap();
+        }
+        host.run_frames(1).unwrap();
+        assert!(contains(&host.capture_state().unwrap(), &card), "{resets}");
+    }
+}
+
+fn contains(state: &[u8], card: &[u8]) -> bool {
+    let first = &card[..64];
+    let mut starts = state.windows(64).enumerate().filter(|(_, w)| *w == first);
+    starts.any(|(i, _)| state[i..].starts_with(card))
 }
 
 #[test]
