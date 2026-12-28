@@ -874,17 +874,23 @@ mod tests {
         let mut direct = signalling(0);
         let mut lagging = Deferred::new(Box::new(direct.clone()));
         lagging.begin_field(4000 * 448);
+        // A disc plays along.
+        let disc = |played: &mut i16| {
+            *played += 1;
+            [*played, -*played]
+        };
+        let (mut to_direct, mut to_lagging) = (0, 0);
         let mut passed = 0;
         while passed < 3000 {
             let slices = (lagging.cycles_to_samples(2) / 448).max(1);
             passed += slices;
             for _ in 0..slices {
                 let due = direct.cycles_to_sample() < 448;
-                direct.advance_scheduled(448, due, || SILENCE);
+                direct.advance_scheduled(448, due, || disc(&mut to_direct));
             }
             let due = lagging.cycles_to_sample() < 448 * slices && slices == 1;
-            lagging.advance_scheduled(448 * slices, due, || SILENCE);
-            assert_eq!(lagging.phase, direct.phase);
+            lagging.advance_scheduled(448 * slices, due, || disc(&mut to_lagging));
+            assert_eq!((lagging.phase, to_lagging), (direct.phase, to_direct));
         }
         lagging.end_field();
         let heard: Vec<_> = lagging.drain_audio().collect();
