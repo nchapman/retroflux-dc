@@ -12,6 +12,9 @@ use std::collections::VecDeque;
 /// Whether this is built in. It copies memory and interprets everything again.
 pub(crate) const FOLLOWS: bool = cfg!(any(test, feature = "follow"));
 
+/// Which 64 MiB of the address space the TA is in.
+const TA_AREA: u32 = 4;
+
 /// In the status register.
 const PRIVILEGED: u32 = 1 << 30;
 
@@ -68,6 +71,8 @@ struct Event {
     request: Request,
     /// What a load gave, or where a store queue went.
     answer: u32,
+    /// Where the store queues lead after a store.
+    leads: Option<[u32; 2]>,
     before: Vec<Patch>,
     after: Vec<Patch>,
 }
@@ -84,6 +89,7 @@ struct Log {
 pub(super) struct Follower {
     // Where it starts from.
     cpu: Cpu,
+    leads: [u32; 2],
     memory: Memory,
     has_memory: bool,
     log: Log,
@@ -130,6 +136,10 @@ fn changes(board: &mut Board) -> Vec<Patch> {
     places.into_iter().map(patch).collect()
 }
 
+fn leads(board: &Board) -> [u32; 2] {
+    [0, 32].map(|queue| board.burst_target(queue))
+}
+
 impl Follower {
     /// Generated code is about to run from here. Returns the most cycles to
     /// give it. Short runs pin a mistake to a block, and long ones have blocks
@@ -150,6 +160,7 @@ impl Follower {
         }
         self.memory.queues.copy_from_slice(board.parts().1);
         self.cpu = cpu.clone();
+        self.leads = leads(board);
         self.log = Log::default();
         1 << (self.runs % 12)
     }
@@ -175,6 +186,8 @@ impl Follower {
         if !is_ram(addr) && !is_queue(addr) {
             let value = value & (u32::MAX >> (32 - 8 * width));
             self.note(Request::Store { addr, width, value }, 0, after);
+            let event = self.log.events.back_mut().expect("it was just noted");
+            event.leads = Some(leads(board));
         }
     }
 
@@ -207,6 +220,7 @@ impl Follower {
         self.log.events.push_back(Event {
             request,
             answer,
+            leads: None,
             before: std::mem::take(&mut self.log.patches),
             after,
         });
@@ -223,6 +237,7 @@ impl Follower {
         let mut road = Road {
             memory: &mut self.memory,
             log: &mut self.log,
+            leads: self.leads,
             written: Vec::new(),
             fetched: 0,
             privileged: self.cpu.sr & PRIVILEGED,
@@ -268,6 +283,7 @@ impl Follower {
 struct Road<'a> {
     memory: &'a mut Memory,
     log: &'a mut Log,
+    leads: [u32; 2],
     // Longwords of RAM.
     written: Vec<usize>,
     // Instructions, with those in slots.
@@ -324,6 +340,7 @@ impl Road<'_> {
         };
         self.memory.patch(&event.before);
         self.memory.patch(&event.after);
+        self.leads = event.leads.unwrap_or(self.leads);
         Ok(event.answer)
     }
 
@@ -396,22 +413,20 @@ impl Bus for Road<'_> {
         let queue = (addr & 32) as usize;
         let data = self.memory.queues[queue..queue + 32].try_into();
         let data = data.expect("32 bytes");
-        let waited = matches!(
-            self.log.events.front(),
-            Some(event) if matches!(event.request, Request::Fill { .. })
-        );
-        if waited && addr & BURST.mask == BURST.value {
-            return self.ask(Request::Fill { data }).map(|_| ());
-        }
-        // Nor does one that went to RAM. That something did not ask when it
-        // should have shows in what is there.
+        let target = self.leads[queue / 32] | addr & 0x03ff_ffe0;
         let flush = Request::Flush { addr, data };
-        let asked = matches!(self.log.events.front(), Some(event) if event.request == flush);
-        let target = if asked {
-            self.ask(flush)?
-        } else {
-            REGIONS[0].value | addr & 0x03ff_ffff
-        };
+        match self.log.events.front().map(|event| event.request) {
+            Some(Request::Fill { .. })
+                if target >> 26 == TA_AREA && addr & BURST.mask == BURST.value =>
+            {
+                self.ask(Request::Fill { data })?;
+            }
+            // Generated code copies within RAM without asking.
+            next if is_ram(target) && next != Some(flush) => {}
+            _ => {
+                self.ask(flush)?;
+            }
+        }
         if is_ram(target) {
             let at = (target % RAM_SIZE) as usize;
             self.memory.ram[at..at + 32].copy_from_slice(&data);
@@ -457,11 +472,11 @@ mod tests {
     const DATA: u32 = 0x8c02_0000;
 
     /// A loop that asks a device, stores the sum in RAM, and sends it there
-    /// again through a store queue.
+    /// again through a store queue. PREF takes any address within one.
     fn machine() -> (Cpu, Board) {
-        // MOV.L @R3,R4; ADD R4,R5; MOV.L R5,@R2; PREF @R2; MOV.L R5,@R1;
+        // MOV.L @R3,R4; ADD R4,R5; MOV.L R5,@R2; PREF @R6; MOV.L R5,@R1;
         // ADD #1,R5; BRA to the start; NOP.
-        let words = [0x6432, 0x354c, 0x2252, 0x0283, 0x2152, 0x7501, 0xaff8, 9];
+        let words = [0x6432, 0x354c, 0x2252, 0x0683, 0x2152, 0x7501, 0xaff8, 9];
         let (mut cpu, mut board) = (Cpu::default(), Board::default());
         cpu.set_sr(0x4000_0000);
         board.status(cpu.sr);
@@ -472,6 +487,7 @@ mod tests {
         board.refresh_direct_ram();
         // Holly's interrupt status, which reads differently as pictures go by.
         (cpu.r[1], cpu.r[2], cpu.r[3]) = (DATA, 0xe003_0000, 0xa05f_6900);
+        cpu.r[6] = cpu.r[2] + 16;
         cpu.pc = CODE;
         (cpu, board)
     }
@@ -485,28 +501,32 @@ mod tests {
 
     #[test]
     fn right_code_is_followed_through_ram_queues_and_devices() {
-        let (mut cpu, mut board) = machine();
-        let Some(mut recompiler) = Recompiler::new() else {
-            return;
-        };
-        recompiler.follow();
-        let mut horizon = Horizon {
-            next: u64::MAX,
-            quiet: 0,
-            slice: 448,
-        };
-        let mut now = 0;
-        while now < 200_000 {
-            let result;
-            (now, result) = recompiler.run(&mut cpu, &mut board, &mut horizon, now, 200_000);
-            result.unwrap();
+        // Generated code copies the queue itself if the other leads to RAM too.
+        for other in [0, 0xc] {
+            let (mut cpu, mut board) = machine();
+            board.write32(0xff00_003c, other).unwrap();
+            let Some(mut recompiler) = Recompiler::new() else {
+                return;
+            };
+            recompiler.follow();
+            let mut horizon = Horizon {
+                next: u64::MAX,
+                quiet: 0,
+                slice: 448,
+            };
+            let mut now = 0;
+            while now < 200_000 {
+                let result;
+                (now, result) = recompiler.run(&mut cpu, &mut board, &mut horizon, now, 200_000);
+                result.unwrap();
+            }
+            let (runs, steps) = recompiler.follow();
+            assert!(runs > 100 && steps > 20_000, "{runs} {steps}");
+            let last = board.read32(DATA).unwrap();
+            assert!(last > 1000);
+            assert_eq!(board.read32(0x8c03_0000).unwrap(), last);
+            recompiler.follower.unwrap().look(&board).unwrap();
         }
-        let (runs, steps) = recompiler.follow();
-        assert!(runs > 100 && steps > 20_000, "{runs} {steps}");
-        let last = board.read32(DATA).unwrap();
-        assert!(last > 1000);
-        assert_eq!(board.read32(0x8c03_0000).unwrap(), last);
-        recompiler.follower.unwrap().look(&board).unwrap();
     }
 
     #[test]
@@ -580,6 +600,47 @@ mod tests {
         board.parts().0[0x4_0000] = 1;
         let lost = follower.look(&board).unwrap_err();
         assert!(lost.contains("040000"), "{lost}");
+    }
+
+    #[test]
+    fn a_burst_that_went_to_the_wrong_place_is_found() {
+        // To RAM, while the queue leads to the TA, its textures or VRAM.
+        for area in [0x10, 0x13, 0] {
+            let (mut cpu, mut board) = machine();
+            cpu.pc = CODE + 6;
+            board.write32(0xff00_0038, area).unwrap();
+            let mut follower = Follower::default();
+            follower.start(&cpu, &mut board);
+            cpu.pc += 2;
+            let lost = follower.finish(&cpu, &mut board, 1).unwrap_err();
+            assert!(lost.contains("did not ask"), "{area:x} {lost}");
+        }
+        // To the TA, while it leads to RAM.
+        let (mut cpu, mut board) = machine();
+        cpu.pc = CODE + 6;
+        let mut follower = Follower::default();
+        follower.start(&cpu, &mut board);
+        follower.received(&[[0; 32]]);
+        cpu.pc += 2;
+        let lost = follower.finish(&cpu, &mut board, 1).unwrap_err();
+        assert!(lost.contains("only generated code asked"), "{lost}");
+    }
+
+    #[test]
+    fn a_program_can_lead_a_queue_elsewhere() {
+        // MOV.L R0,@R7; PREF @R6.
+        let (mut cpu, mut board) = machine();
+        board.write16(CODE, 0x2702).unwrap();
+        board.write16(CODE + 2, 0x0683).unwrap();
+        (cpu.r[0], cpu.r[7]) = (0x10, 0xff00_0038);
+        let mut follower = Follower::default();
+        follower.start(&cpu, &mut board);
+        board.write32(cpu.r[7], cpu.r[0]).unwrap();
+        follower.stored(&mut board, cpu.r[7], 4, cpu.r[0]);
+        cpu.pc += 4;
+        // As if generated code had not noticed.
+        let lost = follower.finish(&cpu, &mut board, 2).unwrap_err();
+        assert!(lost.contains("did not ask"), "{lost}");
     }
 
     #[test]
