@@ -683,24 +683,31 @@ fn a_loaded_state_goes_on_as_the_machine_that_saved_it() {
 #[test]
 fn a_loaded_state_treats_changed_constants_as_the_saving_machine_does() {
     // MOV.L @(12,PC),R1; ADD #1,R1; MOVA the same,R0; MOV.L R1,@R0; BRA.
-    let words = [0xd103u16, 0x7101, 0xc702, 0x2012, 0xaffa, 9, 9, 9, 0, 0];
-    let program: Vec<u8> = words.iter().flat_map(|op| op.to_le_bytes()).collect();
-    let mut dc = Dreamcast::from_program(&program).unwrap();
-    if !dc.recompile(true) {
-        return;
-    }
-    dc.run_cycles(12_345).unwrap();
-    assert!(dc.board.read32(ENTRY + 16).unwrap() > 1000);
-    let mut other = Dreamcast::from_program(&program).unwrap();
-    other.recompile(true);
-    other.restore_state(&dc.save_state().unwrap()).unwrap();
-    for cycles in [100, 1_000, 100_000] {
-        dc.run_cycles(cycles).unwrap();
-        other.run_cycles(cycles).unwrap();
-        assert!(
-            other.save_state().unwrap() == dc.save_state().unwrap(),
-            "{cycles}"
-        );
+    let one = [0xd103u16, 0x7101, 0xc702, 0x2012, 0xaffa, 9, 9, 9, 0, 0];
+    // The same with the store in a block of its own.
+    let two = [
+        0xd104, 0x7101, 0xa001, 9, 9, 0xc702, 0x2012, 0xaff7, 9, 9, 0, 0,
+    ];
+    for words in [&one[..], &two] {
+        let constant = ENTRY + 2 * words.len() as u32 - 4;
+        let program: Vec<u8> = words.iter().flat_map(|op| op.to_le_bytes()).collect();
+        let mut dc = Dreamcast::from_program(&program).unwrap();
+        if !dc.recompile(true) {
+            return;
+        }
+        dc.run_cycles(12_345).unwrap();
+        assert!(dc.board.read32(constant).unwrap() > 500);
+        let mut other = Dreamcast::from_program(&program).unwrap();
+        other.recompile(true);
+        other.restore_state(&dc.save_state().unwrap()).unwrap();
+        for cycles in [1, 10, 100, 1_000, 100_000] {
+            dc.run_cycles(cycles).unwrap();
+            other.run_cycles(cycles).unwrap();
+            assert!(
+                other.save_state().unwrap() == dc.save_state().unwrap(),
+                "{constant:#x} {cycles}"
+            );
+        }
     }
 }
 

@@ -344,19 +344,20 @@ impl<'b> Instruction<'_, 'b> {
         self.set(R + n, addr)
     }
 
-    /// A constant beside the code. Blocks go if it changes.
+    /// A constant beside the code. Blocks go if it changes, or read it if it
+    /// does so all the time.
     fn literal(&mut self, n: usize, addr: u32, width: Width) -> Done<'b> {
         let Some(at) = self.board.constant(addr, width.bytes()) else {
             return self.load_to(R + n, imm(addr), width);
         };
-        self.b.source(at, at + width.bytes());
-        let value = self.board.ram_value(at, width.bytes());
-        let value = if width == Width::Half {
-            value as i16 as u32
-        } else {
-            value
+        let word = at & !3;
+        let value = self.b.constant(word, self.board.ram_value(word, 4));
+        let value = match (width, at & 2) {
+            (Width::Half, 0) => extend(value, 16),
+            (Width::Half, _) => value.sar(imm(16)),
+            _ => value,
         };
-        self.set(R + n, imm(value))
+        self.set(R + n, value)
     }
 
     fn change_byte(&self, change: impl FnOnce(Value<'b>) -> Value<'b>) -> Done<'b> {
