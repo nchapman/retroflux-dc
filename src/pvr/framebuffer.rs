@@ -400,6 +400,11 @@ fn pack_pairs(
     }
 }
 
+/// Of each byte, with halves rounded up.
+fn mean(a: u32, b: u32) -> u32 {
+    (a | b) - ((a ^ b) >> 1 & 0x7f7f_7f7f)
+}
+
 /// Pixels and destination are latched together at STARTRENDER. Keep writes
 /// separate from texture reads, including aliased source and target regions.
 #[derive(Clone, Default)]
@@ -505,6 +510,14 @@ impl Surface {
         if self.stride == 0 {
             self.stride = width * [2, 2, 2, 2, 3, 4, 4, 0][(self.control & 7) as usize];
         }
+        // By far the most common, for a television that shows every other line.
+        if half == 0 && divisor == 2048 {
+            self.halve_lines();
+        } else {
+            self.scale(half, height);
+        }
+    }
+    fn scale(&mut self, half: usize, height: usize) {
         let rows = self.clip[3].next_multiple_of(32);
         let mut scaled = vec![0; self.width * rows];
         for y in self.clip[1]..self.clip[3] {
@@ -527,6 +540,38 @@ impl Surface {
         }
         self.height = rows;
         self.pixels = scaled;
+    }
+    /// What `scale` does if every line is the mean of two. It comes no later
+    /// than those, so it can replace what is there.
+    fn halve_lines(&mut self) {
+        let rows = self.clip[3].next_multiple_of(32);
+        let [left, top, right, bottom] = self.clip;
+        let columns = left.min(right)..right;
+        for y in 0..rows {
+            let start = y * self.width;
+            if (top..bottom).contains(&y) {
+                let (above, pair) = self.pixels.split_at_mut(2 * start);
+                let (first, second) = pair.split_at_mut(self.width);
+                let second = &second[columns.clone()];
+                if y == 0 {
+                    for (to, &b) in first[columns.clone()].iter_mut().zip(second) {
+                        *to = mean(*to, b);
+                    }
+                } else {
+                    let to = &mut above[start..][columns.clone()];
+                    for ((to, &a), &b) in to.iter_mut().zip(&first[columns.clone()]).zip(second) {
+                        *to = mean(a, b);
+                    }
+                }
+                let line = &mut self.pixels[start..start + self.width];
+                line[..columns.start].fill(0);
+                line[columns.end..].fill(0);
+            } else {
+                self.pixels[start..start + self.width].fill(0);
+            }
+        }
+        self.height = rows;
+        self.pixels.truncate(rows * self.width);
     }
     pub(super) fn prepare_commit(
         &self,
@@ -830,5 +875,48 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn halving_the_lines_in_place_gives_what_the_scaler_does() {
+    let (width, height) = (64, 64);
+    // Every pair of bytes comes up at some place.
+    let noise = |i: usize| {
+        (i as u32 + 1)
+            .wrapping_mul(0x9e37_79b9)
+            .rotate_left(i as u32 % 32)
+    };
+    for (seed, clip) in [
+        [0, 0, 64, 32],
+        [0, 0, 64, 31],
+        [2, 0, 62, 32],
+        [5, 1, 6, 3],
+        [0, 7, 64, 20],
+        [0, 31, 64, 32],
+        [9, 0, 9, 32],
+        [40, 0, 8, 32],
+        [0, 20, 64, 10],
+    ]
+    .into_iter()
+    .cycle()
+    .take(90)
+    .enumerate()
+    {
+        let mut expected = Surface {
+            width,
+            height,
+            pixels: (0..width * height)
+                .map(|i| noise(i + seed * 5000))
+                .collect(),
+            clip,
+            ..Surface::default()
+        };
+        let mut actual = expected.clone();
+        expected.scale(0, height / 2);
+        actual.halve_lines();
+        assert_eq!(actual.height, expected.height, "{clip:?}");
+        assert!(actual.pixels == expected.pixels, "{clip:?}");
     }
 }
