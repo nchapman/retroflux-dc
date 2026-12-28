@@ -365,6 +365,12 @@ impl Pvr {
         addr & 0x800000 != 0 || self.ta.may_end_list(burst)
     }
 
+    /// Take a burst for the TA if that is all there is to it.
+    #[inline]
+    pub(crate) fn keep_burst(&mut self, addr: u32, burst: &[u8; 32]) -> bool {
+        addr & 0x800000 == 0 && self.ta.keep(burst)
+    }
+
     /// TA FIFO (bit 23 clear) or YUV converter (bit 23 set). Partial transfers
     /// are retained so DMA, store queues and CPU writes share the same parser.
     pub(crate) fn ta(&mut self, addr: u32, data: &[u8], vram: &mut Vram) -> u32 {

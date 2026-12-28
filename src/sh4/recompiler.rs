@@ -207,7 +207,7 @@ impl Machine for Session<'_> {
             self.cpu.sr &= !1;
             return 0;
         }
-        if arg >> 26 != 0x38 {
+        if arg >> 26 != 0x38 || self.board.keep_burst(arg) {
             return 0;
         }
         let timed = self.board.burst_is_timed(arg);

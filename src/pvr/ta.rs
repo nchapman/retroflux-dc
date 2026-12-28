@@ -248,6 +248,25 @@ impl Ta {
         !self.parser.partial.len().is_multiple_of(32) || burst[3] >> 5 == 0
     }
 
+    /// Like `feed`, for a burst that needs nothing but to be kept. Otherwise
+    /// this does nothing and returns `false`.
+    #[inline]
+    pub fn keep(&mut self, burst: &[u8; 32]) -> bool {
+        if self.may_end_list(burst) {
+            return false;
+        }
+        let Some(ctx) = self.current.and_then(|k| self.contexts.get_mut(&k)) else {
+            return false;
+        };
+        if ctx.rewound || ctx.parser.is_some() || ctx.bytes + 32 > MOST_BYTES {
+            return false;
+        }
+        self.tracker.follow(word(burst, 0));
+        ctx.raw.push(*burst);
+        ctx.bytes += 32;
+        true
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> u32 {
         let Some(ctx) = self.current.and_then(|k| self.contexts.get_mut(&k)) else {
             return 0;
@@ -825,6 +844,25 @@ mod tests {
             assert!(early.contexts[&0].triangles.len() > 5);
             assert_eq!(late.contexts[&0].triangles.len(), 0);
             assert!(saved(&early) == saved(&late), "{seed}");
+        }
+    }
+
+    #[test]
+    fn keeping_a_burst_is_feeding_it() {
+        for seed in 1..60 {
+            let (mut fed, mut kept) = (open(), open());
+            let mut count = 0;
+            for burst in stream(seed).as_chunks::<32>().0 {
+                let irq = fed.feed(burst);
+                if kept.keep(burst) {
+                    assert_eq!(irq, 0);
+                    count += 1;
+                } else {
+                    assert_eq!(kept.feed(burst), irq);
+                }
+            }
+            assert!(count > 100, "{count}");
+            assert!(saved(&fed) == saved(&kept), "{seed}");
         }
     }
 

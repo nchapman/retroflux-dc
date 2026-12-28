@@ -65,6 +65,17 @@ impl Board {
         matches!(physical(addr) >> 23, 1)
     }
 
+    /// Send the store queue at `addr` if that only adds to a list of the TA,
+    /// as nearly all do.
+    #[inline]
+    pub(crate) fn keep_burst(&mut self, addr: u32) -> bool {
+        let dst = self.queue_target(addr);
+        matches!(dst >> 24, 0x10 | 0x12) && {
+            let (bursts, _) = self.queues.as_chunks();
+            self.pvr.keep_burst(dst, &bursts[(dst & 32) as usize / 32])
+        }
+    }
+
     /// Whether sending the store queue at `addr` is such an access.
     pub(crate) fn burst_is_timed(&self, addr: u32) -> bool {
         let dst = self.queue_target(addr);
