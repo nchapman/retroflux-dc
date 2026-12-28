@@ -108,8 +108,7 @@ impl Voice {
         }
     }
 
-    fn stop(&mut self, r: &mut [u16]) {
-        r[0] &= !0x4000;
+    fn stop(&mut self) {
         self.active = false;
         self.at = 0;
         self.envelope = Envelope::default();
@@ -140,15 +139,16 @@ impl Voice {
         self.lfo.left = Lfo::period(control);
     }
 
+    /// Returns whether its key goes up by itself.
     pub(super) fn render(
         &mut self,
-        r: &mut [u16],
+        r: &[u16],
         wave: &[u8],
         mix: &mut [i32; 2],
         inputs: &mut [i32; 16],
-    ) {
+    ) -> bool {
         if !self.active {
-            return;
+            return false;
         }
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::AicaVoiceSteps, 1);
@@ -170,18 +170,17 @@ impl Voice {
 
         let releasing = self.envelope.stage == Stage::Release;
         if self.envelope.tick(r) {
-            self.stop(r);
-            return;
+            self.stop();
+            return true;
         }
-        if !releasing && self.envelope.stage == Stage::Release {
-            r[0] &= !0x4000;
-        }
+        let released = !releasing && self.envelope.stage == Stage::Release;
         self.filter.tick(r);
         self.advance(r, wave);
         self.lfo.tick(r[0x1c / 2]);
+        released || !self.active
     }
 
-    fn advance(&mut self, r: &mut [u16], wave: &[u8]) {
+    fn advance(&mut self, r: &[u16], wave: &[u8]) {
         let pitch = r[0x18 / 2];
         let octave = (pitch >> 11) & 15;
         let rate = 1024 + i32::from(pitch & 1023);
@@ -203,7 +202,7 @@ impl Voice {
             if self.at >= end.max(start) {
                 self.looped = true;
                 if start > end || r[0] & 0x200 == 0 {
-                    self.stop(r);
+                    self.stop();
                     break;
                 }
                 self.at = start;

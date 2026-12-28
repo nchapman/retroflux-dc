@@ -49,11 +49,12 @@ impl Default for Sound {
 }
 
 /// The sound hardware at some tick, to return to. Wave RAM and queued audio
-/// are described by how much was added to them since.
+/// are described by how much was added to them since. Small, for lists of them
+/// are moved around.
 #[derive(Default)]
 struct Mark {
-    aica: Aica,
-    arm: Arm7,
+    aica: Box<Aica>,
+    arm: Box<Arm7>,
     overshoot: u32,
     queued: usize,
     stores: usize,

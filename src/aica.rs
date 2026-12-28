@@ -2,6 +2,7 @@
 
 mod dsp;
 mod envelope;
+mod regs;
 #[cfg(test)]
 mod tests;
 mod voice;
@@ -9,6 +10,7 @@ mod voice;
 use crate::snapshot::{Field, invalid, record};
 use crate::sound::WaveRam;
 use dsp::Effects;
+use regs::Regs;
 use retroflux_dsp::{StereoQueue, floor_pcm};
 use voice::{Voice, gain, send};
 
@@ -23,7 +25,7 @@ const AUDIO_CAPACITY: usize = 4096;
 
 #[derive(Clone)]
 pub(crate) struct Aica {
-    regs: Box<[u16]>,
+    regs: Regs,
     voices: Box<[Voice]>,
     effects: Effects,
     remaining: [u8; 3],
@@ -67,7 +69,7 @@ impl Field for StereoQueue<AUDIO_CAPACITY> {
 impl Default for Aica {
     fn default() -> Self {
         Self {
-            regs: vec![0; 0x4000].into_boxed_slice(),
+            regs: Regs::default(),
             voices: vec![Voice::default(); 64].into_boxed_slice(),
             effects: Effects::default(),
             remaining: [1; 3],
@@ -97,7 +99,7 @@ impl Aica {
             transferring,
             output: _,
         } = from;
-        self.regs.copy_from_slice(regs);
+        self.regs.copy_from(regs);
         self.voices.copy_from_slice(voices);
         self.effects.copy_state(effects);
         self.remaining = *remaining;
@@ -373,18 +375,17 @@ impl Aica {
         self.timers();
         let mut mix = [0; 2];
         self.effects.inputs.fill(0);
-        for (voice, slot) in self
-            .voices
-            .iter_mut()
-            .zip(self.regs.as_chunks_mut::<SLOT>().0)
-        {
-            voice.render(slot, wave, &mut mix, &mut self.effects.inputs);
+        for (i, voice) in self.voices.iter_mut().enumerate() {
+            let slot = &self.regs[i * SLOT..(i + 1) * SLOT];
+            if voice.render(slot, wave, &mut mix, &mut self.effects.inputs) {
+                self.regs[i * SLOT] &= !0x4000;
+            }
         }
         for (i, s) in external.into_iter().enumerate() {
             self.regs[0x45c0 / 2 + i * 2] = s as u16;
             route(&mut mix, s, self.regs[0x2040 / 2 + i * 2]);
         }
-        self.effects.step(&mut self.regs, wave);
+        self.effects.step(self.regs.change(0x4580 / 2), wave);
         for i in 0..16 {
             route(
                 &mut mix,
