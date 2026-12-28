@@ -311,7 +311,7 @@ impl Dreamcast {
                 self.board.forget_code();
             }
         }
-        let mut quiet = self.board.quiet_slices(SLICE as u32);
+        let mut quiet = self.quiet_slices();
         while self.ticks < self.requested {
             // Nothing observes the clock between device deadlines, nor at
             // those where devices only count down. Keep issue costs local
@@ -374,7 +374,7 @@ impl Dreamcast {
                 if self.cross_deadline(stop_at_field)? {
                     return Ok(());
                 }
-                quiet = self.board.quiet_slices(SLICE as u32);
+                quiet = self.quiet_slices();
                 // Devices and interrupts may have changed anything. Look again
                 // from the new CPU state for this stretch alone.
                 let left = self
@@ -398,7 +398,7 @@ impl Dreamcast {
                         self.probes
                             .note(pc, lap.is_some_and(|lap| lap.pays(skipped)));
                         if skipped > 0 {
-                            quiet = self.board.quiet_slices(SLICE as u32);
+                            quiet = self.quiet_slices();
                         }
                     }
                 }
@@ -466,6 +466,17 @@ impl Dreamcast {
         Ok(stop_at_field && field_end)
     }
 
+    /// How many of the coming slices the CPU can pass without looking at a
+    /// device. Generated code can take an interrupt from the sound hardware a
+    /// sample late, which halves how often it has to stop.
+    fn quiet_slices(&mut self) -> u32 {
+        let samples = match self.engine {
+            Engine::Recompiler(Some(_)) => 2,
+            _ => 1,
+        };
+        self.board.quiet_slices(SLICE as u32, samples)
+    }
+
     /// The loop that the CPU is in, if it only waits or counts.
     fn find_loop(&self) -> Option<Lap> {
         let deadlines = Deadlines {
@@ -492,7 +503,7 @@ impl Dreamcast {
         // How far the loop has got, if not even the CPU has been told yet.
         let mut reached = None;
         loop {
-            let quiet = self.board.quiet_slices(SLICE as u32);
+            let quiet = self.quiet_slices();
             let deadline = self.next_slice + u64::from(quiet) * SLICE;
             // Where a device looks at memory every slice, running is faster
             // than to work out what a wait leaves there each time.

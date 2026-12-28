@@ -669,7 +669,12 @@ impl Deferred {
     }
 
     pub(crate) fn cycles_to_sample(&self) -> u32 {
-        SAMPLE_CLOCKS - self.phase
+        self.cycles_to_samples(1)
+    }
+
+    /// The same for one of those that follow, counted from one.
+    pub(crate) fn cycles_to_samples(&self, samples: u32) -> u32 {
+        samples * SAMPLE_CLOCKS - self.phase
     }
 
     pub(crate) fn advance_scheduled(
@@ -679,13 +684,14 @@ impl Deferred {
         mut external: impl FnMut() -> [i16; 2],
     ) {
         self.phase += cycles;
-        if !dispatch {
+        if !dispatch && self.phase <= SAMPLE_CLOCKS {
             if !self.enabled {
                 self.settle();
             }
             return;
         }
-        while self.phase >= SAMPLE_CLOCKS {
+        let least = SAMPLE_CLOCKS + u32::from(!dispatch);
+        while self.phase >= least {
             self.phase -= SAMPLE_CLOCKS;
             self.left = self.left.saturating_sub(1);
             self.wary = self.wary.saturating_sub(1);
@@ -861,6 +867,30 @@ mod tests {
             assert_eq!(bytes(&lagging), bytes(&direct));
         }
         assert!(lagging.worker.is_some() || cfg!(feature = "profile"));
+    }
+
+    #[test]
+    fn samples_that_the_cpu_passes_sound_the_same() {
+        let mut direct = signalling(0);
+        let mut lagging = Deferred::new(Box::new(direct.clone()));
+        lagging.begin_field(4000 * 448);
+        let mut passed = 0;
+        while passed < 3000 {
+            let slices = (lagging.cycles_to_samples(2) / 448).max(1);
+            passed += slices;
+            for _ in 0..slices {
+                let due = direct.cycles_to_sample() < 448;
+                direct.advance_scheduled(448, due, || SILENCE);
+            }
+            let due = lagging.cycles_to_sample() < 448 * slices && slices == 1;
+            lagging.advance_scheduled(448 * slices, due, || SILENCE);
+            assert_eq!(lagging.phase, direct.phase);
+        }
+        lagging.end_field();
+        let heard: Vec<_> = lagging.drain_audio().collect();
+        assert!(heard.iter().any(|frame| *frame != SILENCE));
+        assert_eq!(heard, direct.drain_audio(usize::MAX).collect::<Vec<_>>());
+        assert_eq!(bytes(&lagging), bytes(&direct));
     }
 
     /// Counts at 0x100, and now and then raises the main CPU's interrupt and

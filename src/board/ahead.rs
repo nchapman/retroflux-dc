@@ -74,8 +74,9 @@ pub(crate) fn note_carried(cycles: u64) {
 }
 
 impl Board {
-    /// How many of the coming slices of `slice` cycles only count down.
-    pub(crate) fn quiet_slices(&mut self, slice: u32) -> u32 {
+    /// How many of the coming slices of `slice` cycles only count down. Sound
+    /// goes on during them for less than `samples` samples.
+    pub(crate) fn quiet_slices(&mut self, slice: u32, samples: u32) -> u32 {
         #[cfg(test)]
         if LOCKSTEP.get() {
             return 0;
@@ -92,7 +93,7 @@ impl Board {
         // the others in one that uses it up.
         let after = self
             .sound
-            .cycles_to_sample()
+            .cycles_to_samples(samples)
             .min(self.pvr.cycles_to_callback());
         let within = self
             .cycles_to_maple()
