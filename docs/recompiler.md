@@ -8,30 +8,30 @@ interpreter stays: it defines what is right, runs what the recompiler declines
 and is all there is on hosts that forbid generated code, such as iOS. Simplify
 its optimizations only once the recompiler is the default.
 
-## Where we start
+## Where it stands
 
 Reference board: Orange Pi Zero 3, four in-order Cortex-A53 at 1.4 GHz, 256 KiB
-of L2. Interpreter at `5a3ff4f`, plain release build, one run of each recorded
-window, with blank pictures in place of the GPU. A field may take 16.7 ms.
+of L2. A field may take 16.7 ms. No side draws: blank pictures here, the
+`norend` renderer in pinned Flycast. Means of three alternating rounds on
+2026-12-28, which agree to 0.1 ms, with the 95th percentile in brackets.
 
-| Milliseconds per field | M4 Max | Board | Board, 95th percentile |
-| --- | ---: | ---: | ---: |
-| Crazy Taxi 2 | 2.0 | 41.6 | 44.7 |
-| Dynamite Cop | 2.5 | 43.9 | 57.8 |
-| Soulcalibur | 2.4 | 40.4 | 47.0 |
-
-Digests match between the two machines. By thread, on the board:
-
-| Mean milliseconds per field | Crazy Taxi 2 | Soulcalibur |
+| Milliseconds per field | Soulcalibur | Crazy Taxi 2 |
 | --- | ---: | ---: |
-| SH-4 and devices | 37.2 | 36.9 |
-| Rest of the main thread | about 4 | about 4 |
-| Sound worker | **19.1** | 14.1 |
+| Interpreter, before any of this (one run) | 40.4 (47.0) | 41.6 (44.7) |
+| Flycast, one thread | 23.0 (24.3) | 22.7 (23.8) |
+| Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) |
+| `4f5bcb4`, with the pinned toolkit | 21.4 (23.2) | 22.6 (25.4) |
+| **With the tuned toolkit** | **14.4 (16.4)** | **16.0 (18.8)** |
 
-- The SH-4 has to get **three times as fast** to leave room for the rest.
-- Sound has a core of its own, but does not fit there in Crazy Taxi 2. The
-  SH-4 alone cannot reach full speed.
-- There is no Flycast figure for the board yet.
+- The last row needs toolkit changes that the SDK pin does not have yet, and
+  the changes here that use them. Both rows leave the same digests, so tuning
+  changed no output.
+- **Crazy Taxi 2 is fast enough on average, but not in every field.** More than
+  one field in twenty still takes longer than 16.7 ms.
+- Soulcalibur feeds the clock into its random numbers. One more cycle now and
+  then sends its fight elsewhere, in the interpreter too, so no two emulators do
+  quite the same work there. Crazy Taxi 2 is the fairer comparison.
+- Only these two have been timed against Flycast on the board.
 
 ## What has to be right
 
@@ -64,8 +64,11 @@ These checks take the place of matching digests. Each finds what the others miss
    [the checker](../src/sh4/recompiler/follow.rs).
 3. **Whole games.** Other timing can carry a game away from its recorded inputs,
    so its digest says nothing. All ten have to run without faults, keep their
-   field rate and sound, and look right next to Flycast at chosen points. This
-   is the weakest check, and the only one that finds timing that is too loose.
+   field rate and sound, and look right. This is the weakest check, and the only
+   one that finds timing that is too loose. Compare pictures with the
+   interpreter's first: in nine of the ten recorded windows every one is the
+   same. If a game parts, delay the interpreter by a cycle now and then. If that
+   sends it elsewhere too, as with Soulcalibur, it only depends on time.
 4. **The interpreter** keeps its exact replay digests, so what the others compare
    with cannot drift.
 
@@ -87,42 +90,49 @@ digest, also after loading a state.
   traps, `RTE`, double precision at first, and any fault.
 - Loops that wait are still passed over by `src/sh4/lap.rs`, between runs.
 
-## Where to beat Flycast
+## What the board taught
 
-Read from Flycast 6c97987, `core/rec-ARM64/rec_arm64.cpp`, and the toolkit's
-ARM64 back end. Each is a hypothesis until measured on the board.
+**Profile every thread first.** The render and sound threads held up fields
+that looked like the SH-4's fault. **The shared L2 cache decides most of the
+rest:** what streams through it on one core slows all others.
 
-| | Flycast | Toolkit today | Plan |
-| --- | --- | --- | --- |
-| RAM load | 3 instructions; catches faults | About 8 for the SH-4's RAM mask | A cheaper test, then one test for several accesses near the same base |
-| RAM store | The same, with protected pages | 3 more, to look for code | Share that too |
-| `FMOV` pairs | One 64-bit access | Two of 32 bits | One 64-bit access |
-| `FTRV`, `FIPR` | Calls C++ | `FIPR` inline; `FTRV` is four of those | Vector instructions with the same rounding |
-| Registers | Written back after each block | The same | Keep them across the back edge of a loop, then along hot paths |
+| Gained | |
+| --- | --- |
+| Memory card compared in parts, sound registers copied by block | Both used to push everything else out of L2 |
+| Pictures kept beside VRAM until something reads them | 2.2 to 2.8 ms |
+| Store queues copied by generated code, to the TA and within RAM | Crazy Taxi 2 sends 2,800 per field within RAM alone |
+| Blocks that end with a choice of two check the time once | About 0.1 ms |
+| Constants that keep changing are read, not compiled in | Stops the same blocks from being made again and again |
+| A larger table of computed targets, 65,536 entries | Fewer lookups in the slow path. More gained nothing |
+| Stopping every second sound sample | 0.6 ms. More gained nothing |
 
-Memory is where we start **behind**. Catching faults stays ruled out, because
-other frontends load the core.
+| Tried and dropped | |
+| --- | --- |
+| Joining hot blocks into traces | No gain |
+| Prefetching code, huge pages | No gain |
+| Testing one mirror of RAM first | Crazy Taxi 2 mixes both, and lost up to 4 ms |
+| Catching memory faults, as Flycast does | No gain worth it, and other frontends load the core |
+
+One more instruction per block costs Crazy Taxi 2 about 0.2 ms per field, at
+188,000 blocks. Use that to judge an idea before building it. What is left:
+`FSCA` in generated code, cheaper writes to `QACR`, and the sound worker, which
+is busy for most of a field in Crazy Taxi 2 and is the next limit.
 
 ## Steps
 
 Each ends with the checks above and a time on the board.
 
-1. **Yardstick.** Land a blank-picture mode for timing and a task that builds
-   here and times there. Build pinned Flycast for the board with its `norend`
-   renderer, so both sides skip drawing. Move the SDK pin to the toolkit's
-   revision by itself and check that digests hold.
-2. **First blocks.** Integer, branch and memory instructions through `Guest`,
-   the rest interpreted. Random programs with slots, faults, self-modifying code
-   and mode changes, and follow mode, come with them.
-3. **Floating point.** Single precision, contexts, 64-bit moves, `FTRV`, store
-   queue writes and `PREF`. The toolkit parts go to the SDK with their own tests
-   on every host.
-4. **Speed.** Rank what is left on the board, then take the table above in the
-   order that the ranking gives.
+1. **Yardstick.** Done, except that blank pictures for timing and the task that
+   builds here and times there are not in the repository yet.
+2. **First blocks.** Done.
+3. **Floating point.** Done.
+4. **Speed.** Ahead of Flycast on both timed games. To land: move the SDK pin to
+   the tuned toolkit, with the changes here that use it.
 5. **Sound.** Profile the worker. If the ARM7 dominates, make it the toolkit's
    next guest; if mixing does, fix that instead.
-6. **Default.** Option to choose the CPU, states that load in either mode, all
-   ten recorded games, x86-64. Then review what the interpreter still needs.
+6. **Default.** The `retroflux_dc_cpu` option chooses the CPU, and states load in
+   either. Left: time all ten recorded games, x86-64, then change the default
+   from `interpreter`. Then review what the interpreter still needs.
 
 ## Checking
 
