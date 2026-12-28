@@ -589,6 +589,15 @@ impl Deferred {
         sound
     }
 
+    /// The state now, if it takes no work to have it.
+    pub(crate) fn ready(&self) -> Option<&Sound> {
+        self.sound.as_deref().filter(|_| self.pending.is_empty())
+    }
+
+    pub(crate) fn ready_mut(&mut self) -> Option<&mut Sound> {
+        (self.sound.as_deref_mut()).filter(|_| self.pending.is_empty())
+    }
+
     /// The external interrupt line now.
     pub(crate) fn irq(&mut self) -> bool {
         if let (Some(ahead), Some(worker)) = (self.ahead, &self.worker) {

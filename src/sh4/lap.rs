@@ -12,6 +12,9 @@
 //! after a lead of some instructions. `range` proves for how many counts it
 //! goes the same way, and another lap on the side says what it leaves.
 //!
+//! Or for something that another device shows. That stays the same until the
+//! next deadline, and whoever passes that has to look again.
+//!
 //! The ordinary interpreter supplies the results and costs, so this checks
 //! only the algebra (Flycast 6c97987, core/hw/sh4/interpr/sh4_opcodes.cpp,
 //! flyinghead and contributors, GPL v2).
@@ -29,6 +32,8 @@ const LONGEST_WAIT: usize = 400;
 
 /// Stands for the place of any timer.
 const TIMER: u32 = u32::MAX;
+/// Stands for the place of anything else in a device.
+const DEVICE: u32 = u32::MAX - 1;
 /// More cycles than a field has.
 const FIELD: u64 = 4_000_000;
 
@@ -42,6 +47,11 @@ pub(crate) trait Still {
     fn answer(&self, cpu: &Cpu) -> Option<Answer>;
     /// The timer whose counter is at an address.
     fn timer(&self, addr: u32) -> Option<Counter>;
+    /// What a device shows at an address, if looking changes nothing. Unlike
+    /// memory, it may show something else after any deadline.
+    fn device(&self, _addr: u32, _size: usize) -> Option<u32> {
+        None
+    }
 }
 
 /// A timer that counts down.
@@ -109,6 +119,8 @@ struct Trial<'a, M> {
     loads: Vec<u32>,
     /// Where those are.
     places: Vec<u32>,
+    /// Everything read from other devices than timers.
+    devices: Vec<(u32, usize, u32)>,
     /// BIOS calls, with the CPU that made them.
     calls: Vec<(Cpu, Answer)>,
     /// Timers read, by which instruction, and how many counts from now.
@@ -129,6 +141,7 @@ impl<'a, M: Still> Trial<'a, M> {
             code: Vec::with_capacity(LONGEST_WAIT),
             loads: Vec::with_capacity(LONGEST),
             places: Vec::with_capacity(LONGEST),
+            devices: Vec::new(),
             calls: Vec::new(),
             timers: Vec::new(),
             count: None,
@@ -164,6 +177,12 @@ impl<'a, M: Still> Trial<'a, M> {
             self.loads.push(0);
             self.places.push(TIMER);
             return Ok(self.count.unwrap_or(timer.count));
+        }
+        if let Some(value) = self.memory.device(addr, size) {
+            self.devices.push((addr, size, value));
+            self.loads.push(value);
+            self.places.push(DEVICE);
+            return Ok(value);
         }
         let value = self.read(addr, size, Access::Read)?;
         self.loads.push(value);
@@ -416,6 +435,7 @@ pub(crate) struct Lap {
     /// The CPU at the start of the first.
     start: Cpu,
     reads: Vec<(u32, usize, u32)>,
+    devices: Vec<(u32, usize, u32)>,
     calls: Vec<(Cpu, Answer)>,
     kind: Kind,
 }
@@ -595,6 +615,9 @@ impl Lap {
             return None;
         }
         let reads = only_read(memory, &stores, bus.reads.into_inner(), &words)?;
+        let mut devices = bus.devices;
+        devices.sort_unstable();
+        devices.dedup();
 
         let mut last = u64::MAX;
         let mut before = (&cpu.r, &next.r);
@@ -627,6 +650,7 @@ impl Lap {
             ends,
             start: cpu.clone(),
             reads,
+            devices,
             calls: bus.calls,
             kind: Kind::Count(Count {
                 steps,
@@ -662,7 +686,8 @@ impl Lap {
         let &[(addr, 0, timer)] = &bus.timers[..] else {
             return None;
         };
-        if !Values::alone_differ(&start, &lap.end) {
+        // `replay` would need what devices showed.
+        if !bus.devices.is_empty() || !Values::alone_differ(&start, &lap.end) {
             return None;
         }
         let stores = bus.stores.split_off(led.len());
@@ -704,6 +729,7 @@ impl Lap {
             ends: lap.steps.iter().map(|&(elapsed, _)| elapsed).collect(),
             start,
             reads,
+            devices: Vec::new(),
             calls: bus.calls,
             kind: Kind::Wait(Box::new(Wait {
                 addr,
@@ -835,6 +861,11 @@ impl Lap {
     /// Everything the loop reads that it does not store.
     pub(crate) fn reads(&self) -> &[(u32, usize, u32)] {
         &self.reads
+    }
+
+    /// What it reads from devices other than a timer.
+    pub(crate) fn devices(&self) -> &[(u32, usize, u32)] {
+        &self.devices
     }
 
     /// The BIOS calls the loop makes, and the answers it goes by.

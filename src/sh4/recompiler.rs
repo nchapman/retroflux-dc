@@ -141,6 +141,12 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    /// Whether every access has to be told, which the short ones are not.
+    #[inline(always)]
+    fn is_followed(&self) -> bool {
+        FOLLOWS && self.follower.is_some()
+    }
+
     /// Tell whoever checks this, if anyone.
     #[inline(always)]
     fn tell(&mut self, what: impl FnOnce(&mut Follower, &mut Board)) {
@@ -212,6 +218,8 @@ impl Session<'_> {
 }
 
 impl Machine for Session<'_> {
+    const SIMPLE: bool = true;
+
     #[inline]
     fn parts(&mut self) -> Parts<'_> {
         let (ram, queues, code_map) = self.board.parts();
@@ -266,6 +274,21 @@ impl Machine for Session<'_> {
             self.stop(clock);
         }
         done.ok()
+    }
+
+    #[inline]
+    fn simple_load(&mut self, now: u64, addr: u32, width: u32, _: u8) -> Option<u32> {
+        if self.is_followed() {
+            return None;
+        }
+        let settled = self.horizon.is_settled(now);
+        self.board.simple_load(settled, addr, width as usize)
+    }
+
+    #[inline]
+    fn simple_store(&mut self, now: u64, addr: u32, width: u32, value: u32) -> bool {
+        let settled = self.horizon.is_settled(now);
+        !self.is_followed() && (self.board).simple_store(settled, addr, width as usize, value)
     }
 
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {

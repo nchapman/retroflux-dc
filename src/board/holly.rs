@@ -71,6 +71,10 @@ impl Holly {
                 return 1;
             }
         }
+        self.look(addr)
+    }
+    /// What `read` returns where that changes nothing.
+    pub(super) fn look(&self, addr: u32) -> u32 {
         if addr == 0x6900 {
             self.reg(addr)
                 | (u32::from(self.reg(0x6904) != 0) << 30)

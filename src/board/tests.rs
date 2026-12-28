@@ -1119,3 +1119,89 @@ fn ram_is_direct_only_while_privileged_and_untranslated() {
     assert!(b.try_read32(RAM).is_none() && !b.try_write32(0xe000_0000, 1));
     assert_eq!(b.read32(RAM), Err(Fault::Read));
 }
+
+#[test]
+fn a_simple_access_does_what_an_ordinary_one_does() {
+    let mut simple = Board::default();
+    simple.write32(0xff00_001c, 0x20).unwrap(); // On-chip RAM.
+    simple.write32(0xa05f_6884, 1).unwrap(); // One TA path is narrow.
+    let memory = [
+        0xa400_1230,
+        0xa500_1230,
+        0xa540_1230,
+        0x8600_1230,
+        0x0500_1230,
+        0x7c00_1230,
+        0x7e00_0f70,
+        0xa080_1230,
+        0x0091_1230,
+    ];
+    let shown = [0xa05f_688c, 0xa05f_6908, 0xa05f_80d8, 0xa05f_810c];
+    // Those that change something, depend on more, or are not there.
+    let others = [
+        0xa05f_6900,
+        0xa05f_7818,
+        0xa05f_709c,
+        0xa070_28b8,
+        0xe000_0000,
+        0x8c00_1230,
+        0xffd8_000c,
+        0xa020_0000,
+    ];
+    let mut ordinary = simple.clone();
+    let mut value = 0x89ab_cdef_u32;
+    for &base in &memory {
+        for (size, offsets) in [(1, 0..8), (2, 0..8), (4, 0..8)] {
+            for addr in offsets.map(|offset| base + offset) {
+                value = value.rotate_left(5) ^ addr;
+                let aligned = (addr as usize).is_multiple_of(size);
+                assert_eq!(
+                    simple.simple_store(true, addr, size, value),
+                    aligned,
+                    "{addr:x}"
+                );
+                if !aligned {
+                    assert_eq!(simple.simple_load(true, addr, size), None);
+                    continue;
+                }
+                match size {
+                    1 => ordinary.write8(addr, value as u8).unwrap(),
+                    2 => ordinary.write16(addr, value as u16).unwrap(),
+                    _ => ordinary.write32(addr, value).unwrap(),
+                }
+                let expected = match size {
+                    1 => ordinary.read8(addr).unwrap().into(),
+                    2 => ordinary.read16(addr).unwrap().into(),
+                    _ => ordinary.read32(addr).unwrap(),
+                };
+                assert_eq!(
+                    simple.simple_load(true, addr, size),
+                    Some(expected),
+                    "{addr:x}"
+                );
+            }
+        }
+    }
+    assert!(simple.vram[..] == ordinary.vram[..]);
+    assert!(simple.ocr[..] == ordinary.ocr[..]);
+    assert!(simple.sound.settle().wave[..] == ordinary.sound.settle().wave[..]);
+    for addr in shown {
+        let expected = ordinary.read32(addr).unwrap();
+        assert_eq!(
+            simple.simple_load(true, addr, 4),
+            Some(expected),
+            "{addr:x}"
+        );
+        assert!(!simple.simple_store(true, addr, 4, 0), "{addr:x}");
+        // It may show something else once devices have caught up.
+        assert_eq!(simple.simple_load(false, addr, 4), None, "{addr:x}");
+    }
+    assert!(!simple.simple_store(false, 0xa080_0000, 4, 0));
+    for addr in others {
+        assert_eq!(simple.simple_load(true, addr, 4), None, "{addr:x}");
+        assert!(!simple.simple_store(true, addr, 4, 0), "{addr:x}");
+    }
+    // Without on-chip RAM, there is nothing at its address.
+    simple.write32(0xff00_001c, 0).unwrap();
+    assert_eq!(simple.simple_load(true, 0x7c00_0000, 4), None);
+}

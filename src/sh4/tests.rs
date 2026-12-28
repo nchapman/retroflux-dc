@@ -771,14 +771,19 @@ fn a_lap_ends_on_the_boundary_that_stepping_reaches() {
 }
 
 #[test]
-fn polling_must_not_touch_devices() {
+fn polling_must_not_change_devices() {
     // Each branch and its slot returns to exactly the same PC.
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x6012]);
     cpu.r[1] = CODE + 64;
     bus.write32(0xff00_001c, 0x101).unwrap();
     assert!(bus.fold_poll(&mut cpu, 448) > 0);
     cpu.r[1] = 0xa05f_810c;
-    assert_eq!(bus.fold_poll(&mut cpu, 448), 0);
+    assert!(bus.fold_poll(&mut cpu, 448) > 0);
+    // Whether sound DMA is on, the state of the drive, and a sound register.
+    for device in [0xa05f_7818, 0xa05f_709c, 0xa070_28b8] {
+        cpu.r[1] = device;
+        assert_eq!(bus.fold_poll(&mut cpu, 448), 0, "{device:x}");
+    }
     // MOV.L R0,@R1 stores the same each time, but that can matter to a device.
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x2102]);
     cpu.r[1] = CODE + 64;

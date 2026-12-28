@@ -5,6 +5,7 @@ use super::onchip::is_count;
 use super::{
     Board, Fault,
     ahead::needs_clock,
+    get, put,
     ram::{AREA, RAM_AREA},
 };
 use retroflux_recompiler::{CodeMap, Receives};
@@ -25,9 +26,15 @@ pub(crate) struct Horizon {
 }
 
 impl Horizon {
+    /// Whether devices have got as far as they do by `now`.
+    #[inline(always)]
+    pub(crate) fn is_settled(&self, now: u64) -> bool {
+        self.quiet == 0 || now < self.next
+    }
+
     /// How many deadlines that are only for counting are due.
     fn passed(&self, now: u64) -> u32 {
-        if self.quiet == 0 || now < self.next {
+        if self.is_settled(now) {
             return 0;
         }
         let due = (now - self.next) / u64::from(self.slice) + 1;
@@ -55,6 +62,102 @@ impl Board {
     #[inline(always)]
     pub(crate) fn runs_directly(&self) -> bool {
         self.maps_directly()
+    }
+
+    /// Load from other memory than RAM, or a register that only shows
+    /// something, if nothing has to happen first. `settled` is whether devices
+    /// are up to date.
+    #[inline(always)]
+    pub(crate) fn simple_load(&self, settled: bool, addr: u32, size: usize) -> Option<u32> {
+        if addr as usize & (size - 1) != 0 {
+            return None;
+        }
+        if self.is_on_chip(addr) {
+            return Some(get(&self.ocr, self.mmu.ocr_offset(addr), size));
+        }
+        if !self.direct_mapping(addr) {
+            return None;
+        }
+        let phys = physical(addr);
+        match phys >> 24 {
+            0x04..=0x07 => {
+                let (index, _) = self.landed_offset(phys)?;
+                Some(self.vram.get(index, size))
+            }
+            0 if settled => match phys {
+                0x80_0000.. => {
+                    let sound = self.sound.ready()?;
+                    Some(get(&sound.wave, phys as usize & 0x1f_ffff, size))
+                }
+                _ => self.shown(phys, size),
+            },
+            _ => None,
+        }
+    }
+
+    /// The same for a store to memory. Returns whether it is done.
+    #[inline(always)]
+    pub(crate) fn simple_store(
+        &mut self,
+        settled: bool,
+        addr: u32,
+        size: usize,
+        value: u32,
+    ) -> bool {
+        if addr as usize & (size - 1) != 0 {
+            return false;
+        }
+        if self.is_on_chip(addr) {
+            put(&mut self.ocr, self.mmu.ocr_offset(addr), size, value);
+            return true;
+        }
+        if !self.direct_mapping(addr) {
+            return false;
+        }
+        let phys = physical(addr);
+        match phys >> 24 {
+            0x04..=0x07 => {
+                let Some(place) = self.landed_offset(phys) else {
+                    return false;
+                };
+                self.store_video(phys, place, size, value);
+            }
+            0 if settled && phys >= 0x80_0000 => {
+                let Some(sound) = self.sound.ready_mut() else {
+                    return false;
+                };
+                put(&mut sound.wave, phys as usize & 0x1f_ffff, size, value);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// What a register of the video hardware or the system bus shows, if
+    /// looking changes nothing and it does not depend on the sound hardware.
+    #[inline]
+    pub(super) fn shown(&self, phys: u32, size: usize) -> Option<u32> {
+        match phys {
+            0x5f_6900 | 0x5f_6904 => None,
+            // A look at 7818 changes what the next one sees.
+            0x5f_7818..=0x5f_781b => None,
+            0x5f_6800..=0x5f_6fff | 0x5f_7800..=0x5f_7cff => Some(self.holly.look(phys & 0xffff)),
+            0x5f_8000..=0x5f_9fff if size == 4 => Some(self.pvr.read(phys)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn is_on_chip(&self, addr: u32) -> bool {
+        addr >> 26 == 31 && self.mmu.ocr_enabled()
+    }
+
+    /// `video_offset`, unless a picture has to get there first.
+    #[inline(always)]
+    fn landed_offset(&self, phys: u32) -> Option<(usize, bool)> {
+        let (index, banked) = self.video_offset(phys);
+        let lands = self.vram.awaits(index) || self.vram.holds(index);
+        (!lands).then_some((index, banked))
     }
 
     /// Whether an access depends on what devices have done until now, or

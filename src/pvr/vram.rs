@@ -216,7 +216,7 @@ impl Vram {
     /// Whether the picture on its way covers the longword at `index`. One
     /// outside it is the same before and after.
     #[inline(always)]
-    pub(super) fn awaits(&self, index: usize) -> bool {
+    pub(crate) fn awaits(&self, index: usize) -> bool {
         self.awaited.is_some_and(|(start, len)| {
             (on_narrow_bus(index) as u32).wrapping_sub(start) & 0x7f_ffff < len
         })
@@ -224,7 +224,7 @@ impl Vram {
 
     /// Whether a held picture reaches across the longword at `index`.
     #[inline(always)]
-    pub(super) fn holds(&self, index: usize) -> bool {
+    pub(crate) fn holds(&self, index: usize) -> bool {
         let addr = on_narrow_bus(index);
         self.held.iter().any(|picture| picture.reaches(addr))
     }
@@ -318,7 +318,7 @@ impl Vram {
             self.whole.take();
         }
         self.dirty.insert(index / PAGE);
-        self.bytes[index..index + size].copy_from_slice(&value.to_le_bytes()[..size]);
+        crate::board::put(&mut self.bytes, index, size, value);
     }
 }
 

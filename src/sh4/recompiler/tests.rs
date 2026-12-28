@@ -9,8 +9,15 @@ const CODE: u32 = 0x8c01_0000;
 const VECTORS: u32 = 0x8c02_0000;
 const DATA: u32 = 0x8c03_0000;
 const VRAM: u32 = 0xa500_1000;
+const ON_CHIP: u32 = 0x7c00_0100;
+const SOUND: u32 = 0xa080_1000;
 const QUEUE: u32 = 0xe000_0020;
 const WINDOW: usize = 512;
+
+std::thread_local! {
+    /// How many accesses to other memory than RAM were done the short way.
+    static SIMPLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// A CPU whose registers stay as generated code has them.
 struct Subjected {
@@ -37,17 +44,20 @@ impl Subjected {
         for i in 0..8 {
             cpu.bank[i] = random.next();
         }
+        board.write32(0xff00_001c, 0x20).unwrap(); // On-chip RAM.
         let bases = [
             DATA,
             DATA + 128,
             DATA & 0x1fff_ffff | 64,
             DATA | 0x2000_0000,
             VRAM,
+            ON_CHIP,
+            SOUND,
             // These bits choose between lists, the YUV converter and VRAM.
             QUEUE | (random.below(8) << 23),
         ];
         for r in &mut cpu.r[8..] {
-            *r = bases[random.below(6) as usize] + random.below(16) * 8;
+            *r = bases[random.below(8) as usize] + random.below(16) * 8;
         }
         (cpu.mach, cpu.macl) = (random.value(), random.value());
         cpu.fpul = random.value();
@@ -64,7 +74,9 @@ impl Subjected {
         }
         for at in (0..WINDOW as u32).step_by(4) {
             board.write32(DATA + at, float(random)).unwrap();
-            board.write32(VRAM + at, random.next()).unwrap();
+            for base in [VRAM, ON_CHIP, SOUND] {
+                board.write32(base + at, random.next()).unwrap();
+            }
         }
         // Often both to a list of the TA or both to RAM.
         let both = [0x10, 0x10, 0x0c][random.below(3) as usize];
@@ -108,6 +120,8 @@ impl Subjected {
 }
 
 impl Machine for Subjected {
+    const SIMPLE: bool = true;
+
     fn parts(&mut self) -> Parts<'_> {
         let (ram, queues, code_map) = self.board.parts();
         Parts {
@@ -123,6 +137,18 @@ impl Machine for Subjected {
 
     fn store(&mut self, clock: &mut Clock<'_>, addr: u32, width: u32, value: u32) -> Option<()> {
         self.session(Some(clock), |s, c| s.store(c.unwrap(), addr, width, value))
+    }
+
+    fn simple_load(&mut self, now: u64, addr: u32, width: u32, note: u8) -> Option<u32> {
+        let value = self.session(None, |s, _| s.simple_load(now, addr, width, note));
+        SIMPLE.set(SIMPLE.get() + u64::from(value.is_some()));
+        value
+    }
+
+    fn simple_store(&mut self, now: u64, addr: u32, width: u32, value: u32) -> bool {
+        let done = self.session(None, |s, _| s.simple_store(now, addr, width, value));
+        SIMPLE.set(SIMPLE.get() + u64::from(done));
+        done
     }
 
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
@@ -141,9 +167,9 @@ impl Machine for Subjected {
 }
 
 impl Subject for Subjected {
-    /// The CPU, code, data, VRAM, what bursts reach, the TA's list, interrupts
-    /// and any fault.
-    type State = (Cpu, [Vec<u8>; 5], Vec<[u8; 32]>, u32, Option<Fault>);
+    /// The CPU, code, data, VRAM, what bursts reach, on-chip RAM, sound
+    /// memory, the TA's list, interrupts and any fault.
+    type State = (Cpu, [Vec<u8>; 7], Vec<[u8; 32]>, u32, Option<Fault>);
 
     fn interpret(&mut self, at: At, now: u64) -> (At, u64) {
         self.cpu.pc = at.pc;
@@ -195,7 +221,12 @@ impl Subject for Subjected {
         let raised = self.board.read32(0xa05f_6900).unwrap();
         let [low, high] =
             [QUEUE, QUEUE | 0x80_0000].map(|at| self.board.ram()[window(at)].to_vec());
-        let memory = [code, data, vram, low, high];
+        let [on_chip, sound] = [ON_CHIP, SOUND].map(|base| {
+            let at = (base..).step_by(4).take(WINDOW / 4);
+            at.flat_map(|at| self.board.read32(at).unwrap().to_le_bytes())
+                .collect()
+        });
+        let memory = [code, data, vram, low, high, on_chip, sound];
         (self.cpu.clone(), memory, list, raised, self.fault)
     }
 }
@@ -393,6 +424,7 @@ fn random_programs_leave_what_the_interpreter_does() {
     };
     let encodings = encodings();
     let mut names = BTreeSet::new();
+    SIMPLE.set(0);
     let seeds = std::env::var("SH4_SEEDS").map_or(300, |n| n.parse().unwrap());
     for seed in 0..seeds {
         let words = program(&mut Random::new(seed + 1), &encodings);
@@ -408,6 +440,7 @@ fn random_programs_leave_what_the_interpreter_does() {
     let stats = lockstep.compiler().stats();
     assert!(stats.blocks > seeds);
     assert!(stats.discarded > 0);
+    assert!(SIMPLE.get() > seeds, "{}", SIMPLE.get());
     let missing: Vec<_> = encodings
         .iter()
         .filter_map(|ops| name(ops[0]))
@@ -664,4 +697,34 @@ fn a_store_that_turns_on_translation_reaches_the_next_load() {
     (cpu.r[0], cpu.r[4], cpu.pc) = (1, 0, CODE);
     run(&mut cpu);
     assert_eq!(cpu.r[4], 0x2222_2222);
+}
+
+#[test]
+fn short_loads_wait_until_devices_have_caught_up() {
+    let (mut cpu, mut board) = (Cpu::default(), Board::default());
+    board.write32(SOUND, 0x1234_5678).unwrap();
+    for (now, quiet, settled) in [(447, 3, true), (448, 3, false), (448, 0, true)] {
+        let mut horizon = Horizon {
+            next: 448,
+            quiet,
+            slice: 448,
+            timed: 0,
+        };
+        let mut session = Session {
+            cpu: &mut cpu,
+            board: &mut board,
+            horizon: &mut horizon,
+            stopped: false,
+            fault: None,
+            follower: None,
+        };
+        for addr in [SOUND, 0xa05f_810c, 0xa05f_6908] {
+            let shown = session.simple_load(now, addr, 4, 0).is_some();
+            assert_eq!(shown, settled, "{addr:x} at {now}");
+        }
+        assert_eq!(session.simple_store(now, SOUND, 4, 0x1234_5678), settled);
+        // Devices have no part in this one.
+        assert!(session.simple_store(now, VRAM, 4, 0));
+        assert!(session.simple_load(now, VRAM, 4, 0).is_some());
+    }
 }

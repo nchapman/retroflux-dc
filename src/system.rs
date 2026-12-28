@@ -514,12 +514,12 @@ impl Dreamcast {
     }
 
     /// The loop that the CPU is in, if it only waits or counts.
-    fn find_loop(&self) -> Option<Lap> {
+    fn find_loop(&mut self) -> Option<Lap> {
         let deadlines = Deadlines {
             next: self.next_slice as i64 - self.ticks as i64,
             every: SLICE as u32,
         };
-        self.board.lap(&self.cpu, deadlines)
+        self.board.lap_with_sound(&self.cpu, deadlines)
     }
 
     /// Carry the CPU over in a loop that only waits or counts, past as
@@ -572,7 +572,8 @@ impl Dreamcast {
                 && self.board.undisturbed(lap, place)
                 && stored
                     .as_deref()
-                    .is_none_or(|stored| self.board.untouched(lap, stored));
+                    .is_none_or(|stored| self.board.untouched(lap, stored))
+                && self.board.shows_the_same(lap);
             if !goes_on {
                 if stored.is_none() {
                     self.board.arrive(&mut self.cpu, lap, place);

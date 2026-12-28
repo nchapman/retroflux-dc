@@ -1,7 +1,7 @@
 # Recompiler plan
 
 Translate SH-4 code to host code with the SDK's
-[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/23b61d91fb91efe8b5cf275c1230706e2a3ecfde/crates/retroflux-recompiler/README.md),
+[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/a0f9300516675027adb9739909030ae8d0065ad3/crates/retroflux-recompiler/README.md),
 which already runs PSX. **Goal: less CPU time than pinned Flycast in every
 measured game on the reference handheld board, and full speed there.** The
 interpreter stays: it defines what is right, runs what the recompiler declines
@@ -12,8 +12,9 @@ its optimizations only once the recompiler is the default.
 
 Reference board: Orange Pi Zero 3, four in-order Cortex-A53 at 1.4 GHz, 256 KiB
 of L2. A field may take 16.7 ms. No side draws: blank pictures here, the
-`norend` renderer in pinned Flycast. Means of three alternating rounds on
-2026-12-28, with the 95th percentile in brackets.
+`norend` renderer in pinned Flycast. Measured on 2026-12-28, with the 95th
+percentile in brackets. The last row is one round, right before or after one of
+Flycast with one thread, which took as long as the row for that.
 
 | Milliseconds per field | Soulcalibur | Crazy Taxi 2 | Dynamite Cop |
 | --- | ---: | ---: | ---: |
@@ -21,15 +22,22 @@ of L2. A field may take 16.7 ms. No side draws: blank pictures here, the
 | Flycast, one thread | 22.9 (24.3) | 22.8 (24.3) | 15.8 (20.3) |
 | Flycast, threaded rendering | 16.0 (19.4) | 20.0 (23.1) | 14.6 (18.1) |
 | `4f5bcb4`, before the toolkit was tuned | 21.4 (23.2) | 22.6 (25.4) | 29.6 (40.3) |
-| **Now** | **14.4 (16.7)** | **15.9 (18.8)** | **12.8 (16.6)** |
+| **Now** | **14.4 (16.0)** | **15.0 (16.5)** | **12.5 (16.3)** |
 
 - The threaded times of the first two games and the row for `4f5bcb4` are from
   earlier rounds that day.
-- **Crazy Taxi 2 is fast enough on average, but not in every field.** More than
-  one in twenty takes longer than 16.7 ms. Most of those are at the start of its
-  window, where all code is new. Dynamite Cop has such a burst where its scene
-  changes: up to 130 ms, then slower fields for a quarter of a second. Flycast
-  takes 23 ms at most there.
+- These windows leave out the start of a game, where most stutters are. **Whole
+  recordings from power-on are still behind in two of three games**, against
+  Flycast with one thread:
+
+  | Fields over 33 ms (longest) | Fields | Now | Flycast |
+  | --- | ---: | ---: | ---: |
+  | Dynamite Cop | 6,600 | 25 (188) | 20 (210) |
+  | Crazy Taxi 2 | 4,900 | 15 to 23 (168) | 12 (184) |
+  | Soulcalibur | 3,000 | 12 (252) | 64 (313) |
+
+  The mean is 11.5 to 12.3 ms there, against 15.8 to 20.0 ms. What is left is
+  code that runs for the first time, and stores to video memory one by one.
 - Soulcalibur feeds the clock into its random numbers. One more cycle now and
   then sends its fight elsewhere, in the interpreter too, so no two emulators do
   quite the same work there. Crazy Taxi 2 is the fairer comparison.
@@ -63,7 +71,9 @@ These checks take the place of matching digests. Each finds what the others miss
    interpreter executes as many instructions, in memory of its own and with the
    answers that devices gave. Registers, stores and requests to devices have to
    match. Drift cannot fail this, and short runs pin a mistake to a block. It
-   counts each instruction as one cycle, so it says nothing about time. See
+   counts each instruction as one cycle, so it says nothing about time. Accesses
+   take the long way here, because the short one tells nobody. Random programs
+   cover that one. See
    [the checker](../src/sh4/recompiler/follow.rs).
 3. **Whole games.** Other timing can carry a game away from its recorded inputs,
    so its digest says nothing. All ten have to run without faults, keep their
@@ -96,6 +106,9 @@ digest, also after loading a state.
   clock stopped. If it gets nowhere, up to 100,000 cycles pass at once before it
   runs again. It can be late by about twice that, or 1 ms, for a time of its own.
   Only loose timing allows that, so the interpreter does without.
+- **Memory that is no region** still gets a short way: `Machine::simple_load` and
+  `simple_store` answer for video, sound and on-chip memory, and for registers
+  that only show something. They decline while devices are behind.
 
 ## What the board taught
 
@@ -114,6 +127,8 @@ rest:** what streams through it on one core slows all others.
 | Divisions done in one go, plain ones by the host's own | Dynamite Cop: 6 ms, for 13,000 per field |
 | Timers read, and the BIOS asked, without stopping for devices | Dynamite Cop: 4 ms |
 | Time passes at once in code that only watches the clock | Dynamite Cop: 2.3 ms. A lap there takes 2,374 instructions |
+| Short loops that wait for a device passed over, as those that wait for RAM | A quarter of a second at the start of Dynamite Cop. Exact, so the interpreter does it too |
+| Accesses to video, sound and on-chip memory answered without a full call | Clearing video memory: 65 to 37 ms per field |
 | Stopping every second sound sample | 0.6 ms. More gained nothing |
 
 | Tried and dropped | |
@@ -143,7 +158,8 @@ Each ends with the checks above and a time on the board.
    next guest; if mixing does, fix that instead.
 6. **Default.** The `retroflux_dc_cpu` option chooses the CPU, and states load in
    either. Left: time the other seven recorded games, then change the default
-   from `interpreter`. The random programs pass on emulated x86-64. Then review what the interpreter still needs.
+   from `interpreter`. The random programs pass on emulated x86-64. Then review what the
+   interpreter still needs.
 
 ## Checking
 

@@ -339,8 +339,69 @@ fn running_ahead_stops_for_every_read_of_a_running_clock() {
         compare("timer count", &setup, at + 4, false);
         compare("stopped timer", &setup[..3], at + 4, false);
     }
-    compare("scanline", &[], 0xa05f_810c, false);
     compare("AICA interrupts", &[], 0xa070_28b8, false);
+}
+
+/// Have a sound program count in a word every few samples.
+fn counting_sound() -> Vec<(u32, u32, usize)> {
+    let counts = [
+        0xe3a0_0c01, // MOV R0,#256
+        0xe3a0_2b02, // wait: MOV R2,#2048
+        0xe252_2001, // SUBS R2,R2,#1
+        0x1aff_fffd, // BNE the last
+        0xe281_1001, // ADD R1,R1,#1
+        0xe580_1000, // STR R1,[R0]
+        0xeaff_fff9, // B wait
+    ];
+    let at = (0xa080_0000..).step_by(4);
+    let mut sound: Vec<_> = at.zip(counts).map(|(at, op)| (at, op, 4)).collect();
+    sound.push((0xa070_2c00, 0, 4));
+    sound
+}
+
+#[test]
+fn waiting_for_a_device_ends_on_the_same_instruction() {
+    // The scanline, vertical blank, and a word that the sound program counts
+    // in after every few samples.
+    let sound = counting_sound();
+    for (name, setup, polled) in [
+        ("scanline", &[][..], 0xa05f_810c),
+        ("events", &[], 0xa05f_6900),
+        ("sound memory", &sound, 0xa080_0100),
+    ] {
+        compare(name, setup, polled, false);
+        HELD.set(0);
+        compare_shapes(name, setup, polled, false, &[Loop::Wait]);
+        let held = HELD.get();
+        assert!(cfg!(feature = "profile") || held > 100, "{name}: {held}");
+    }
+}
+
+#[test]
+fn waiting_for_sound_on_another_thread_ends_on_the_same_instruction() {
+    // Only within a field does the sound hardware run on another thread.
+    for polled in [0xa080_0100, 0xa05f_6900] {
+        HELD.set(0);
+        let bytes = program(&counting_sound(), polled, Loop::Wait);
+        let mut ahead = Dreamcast::from_program(&bytes).unwrap();
+        let mut lockstep = ahead.clone();
+        for field in 0..6 {
+            ahead.run_field().unwrap();
+            LOCKSTEP.set(true);
+            let result = lockstep.run_field();
+            LOCKSTEP.set(false);
+            result.unwrap();
+            assert!(
+                ahead.save_state().unwrap() == lockstep.save_state().unwrap(),
+                "{polled:x}: field {field}"
+            );
+        }
+        let held = HELD.get();
+        assert!(
+            cfg!(feature = "profile") || held > 100,
+            "{polled:x}: {held}"
+        );
+    }
 }
 
 #[test]

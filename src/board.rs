@@ -230,6 +230,20 @@ impl Board {
         (index, banked)
     }
 
+    /// Store where `video_offset` says, after `Pvr::land_at`.
+    #[inline(always)]
+    fn store_video(&mut self, addr: u32, place: (usize, bool), size: usize, value: u32) {
+        let (index, banked) = place;
+        // The narrow bus takes no single bytes.
+        if banked && size == 1 {
+            return;
+        }
+        if banked {
+            self.pvr.framebuffer_write(addr);
+        }
+        self.vram.put(index, size, value);
+    }
+
     // Physical transfers are at most one longword; DMA bypasses the CPU's
     // address translation, but not the device's own bus-width rules.
     fn load(&mut self, addr: u32, size: usize) -> u32 {
@@ -281,14 +295,9 @@ impl Board {
         match addr >> 24 {
             0x0c..=0x0f => self.store_ram(addr, size, value),
             0x04..=0x07 | 0x11 | 0x13 => {
-                let (index, banked) = self.video_offset(addr);
-                self.pvr.land_at(index, &mut self.vram);
-                if !banked || size > 1 {
-                    if banked {
-                        self.pvr.framebuffer_write(addr);
-                    }
-                    self.vram.put(index, size, value);
-                }
+                let place = self.video_offset(addr);
+                self.pvr.land_at(place.0, &mut self.vram);
+                self.store_video(addr, place, size, value);
             }
             0x00 | 0x02 => match addr & 0xff_ffff {
                 0x20_0000..=0x21_ffff if addr < 0x22_0000 => {
@@ -391,6 +400,7 @@ impl Board {
     }
 }
 
+#[inline(always)]
 pub(crate) fn get(mem: &[u8], i: usize, size: usize) -> u32 {
     match size {
         1 => u32::from(mem[i]),
@@ -398,8 +408,15 @@ pub(crate) fn get(mem: &[u8], i: usize, size: usize) -> u32 {
         _ => u32::from_le_bytes([mem[i], mem[i + 1], mem[i + 2], mem[i + 3]]),
     }
 }
-fn put(mem: &mut [u8], i: usize, size: usize, value: u32) {
-    mem[i..i + size].copy_from_slice(&value.to_le_bytes()[..size]);
+#[inline(always)]
+pub(crate) fn put(mem: &mut [u8], i: usize, size: usize, value: u32) {
+    // A copy of a length that is not known takes a call.
+    let bytes = value.to_le_bytes();
+    match size {
+        1 => mem[i] = bytes[0],
+        2 => mem[i..i + 2].copy_from_slice(&bytes[..2]),
+        _ => mem[i..i + 4].copy_from_slice(&bytes),
+    }
 }
 
 impl Bus for Board {
