@@ -366,10 +366,17 @@ impl Pvr {
         addr & 0x800000 != 0 || self.ta.may_end_list(burst)
     }
 
-    /// Take a burst for the TA if that is all there is to it.
+    /// Take bursts for the TA if that is all there is to it. None of them can
+    /// raise an interrupt.
     #[inline]
-    pub(crate) fn keep_burst(&mut self, addr: u32, burst: &[u8; 32]) -> bool {
-        addr & 0x800000 == 0 && self.ta.keep(burst)
+    pub(crate) fn keep_bursts(&mut self, bursts: &[[u8; 32]]) -> bool {
+        self.ta.keep(bursts)
+    }
+
+    /// What the TA has for the current list, as it arrived.
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> &[[u8; 32]] {
+        self.ta.kept()
     }
 
     /// TA FIFO (bit 23 clear) or YUV converter (bit 23 set). Partial transfers

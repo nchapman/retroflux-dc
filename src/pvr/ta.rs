@@ -248,23 +248,33 @@ impl Ta {
         !self.parser.partial.len().is_multiple_of(32) || burst[3] >> 5 == 0
     }
 
-    /// Like `feed`, for a burst that needs nothing but to be kept. Otherwise
-    /// this does nothing and returns `false`.
+    /// Like `feed`, for bursts of which none may end a list. If they need
+    /// anything but to be kept, this does nothing and returns `false`.
     #[inline]
-    pub fn keep(&mut self, burst: &[u8; 32]) -> bool {
-        if self.may_end_list(burst) {
+    pub fn keep(&mut self, bursts: &[[u8; 32]]) -> bool {
+        if !self.parser.partial.len().is_multiple_of(32) {
             return false;
         }
+        let bytes = bursts.as_flattened().len();
         let Some(ctx) = self.current.and_then(|k| self.contexts.get_mut(&k)) else {
             return false;
         };
-        if ctx.rewound || ctx.parser.is_some() || ctx.bytes + 32 > MOST_BYTES {
+        if ctx.rewound || ctx.parser.is_some() || ctx.bytes + bytes > MOST_BYTES {
             return false;
         }
-        self.tracker.follow(burst.word(0));
-        ctx.raw.push(*burst);
-        ctx.bytes += 32;
+        for burst in bursts {
+            let irq = self.tracker.follow(burst.word(0));
+            debug_assert_eq!(irq, 0, "it ends a list");
+        }
+        ctx.raw.extend_from_slice(bursts);
+        ctx.bytes += bytes;
         true
+    }
+
+    #[cfg(test)]
+    pub fn kept(&self) -> &[[u8; 32]] {
+        let current = self.current.and_then(|k| self.contexts.get(&k));
+        current.map_or(&[], |pass| &pass.raw)
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> u32 {
@@ -849,13 +859,14 @@ mod tests {
         for seed in 1..60 {
             let (mut fed, mut kept) = (open(), open());
             let mut count = 0;
-            for burst in stream(seed).as_chunks::<32>().0 {
-                let irq = fed.feed(burst);
-                if kept.keep(burst) {
+            for bursts in stream(seed).as_chunks::<32>().0.chunks(3) {
+                let irq = fed.feed(bursts.as_flattened());
+                let quiet = bursts.iter().all(|burst| !kept.may_end_list(burst));
+                if quiet && kept.keep(bursts) {
                     assert_eq!(irq, 0);
-                    count += 1;
+                    count += bursts.len();
                 } else {
-                    assert_eq!(kept.feed(burst), irq);
+                    assert_eq!(kept.feed(bursts.as_flattened()), irq);
                 }
             }
             assert!(count > 100, "{count}");

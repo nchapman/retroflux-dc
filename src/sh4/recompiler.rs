@@ -18,7 +18,7 @@ use super::{Bus, Cpu, Fault, Registers, SR_MASK, Timing};
 use crate::board::{Board, Horizon};
 use follow::Follower;
 use retroflux_recompiler::{
-    At, Clock, Compiler, Layout, Machine, Next, Parts, Region, Stats, record,
+    At, Burst, Clock, Compiler, Layout, Machine, Next, Parts, Receives, Region, Stats, record,
 };
 use std::mem::{offset_of, size_of};
 
@@ -101,6 +101,14 @@ const REGIONS: [Region; 2] = [
         holds_code: false,
     },
 ];
+
+/// To the TA while both queues lead there, as `Board::queues_lead_to` tells.
+/// Only what ends a list, with none of these bits, raises an interrupt.
+const BURST: Burst = Burst {
+    mask: 0xfd80_0000,
+    value: 0xe000_0000,
+    needs: 7 << 29,
+};
 
 const MOST_INSTRUCTIONS: u32 = 64;
 
@@ -252,6 +260,16 @@ impl Machine for Session<'_> {
         self.flush(clock, arg);
         self.tell(Follower::flushed);
         0
+    }
+
+    #[inline]
+    fn receives(&mut self) -> Receives {
+        self.board.queues_lead_to()
+    }
+
+    fn receive(&mut self, bursts: &[[u8; 32]]) {
+        self.tell(|follower, _| follower.received(bursts));
+        self.board.fill_lists(bursts);
     }
 }
 
@@ -422,6 +440,7 @@ fn layout() -> Layout {
         slots: SLOTS,
         lines: 0,
         regions: REGIONS.to_vec(),
+        burst: Some(BURST),
         shortest: 2,
         exact: false,
     }

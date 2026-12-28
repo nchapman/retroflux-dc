@@ -17,6 +17,8 @@ struct Subjected {
     cpu: Cpu,
     board: Board,
     fault: Option<Fault>,
+    /// How many bursts generated code kept.
+    received: usize,
 }
 
 impl Subjected {
@@ -39,7 +41,8 @@ impl Subjected {
             DATA & 0x1fff_ffff | 64,
             DATA | 0x2000_0000,
             VRAM,
-            QUEUE,
+            // These bits choose between lists, the YUV converter and VRAM.
+            QUEUE | (random.below(8) << 23),
         ];
         for r in &mut cpu.r[8..] {
             *r = bases[random.below(6) as usize] + random.below(16) * 8;
@@ -61,7 +64,15 @@ impl Subjected {
             board.write32(DATA + at, float(random)).unwrap();
             board.write32(VRAM + at, random.next()).unwrap();
         }
+        // Often both to a list of the TA or both to RAM.
+        let both = [0x10, 0x10, 0x0c][random.below(3) as usize];
+        for qacr in [0xff00_0038, 0xff00_003c] {
+            let area = [both, both, both, both, both, 0x0c, 0x13, 0][random.below(8) as usize];
+            board.write32(qacr, area).unwrap();
+        }
+        board.write32(0xa05f_8144, 1 << 31).unwrap();
         Self {
+            received: 0,
             cpu,
             board,
             fault: None,
@@ -113,10 +124,21 @@ impl Machine for Subjected {
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
         self.session(Some(clock), |s, c| s.call(c.unwrap(), id, arg))
     }
+
+    fn receives(&mut self) -> Receives {
+        self.session(None, |s, _| s.receives())
+    }
+
+    fn receive(&mut self, bursts: &[[u8; 32]]) {
+        self.received += bursts.len();
+        self.session(None, |s, _| s.receive(bursts));
+    }
 }
 
 impl Subject for Subjected {
-    type State = (Cpu, Vec<u8>, Vec<u8>, Vec<u8>, Option<Fault>);
+    /// The CPU, code, data, VRAM, what bursts reach, the TA's list, interrupts
+    /// and any fault.
+    type State = (Cpu, [Vec<u8>; 5], Vec<[u8; 32]>, u32, Option<Fault>);
 
     fn interpret(&mut self, at: At, now: u64) -> (At, u64) {
         self.cpu.pc = at.pc;
@@ -164,7 +186,12 @@ impl Subject for Subjected {
         let code = self.board.ram()[window(CODE)].to_vec();
         let data = self.board.ram()[window(DATA)].to_vec();
         let vram = self.board.vram()[..0x4000].to_vec();
-        (self.cpu.clone(), code, data, vram, self.fault)
+        let list = self.board.kept().to_vec();
+        let raised = self.board.read32(0xa05f_6900).unwrap();
+        let [low, high] =
+            [QUEUE, QUEUE | 0x80_0000].map(|at| self.board.ram()[window(at)].to_vec());
+        let memory = [code, data, vram, low, high];
+        (self.cpu.clone(), memory, list, raised, self.fault)
     }
 }
 
@@ -368,6 +395,87 @@ fn random_programs_leave_what_the_interpreter_does() {
         .filter(|name| !names.contains(name))
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn store_queues_fill_a_list_in_order() {
+    let Some(mut lockstep) = Lockstep::new(layout()) else {
+        return;
+    };
+    // MOV #0xe0,R1; SHLL16 R1; SHLL8 R1; MOV R1,R2; ADD #32,R2; MOV R1,R3;
+    // then, forever: ADD #1,R3; MOV.L R3,@R1; PREF @R1; ADD #1,R3;
+    // MOV.L R3,@R2; PREF @R2; BRA back; NOP.
+    let words = [
+        0xe1e0, 0x4128, 0x4118, 0x6213, 0x7220, 0x6313, 0x7301, 0x2132, 0x0183, 0x7301, 0x2232,
+        0x0283, 0xaff8, 9,
+    ];
+    for seed in 0..16 {
+        check(&mut lockstep, seed, &words).unwrap();
+    }
+    // The same elsewhere in that area. Some of it is the YUV converter or VRAM.
+    // MOV #(0xc0 | place),R1; SHLL16 R1; three times SHLL2 R1; SHLL R1.
+    for place in 0..8 {
+        let base = [0xe1c0 | place, 0x4128, 0x4108, 0x4108, 0x4108, 0x4100];
+        let words = [&base[..], &words[3..]].concat();
+        for seed in 0..16 {
+            check(&mut lockstep, seed, &words).unwrap();
+        }
+    }
+    // Generated code keeps nearly all of them for a while.
+    let mut compiler = retroflux_recompiler::Compiler::new(layout()).unwrap();
+    compiler.set_patience(retroflux_recompiler::Patience::NONE);
+    let mut subject = (0..)
+        .map(|seed| Subjected::new(&words, &mut Random::new(seed), 0x4_0001))
+        .find(|subject| subject.board.queues_lead_to() == Receives::Later)
+        .unwrap();
+    let mut at = At {
+        pc: CODE,
+        context: subject.cpu.regs.unpack(),
+    };
+    let mut now = 0;
+    while now < 800 {
+        let left = compiler.run(&mut subject, at, now, 800, |subject, builder| {
+            subject.record(at, builder);
+        });
+        (at.pc, at.context, now) = (left.pc, left.context, left.now);
+    }
+    let list = subject.board.kept();
+    assert!(list.len() > 10, "{}", list.len());
+    if cfg!(target_arch = "aarch64") {
+        // All but those of blocks that ran for the first time.
+        assert!(subject.received + 8 > list.len());
+    }
+    for (i, burst) in list.iter().enumerate() {
+        assert_eq!(burst[..4], (0xe000_0001 + i as u32).to_le_bytes());
+    }
+}
+
+#[test]
+fn what_ends_a_list_does_not_wait() {
+    // MOV #0xe0,R1; SHLL16 R1; SHLL8 R1; MOV #1,R3; then, forever:
+    // MOV.L R3,@R1; PREF @R1; BRA back; NOP.
+    let words = [0xe1e0, 0x4128, 0x4118, 0xe301, 0x2132, 0x0183, 0xaffc, 9];
+    let Some(mut compiler) = retroflux_recompiler::Compiler::new(layout()) else {
+        return;
+    };
+    compiler.set_patience(retroflux_recompiler::Patience::NONE);
+    let mut subject = (0..)
+        .map(|seed| Subjected::new(&words, &mut Random::new(seed), 0x4_0001))
+        .find(|subject| subject.board.queues_lead_to() == Receives::Later)
+        .unwrap();
+    let mut at = At {
+        pc: CODE,
+        context: subject.cpu.regs.unpack(),
+    };
+    let mut now = 0;
+    while now < 400 {
+        let left = compiler.run(&mut subject, at, now, 400, |subject, builder| {
+            subject.record(at, builder);
+        });
+        (at.pc, at.context, now) = (left.pc, left.context, left.now);
+    }
+    assert_eq!(subject.board.parts().1[..4], [1, 0, 0, 0]);
+    assert_eq!(subject.received, 0);
 }
 
 #[test]

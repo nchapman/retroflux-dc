@@ -109,6 +109,10 @@ impl Board {
     pub(crate) fn vram(&self) -> &[u8] {
         &self.vram
     }
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> &[[u8; 32]] {
+        self.pvr.kept()
+    }
 
     /// ISTEXT carries the sound line as of the last slice. Within a field,
     /// leave it stale while no mask can deliver it: every register read and

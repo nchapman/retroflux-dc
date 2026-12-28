@@ -487,7 +487,7 @@ impl<'b> Instruction<'_, 'b> {
             Nop(0x0009) => Some(Flow::Next),
             NopZero(0x0000) => Some(Flow::Next),
             Prefetch("0000 n:r4 10000011") => {
-                self.b.call(FLUSH, self.r(n), self.here.clock);
+                self.b.prefetch(FLUSH, self.r(n), self.here.clock);
                 Some(Flow::Next)
             }
             // These write back lines of a cache that holds nothing. Leave any
@@ -818,11 +818,9 @@ impl<'b> Instruction<'_, 'b> {
                 self.set(front + 4 * n + 3, self.dot(4 * n, front + 4 * m, 1))
             }
             Ftrv("1111 n:r2 01 1111 1101") => {
-                let matrix = self.bank(true);
-                let result = [0, 1, 2, 3].map(|i| self.dot(4 * n, matrix + i, 4));
-                for (i, value) in result.into_iter().enumerate() {
-                    self.b.set(front + 4 * n + i, value);
-                }
+                let vector = front + 4 * n;
+                self.b
+                    .transform(self.mode(), self.bank(true), vector, vector);
                 nothing
             }
             Fsca("1111 n:r3 0 1111 1101") => self.call(op, &[FPUL], &self.pair(2 * n)),

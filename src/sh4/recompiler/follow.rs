@@ -6,7 +6,7 @@
 //! Each instruction counts as one cycle, to tell how far generated code got. So
 //! a game takes another course than usual, which cannot fail this. But a store
 //! queue that overwrites the rest of its own block would, see the parent.
-use super::{Board, Bus, Cpu, Fault, RAM_SIZE, REGIONS};
+use super::{BURST, Board, Bus, Cpu, Fault, RAM_SIZE, REGIONS};
 use std::collections::VecDeque;
 
 /// Whether this is built in. It copies memory and interprets everything again.
@@ -39,9 +39,23 @@ impl Contains for retroflux_recompiler::Region {
 /// What a program asked of something other than RAM and store queues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
-    Load { addr: u32, width: u32 },
-    Store { addr: u32, width: u32, value: u32 },
-    Flush { addr: u32, data: [u8; 32] },
+    Load {
+        addr: u32,
+        width: u32,
+    },
+    Store {
+        addr: u32,
+        width: u32,
+        value: u32,
+    },
+    Flush {
+        addr: u32,
+        data: [u8; 32],
+    },
+    /// A burst that waited in generated code, which leaves no address.
+    Fill {
+        data: [u8; 32],
+    },
 }
 
 /// Bytes that a device left in RAM.
@@ -170,6 +184,13 @@ impl Follower {
         let queues = board.parts().1.as_chunks::<32>().0;
         let data = queues[(addr & 32) as usize / 32];
         self.note(Request::Flush { addr, data }, target, Vec::new());
+    }
+
+    /// Bursts for the lists of the TA waited until now.
+    pub(super) fn received(&mut self, bursts: &[[u8; 32]]) {
+        for &data in bursts {
+            self.note(Request::Fill { data }, 0, Vec::new());
+        }
     }
 
     pub(super) fn flushed(&mut self, board: &mut Board) {
@@ -375,7 +396,22 @@ impl Bus for Road<'_> {
         let queue = (addr & 32) as usize;
         let data = self.memory.queues[queue..queue + 32].try_into();
         let data = data.expect("32 bytes");
-        let target = self.ask(Request::Flush { addr, data })?;
+        let waited = matches!(
+            self.log.events.front(),
+            Some(event) if matches!(event.request, Request::Fill { .. })
+        );
+        if waited && addr & BURST.mask == BURST.value {
+            return self.ask(Request::Fill { data }).map(|_| ());
+        }
+        // Nor does one that went to RAM. That something did not ask when it
+        // should have shows in what is there.
+        let flush = Request::Flush { addr, data };
+        let asked = matches!(self.log.events.front(), Some(event) if event.request == flush);
+        let target = if asked {
+            self.ask(flush)?
+        } else {
+            REGIONS[0].value | addr & 0x03ff_ffff
+        };
         if is_ram(target) {
             let at = (target % RAM_SIZE) as usize;
             self.memory.ram[at..at + 32].copy_from_slice(&data);

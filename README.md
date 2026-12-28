@@ -11,7 +11,7 @@ and known differences, the [port plan](PLAN.md) for scope and the
 [roadmap](ROADMAP.md) for what comes next.
 
 `src/system.rs` owns the machine, `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/fdbf4c22a83eec4de72bd4db8473d4e0dc9d0449/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/23b61d91fb91efe8b5cf275c1230706e2a3ecfde/CORE_SDK.md),
 `libretro/` exports the same implementation, and `vulkan/` holds all driver
 calls and thus all unsafe code of the machine. The checks need no ROM or
 reference core, but drawing needs a Vulkan driver.

@@ -6,7 +6,9 @@ use super::{
     ahead::needs_clock,
     ram::{AREA, RAM_AREA},
 };
-use retroflux_recompiler::CodeMap;
+use retroflux_recompiler::{CodeMap, Receives};
+
+const TA: u32 = 0x1000_0000;
 
 /// How far the CPU can go before a device does more than count.
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +72,26 @@ impl Board {
         self.queue_target(addr)
     }
 
+    /// Where both store queues lead now. The lists of the TA share an area with
+    /// its YUV converter, and the address tells which it is.
+    #[inline]
+    pub(crate) fn queues_lead_to(&self) -> Receives {
+        match [0, 32].map(|addr| self.queue_target(addr) >> 26) {
+            [4, 4] => Receives::Later,
+            [3, 3] => Receives::Copies,
+            _ => Receives::Calls,
+        }
+    }
+
+    /// Take bursts for the lists of the TA. None of them ends a list.
+    pub(crate) fn fill_lists(&mut self, bursts: &[[u8; 32]]) {
+        if !self.pvr.keep_bursts(bursts) {
+            for burst in bursts {
+                self.holly.raise(self.pvr.ta(TA, burst, &mut self.vram));
+            }
+        }
+    }
+
     /// Send the store queue at `addr` if that only adds to a list of the TA or
     /// goes to RAM, as nearly all do.
     #[inline]
@@ -80,8 +102,9 @@ impl Board {
             return true;
         }
         matches!(dst >> 24, 0x10 | 0x12) && {
-            let (bursts, _) = self.queues.as_chunks();
-            self.pvr.keep_burst(dst, &bursts[(dst & 32) as usize / 32])
+            let (bursts, _) = self.queues.as_chunks::<32>();
+            let burst = &bursts[(dst & 32) as usize / 32];
+            !self.pvr.ta_may_raise(dst, burst) && self.pvr.keep_bursts(std::slice::from_ref(burst))
         }
     }
 
