@@ -419,3 +419,75 @@ fn folded_exit_tracks_the_slot_and_the_first_non_branch_across_ram_mirrors() {
         board.write16(alias + changed, 9).unwrap();
     }
 }
+
+/// Two blocks that share a slot. Each runs `body`, then jumps to the other
+/// through R1 or R2.
+fn sharing_a_slot(body: &[u16]) -> (Cpu, Board) {
+    let timing = Timing::default();
+    let slot = slot_index(PC, 0, &timing);
+    let other = (PC + 64..PC + 0x10_0000)
+        .step_by(2)
+        .find(|&pc| slot_index(pc, 0, &timing) == slot)
+        .expect("more addresses than slots");
+    let mut board = Board::default();
+    board.refresh_direct_ram();
+    for (pc, jump) in [(PC, 0x412b), (other, 0x422b)] {
+        for (i, &word) in body.iter().chain(&[jump, 9]).enumerate() {
+            board.write16(pc + 2 * i as u32, word).unwrap();
+        }
+    }
+    let mut cpu = Cpu {
+        pc: PC,
+        ..Cpu::default()
+    };
+    (cpu.r[1], cpu.r[2]) = (other, PC);
+    (cpu, board)
+}
+
+#[test]
+fn rounding_modes_do_not_share_a_slot() {
+    let timing = Timing::default();
+    assert_ne!(slot_index(PC, 0, &timing), slot_index(PC, 1, &timing));
+}
+
+#[test]
+#[cfg(not(feature = "profile"))]
+fn blocks_that_share_a_slot_are_not_decoded_again_until_they_change() {
+    let (mut cpu, mut board) = sharing_a_slot(&[]);
+    let mut blocks = BlockCache::default();
+    // One block at a time, so that each goes through its slot.
+    for _ in 0..10 {
+        blocks.run(&mut cpu, &mut board, 1).unwrap();
+    }
+    assert_eq!((cpu.pc, blocks.decoded.len()), (PC, 2));
+    // The other block has the slot. MOV #5,R3; BRA self; NOP
+    for (i, word) in [0xe305, 0xaffe, 9].into_iter().enumerate() {
+        board.write16(PC + 2 * i as u32, word).unwrap();
+    }
+    blocks.run(&mut cpu, &mut board, 8).unwrap();
+    assert_eq!(cpu.r[3], 5);
+}
+
+#[test]
+fn blocks_that_share_a_slot_stop_and_resume_as_single_steps_do() {
+    // ADD #1,R3 six times
+    let (cpu, board) = sharing_a_slot(&[0x7301; 6]);
+    for budget in 1..24 {
+        let (mut fast, mut fast_board) = (cpu.clone(), board.clone());
+        let (mut slow, mut slow_board) = (cpu.clone(), board.clone());
+        fast_board.refresh_direct_ram();
+        let mut blocks = BlockCache::default();
+        for _ in 0..40 {
+            let mut expected = 0;
+            while expected < budget {
+                expected += slow.step_decoded(&mut slow_board).unwrap();
+            }
+            let actual = blocks.run(&mut fast, &mut fast_board, budget).unwrap();
+            assert_eq!(
+                (actual, fast.pc, fast.r),
+                (expected, slow.pc, slow.r),
+                "budget {budget}"
+            );
+        }
+    }
+}

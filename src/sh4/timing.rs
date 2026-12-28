@@ -73,7 +73,7 @@ pub(super) fn defined(op: u16) -> bool {
     class(op) != 0
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Timing {
     // CONTROL also denotes no available partner, including on reset.
     issue: Issue,
@@ -86,7 +86,7 @@ crate::snapshot::record!(Timing {issue,block_cycles}
 // The low five bits index CHARGE directly. Older snapshots admit any
 // pending byte. Keep unknown units verbatim for a round trip, but index
 // them as unit 7 (unequal to every real unit) until the next issue.
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 struct Issue(u16);
 
 impl Issue {

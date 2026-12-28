@@ -24,6 +24,7 @@ use super::lap::is_long_load;
 use super::timing::{self, Handler as Class, Timing};
 use super::{BLOCKED, Bus, Cpu, Fault};
 use crate::board::Board;
+use std::collections::HashMap;
 
 const SLOTS: usize = 65536;
 const SLOT_MASK: usize = SLOTS - 1;
@@ -219,6 +220,8 @@ pub(crate) struct BlockCache {
     // Every block in the arena, in address order. A chain can still lead to
     // one whose slot has been reused.
     decoded: Vec<BlockEntry>,
+    // Which of those a block is, by all that identifies one.
+    places: HashMap<(u32, u32, Timing), usize>,
     suspended: Option<Suspended>,
     arena_len: usize,
     cached_epoch: u32,
@@ -241,6 +244,7 @@ impl Default for BlockCache {
             sequences: fused::Sequences::default(),
             fused: Vec::new(),
             decoded: Vec::new(),
+            places: HashMap::new(),
             suspended: None,
             arena_len: ARENA_START,
             cached_epoch: 0,
@@ -276,6 +280,7 @@ impl BlockCache {
         self.boundaries.clear();
         self.fused.clear();
         self.decoded.clear();
+        self.places.clear();
         self.suspended = None;
     }
 
@@ -362,7 +367,7 @@ impl BlockCache {
             if !hit {
                 let len_before = self.arena_len;
                 let rows = self.boundaries.len();
-                if !self.compile(slot_idx, pc, fkey, &timing, board) {
+                if !self.find_or_compile(slot_idx, pc, fkey, &timing, board) {
                     self.boundaries.truncate(rows.min(self.boundaries.len()));
                     // Remember code that must be stepped. Both words count as
                     // decoded, so replacing either one drops this entry.
@@ -668,6 +673,23 @@ impl BlockCache {
         }
     }
 
+    /// Put a block in its slot. Another may have taken that since this one was
+    /// decoded, but not its ops.
+    fn find_or_compile(
+        &mut self,
+        slot_idx: usize,
+        pc: u32,
+        fpscr_key: u32,
+        timing: &Timing,
+        board: &mut Board,
+    ) -> bool {
+        if let Some(&place) = self.places.get(&(pc, fpscr_key, timing.clone())) {
+            self.slots[slot_idx] = self.decoded[place].clone();
+            return true;
+        }
+        self.compile(slot_idx, pc, fpscr_key, timing, board)
+    }
+
     fn compile(
         &mut self,
         slot_idx: usize,
@@ -772,6 +794,8 @@ impl BlockCache {
             branch,
         };
         self.slots[slot_idx] = block.clone();
+        let key = (start_pc, fpscr_key, entry_timing.clone());
+        self.places.insert(key, self.decoded.len());
         self.decoded.push(block);
         true
     }
@@ -879,7 +903,8 @@ fn decode_exit(
     let mut slot_word = None;
     if delayed {
         let word = board.fetch_ram_word(pc.wrapping_add(2))?;
-        if op >> 13 == 5 && word & 0xf0ff == LDS_FPSCR {
+        let conditional = op & 0xfd00 == 0x8d00;
+        if op != RTE && !conditional && word & 0xf0ff == LDS_FPSCR {
             return decode_mode_branch(board, code, timing, op, word, pc);
         }
         if is_exit(word) {
@@ -1000,7 +1025,7 @@ fn decode_exit(
     Some((1 + usize::from(delayed), cycles))
 }
 
-/// BRA or BSR with LDS Rn,FPSCR in its slot, as code has that switches between
+/// A branch with LDS Rn,FPSCR in its slot, as code has that switches between
 /// tasks. The slot cannot fault, and the branch goes on in the new mode.
 fn decode_mode_branch(
     board: &mut Board,
@@ -1011,25 +1036,38 @@ fn decode_mode_branch(
     pc: u32,
 ) -> Option<(usize, u32)> {
     let start = timing.clone();
+    let direct = op >> 13 == 5;
     let base = pc.wrapping_add(4);
-    let target = base.wrapping_add_signed(i32::from((op << 4) as i16) >> 3);
-    let cycles = timing.charge(op) + timing.charge(slot);
-    let (target, extra, _) = fold_trampoline(board, timing, pc, target, true);
-    let cycles = cycles + extra;
+    let mut target = base.wrapping_add_signed(i32::from((op << 4) as i16) >> 3);
+    let mut cycles = timing.charge(op) + timing.charge(slot);
+    if direct {
+        let (end, extra, _) = fold_trampoline(board, timing, pc, target, true);
+        target = end;
+        cycles += extra;
+    }
     let Ok(total) = u8::try_from(cycles_at(&start, cycles)) else {
         *timing = start;
         return None;
     };
-    if op & 0x1000 != 0 {
-        code.push(Op {
-            handler: alone::<fused::op_set_pr>,
-            data: pack(0, 0, 0, base),
-        });
+    let mut push = |handler, data| code.push(Op { handler, data });
+    let register = (slot >> 8 & 15) as u8;
+    if direct {
+        if op & 0x1000 != 0 {
+            push(alone::<fused::op_set_pr>, pack(0, 0, 0, base));
+        }
+        push(op_end_lds_fpscr, pack(register, total, 0, target));
+    } else {
+        let n = (op >> 8 & 15) as u8;
+        let call = u16::from(op & 0x0020 == 0);
+        if op == RTS {
+            push(alone::<fused::op_save_pr>, 0);
+        } else if op >> 12 == 0 {
+            push(alone::<fused::op_save_rel>, pack(n, 0, call, base));
+        } else {
+            push(alone::<fused::op_save_reg>, pack(n, 0, call, base));
+        }
+        push(op_end_indirect_lds_fpscr, pack(register, total, 0, 0));
     }
-    code.push(Op {
-        handler: op_end_lds_fpscr,
-        data: pack((slot >> 8 & 15) as u8, total, 0, target),
-    });
     code.extend([LINK, NO_TARGET]);
     Some((2, cycles))
 }
@@ -1666,7 +1704,8 @@ fn op_end_braf(
 }
 
 // Exits that change SR or FPSCR hold their cycles where `rm` would be, since
-// a load among them can fault. The next instruction's address is in `imm`.
+// a load among them can fault. Where to go on is in `imm`, unless a branch
+// has saved it.
 
 #[inline(always)]
 const fn unpack_mode_cycles(d: u64) -> i32 {
@@ -1748,13 +1787,12 @@ fn write_fpscr(
     board: &mut Board,
     arena: &Arena,
     ip: usize,
-    cycles: i32,
-    d: u64,
+    left: i32,
+    target: u32,
     value: u32,
 ) -> i32 {
     cpu.set_fpscr(value);
-    let left = cycles - unpack_mode_cycles(d);
-    find_target(cpu, board, arena, ip, left, unpack_imm(d))
+    find_target(cpu, board, arena, ip, left, target)
 }
 
 fn op_end_lds_fpscr(
@@ -1766,7 +1804,26 @@ fn op_end_lds_fpscr(
     d: u64,
 ) -> i32 {
     let value = cpu.r[unpack_rn(d)];
-    write_fpscr(cpu, board, arena, ip, cycles, d, value)
+    let left = cycles - unpack_mode_cycles(d);
+    write_fpscr(cpu, board, arena, ip, left, unpack_imm(d), value)
+}
+
+/// The same in the slot of a branch whose target has been saved.
+fn op_end_indirect_lds_fpscr(
+    cpu: &mut Cpu,
+    board: &mut Board,
+    arena: &Arena,
+    ip: usize,
+    cycles: i32,
+    d: u64,
+) -> i32 {
+    if cpu.scratch_link != 0 {
+        cpu.pr = cpu.scratch_link;
+    }
+    let value = cpu.r[unpack_rn(d)];
+    let left = cycles - unpack_mode_cycles(d);
+    let target = cpu.scratch_target;
+    write_fpscr(cpu, board, arena, ip, left, target, value)
 }
 
 fn op_end_lds_l_fpscr(
@@ -1781,7 +1838,8 @@ fn op_end_lds_l_fpscr(
     match board.read32(addr) {
         Ok(value) => {
             cpu.r[unpack_rn(d)] = addr.wrapping_add(4);
-            write_fpscr(cpu, board, arena, ip, cycles, d, value)
+            let left = cycles - unpack_mode_cycles(d);
+            write_fpscr(cpu, board, arena, ip, left, unpack_imm(d), value)
         }
         Err(fault) => raise_fault(cpu, fault, unpack_aux(d), ip, cycles),
     }
@@ -1823,6 +1881,7 @@ fn slot_index(pc: u32, fpscr_key: u32, timing: &Timing) -> usize {
     ((pc as usize >> 1)
         ^ (pc as usize >> 16)
         ^ (fpscr_key as usize >> 15)
+        ^ (fpscr_key as usize & 3) << 14
         ^ (timing.elapsed() as usize) << 8)
         & SLOT_MASK
 }

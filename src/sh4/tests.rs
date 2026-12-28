@@ -1140,23 +1140,36 @@ fn blocks_continue_in_the_mode_a_status_load_selects() {
 
 #[test]
 fn a_branch_continues_in_the_mode_its_slot_selects() {
-    // ADD #1,R2; ADD #1,R2; BSR or BRA +4 with LDS R1,FPSCR in the slot; NOP;
-    // NOP; then, perhaps after another BRA and NOP: FMUL FR2,FR3;
+    // ADD #1,R2; ADD #1,R2; a branch there with LDS R1,FPSCR in the slot; NOP;
+    // NOP; there: perhaps after another BRA and NOP: FMUL FR2,FR3;
     // LDS R4,FPSCR; FADD FR3,FR4; STS PR,R5; BRA back; NOP
     let body = [0xf322, 0x446a, 0xf430, 0x052a];
-    for (branch, trampoline) in [
-        (0xb002, false),
-        (0xa002, false),
-        (0xb002, true),
-        (0xa002, true),
-    ] {
-        let mut words = vec![0x7201, 0x7201, branch, 0x416a, 9, 9];
+    // BSR, BRA, JSR @R6, JMP @R6, RTS, BSRF R6, BRAF R6; and JSR and JMP with
+    // LDS R6,FPSCR.
+    let there = CODE + 12;
+    let branches = [
+        (0xb002, 0x416a, 0),
+        (0xa002, 0x416a, 0),
+        (0x460b, 0x416a, there),
+        (0x462b, 0x416a, there),
+        (0x000b, 0x416a, 0),
+        (0x0603, 0x416a, 4),
+        (0x0623, 0x416a, 4),
+        (0x460b, 0x466a, there),
+        (0x462b, 0x466a, there),
+    ];
+    for ((branch, slot, register), trampoline) in branches
+        .into_iter()
+        .flat_map(|branch| [(branch, false), (branch, true)])
+    {
+        let mut words = vec![0x7201, 0x7201, branch, slot, 9, 9];
         if trampoline {
             words.extend([0xa002, 9, 9, 9]);
         }
         words.extend(body);
         words.extend([0xa000 | (0xffe - words.len() as u16), 9]);
         let (mut cpu, board) = program_at(CODE, &words);
+        (cpu.r[6], cpu.pr) = (register, there);
         (cpu.fr[2], cpu.fr[3], cpu.fr[4]) = (0x3f80_0001, 0x3f80_0001, 0x3f80_0000);
         for (first, second) in [(0, 1), (1 << 19, 0), (1 << 21, 0x4_0001)] {
             (cpu.r[1], cpu.r[4]) = (first, second);
@@ -1172,6 +1185,24 @@ fn a_branch_continues_in_the_mode_its_slot_selects() {
             assert!(cycles.unwrap() >= 400);
         }
     }
+}
+
+#[test]
+#[cfg(not(feature = "profile"))]
+fn a_routine_called_in_two_rounding_modes_is_decoded_once_for_each() {
+    // LDS R1,FPSCR; BSR routine; NOP; LDS R4,FPSCR; BSR routine; NOP; BRA
+    // back; NOP; routine: FMUL FR2,FR3; RTS; NOP
+    let words = [
+        0x416a, 0xb005, 9, 0x446a, 0xb002, 9, 0xaff8, 9, 0xf322, 0x000b, 9,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    (cpu.r[1], cpu.r[4]) = (0, 1);
+    let mut blocks = BlockCache::default();
+    // A block that is interrupted by a deadline is resumed, not decoded.
+    blocks.run(&mut cpu, &mut board, 2_000).unwrap();
+    let decoded = blocks.boundary_rows();
+    blocks.run(&mut cpu, &mut board, 2_000).unwrap();
+    assert_eq!(blocks.boundary_rows(), decoded);
 }
 
 #[test]
