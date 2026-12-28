@@ -1,5 +1,9 @@
 //! TA stream assembly and immutable material/geometry records. List identity
 //! belongs to the first global parameter, not to each subsequent packet.
+//!
+//! What arrives is only kept, and followed far enough to know when a list
+//! ends. Whoever draws it makes the geometry, on another thread. Flycast
+//! 6c97987, core/hw/pvr/ta.cpp and ta_ctx.cpp, divides the work there too.
 use super::{Pvr, narrow, word};
 use std::collections::BTreeMap;
 
@@ -99,16 +103,37 @@ pub(super) struct Pass {
     pub autosort: bool,
     pub keep_z: bool,
     pub shared: bool,
+    /// What has arrived since `triangles` were made. It counts in `bytes`.
+    raw: Vec<[u8; 32]>,
+    /// The parser as it was before that, once it has gone on to something else.
+    parser: Option<Box<Parser>>,
+    /// The stream was still open when the render started, so the TA wants the
+    /// parser back.
+    lent: bool,
 }
 #[derive(Clone, Default)]
 pub(super) struct Ta {
     contexts: BTreeMap<u32, Pass>,
     current: Option<u32>,
     pass: usize,
+    /// As it was before what the current pass has yet to parse.
     parser: Parser,
+    /// Where the stream is by now.
+    tracker: Tracker,
+    /// The parser went along with a render, and nothing has reset it since.
+    lending: bool,
+}
+/// As much of a parser as decides how long packets are and when lists end.
+#[derive(Clone, Copy, Default)]
+struct Tracker {
+    list: Option<u32>,
+    /// Vertices take 64 bytes.
+    wide: bool,
+    /// The next 32 bytes complete a packet.
+    half: bool,
 }
 #[derive(Clone, Default)]
-struct Parser {
+pub(super) struct Parser {
     partial: Vec<u8>,
     list: Option<u32>,
     header: Option<Material>,
@@ -118,17 +143,105 @@ struct Parser {
     continues_strip: bool,
     clip: [u32; 4],
 }
+/// The interrupt for the end of a list.
+fn end_of(list: u32) -> u32 {
+    match list {
+        n @ 0..=3 => 1 << (7 + n),
+        4 => 1 << 21,
+        _ => 0,
+    }
+}
+impl Tracker {
+    fn of(parser: &Parser) -> Self {
+        let mut tracker = Self {
+            list: parser.list,
+            wide: parser.needs_more(7 << 29),
+            half: false,
+        };
+        if let Some(&pcw) = parser.partial.first_chunk()
+            && parser.partial.len() >= 32
+        {
+            tracker.follow(u32::from_le_bytes(pcw));
+        }
+        tracker
+    }
+
+    /// Go past 32 bytes that start with `pcw`. Returns interrupts.
+    #[inline]
+    fn follow(&mut self, pcw: u32) -> u32 {
+        if std::mem::take(&mut self.half) {
+            return 0;
+        }
+        let id = pcw >> 24 & 7;
+        match pcw >> 29 {
+            0 => {
+                self.wide = false;
+                return end_of(self.list.take().unwrap_or(id));
+            }
+            kind @ (4 | 5) => {
+                let list = *self.list.get_or_insert(id);
+                self.half = kind == 4 && is_wide_header(list, pcw);
+                self.wide = list <= 4 && has_wide_vertices(list, pcw);
+            }
+            7 => self.half = self.wide,
+            _ => (),
+        }
+        0
+    }
+}
+fn is_wide_header(list: u32, pcw: u32) -> bool {
+    list & 1 == 0 && pcw & 0x30 == 0x20 && (pcw & 64 != 0 || pcw & 12 == 12)
+}
+fn has_wide_vertices(list: u32, pcw: u32) -> bool {
+    list & 1 != 0 || pcw >> 29 == 5 || (pcw & 8 != 0 && (pcw & 64 != 0 || pcw & 48 == 16))
+}
+impl Pass {
+    /// Make the triangles of everything that has arrived, if this has the
+    /// parser for it. Returns that afterwards.
+    pub fn parse(&mut self) -> Returned {
+        let mut parser = self.parser.take()?;
+        self.parse_with(&mut parser);
+        Some(parser)
+    }
+
+    fn parse_with(&mut self, parser: &mut Parser) {
+        let raw = std::mem::take(&mut self.raw);
+        // It counts them again.
+        self.bytes -= 32 * raw.len();
+        parser.feed(raw.as_flattened(), self);
+        self.raw = raw;
+        self.raw.clear();
+    }
+
+    /// Start over, with the same memory.
+    fn restart(&mut self) {
+        let mut old = std::mem::take(self);
+        old.triangles.clear();
+        old.raw.clear();
+        (self.triangles, self.raw) = (old.triangles, old.raw);
+    }
+
+    pub fn into_buffers(self) -> Buffers {
+        (self.triangles, self.raw)
+    }
+}
+/// The parser as a pass leaves it.
+pub(super) type Returned = Option<Box<Parser>>;
+/// What a pass is made of, for the next one.
+pub(super) type Buffers = (Vec<Triangle>, Vec<[u8; 32]>);
 impl Ta {
     pub fn reset_parser(&mut self) {
-        self.parser.partial.clear();
-        self.parser.list = None;
-        self.parser.header = None;
-        self.parser.face = [Attr::default(); 2];
-        self.parser.strip.clear();
-        self.parser.odd = false;
-        self.parser.continues_strip = false;
-        self.parser.clip = [0, 0, 39, 14];
+        let parser = std::mem::replace(&mut self.parser, Parser::reset());
+        self.tracker = Tracker::default();
+        self.lending = false;
+        if let Some(pass) = self.current.and_then(|k| self.contexts.get_mut(&k))
+            && !pass.raw.is_empty()
+            && pass.parser.is_none()
+        {
+            pass.parser = Some(Box::new(parser));
+        }
     }
+
     /// Whether a 32-byte burst could end a list and so raise an interrupt.
     /// May claim so for the second half of a vertex, never the reverse.
     pub fn may_end_list(&self, burst: &[u8]) -> bool {
@@ -140,45 +253,94 @@ impl Ta {
             return 0;
         };
         if ctx.rewound && !bytes.is_empty() {
-            let mut triangles = std::mem::take(&mut ctx.triangles);
-            triangles.clear();
-            *ctx = Pass {
-                triangles,
-                ..Pass::default()
-            };
+            ctx.restart();
         }
+        // The parser has been reset since.
+        ctx.parse();
         let mut irq = 0;
-        let parser = &mut self.parser;
+        let mut rest = bytes;
+        if self.parser.partial.len().is_multiple_of(32) {
+            while let Some((burst, after)) = rest.split_first_chunk::<32>()
+                && ctx.bytes + 32 <= MOST_BYTES
+            {
+                irq |= self.tracker.follow(word(burst, 0));
+                ctx.raw.push(*burst);
+                ctx.bytes += 32;
+                rest = after;
+            }
+        }
+        if !rest.is_empty() {
+            ctx.parse_with(&mut self.parser);
+            irq |= self.parser.feed(rest, ctx);
+            self.tracker = Tracker::of(&self.parser);
+        }
+        irq
+    }
+
+    /// Take the parser back from a pass that was drawn.
+    pub fn return_parser(&mut self, pass: &Pass, parser: Returned) {
+        if let Some(parser) = parser
+            && pass.lent
+            && std::mem::take(&mut self.lending)
+        {
+            self.parser = *parser;
+        }
+    }
+
+    /// Whether every triangle has been made.
+    fn is_parsed(&self) -> bool {
+        self.contexts.values().all(|pass| pass.raw.is_empty())
+    }
+
+    fn parse(&mut self) {
+        for (key, pass) in &mut self.contexts {
+            if pass.parse().is_none() && Some(*key) == self.current {
+                pass.parse_with(&mut self.parser);
+            }
+        }
+    }
+}
+const MOST_BYTES: usize = 8 << 20;
+impl Parser {
+    fn reset() -> Self {
+        Self {
+            clip: [0, 0, 39, 14],
+            ..Self::default()
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], ctx: &mut Pass) -> u32 {
+        let mut irq = 0;
         let mut rest = bytes;
         // Fast path for 32-byte-aligned SQ bursts and CH2 DMA transfers.
-        while rest.len() >= 32 && ctx.bytes + 32 <= (8 << 20) {
-            if parser.partial.is_empty() {
+        while rest.len() >= 32 && ctx.bytes + 32 <= MOST_BYTES {
+            if self.partial.is_empty() {
                 let mut w = [0u32; 16];
                 let chunks = rest[..32].as_chunks::<4>().0;
                 for i in 0..8 {
                     w[i] = u32::from_le_bytes(chunks[i]);
                 }
                 ctx.bytes += 32;
-                if parser.needs_more(w[0]) {
-                    if rest.len() >= 64 && ctx.bytes + 32 <= (8 << 20) {
+                if self.needs_more(w[0]) {
+                    if rest.len() >= 64 && ctx.bytes + 32 <= MOST_BYTES {
                         let chunks2 = rest[32..64].as_chunks::<4>().0;
                         for i in 0..8 {
                             w[8 + i] = u32::from_le_bytes(chunks2[i]);
                         }
                         ctx.bytes += 32;
                         rest = &rest[64..];
-                        irq |= parser.packet(&w, ctx);
+                        irq |= self.packet(&w, ctx);
                     } else {
-                        parser.partial.extend_from_slice(&rest[..32]);
+                        self.partial.extend_from_slice(&rest[..32]);
                         rest = &rest[32..];
                     }
                 } else {
                     rest = &rest[32..];
-                    irq |= parser.packet(&w, ctx);
+                    irq |= self.packet(&w, ctx);
                 }
-            } else if parser.partial.len() == 32 {
+            } else if self.partial.len() == 32 {
                 let mut w = [0u32; 16];
-                let c1 = parser.partial.as_chunks::<4>().0;
+                let c1 = self.partial.as_chunks::<4>().0;
                 let c2 = rest[..32].as_chunks::<4>().0;
                 for i in 0..8 {
                     w[i] = u32::from_le_bytes(c1[i]);
@@ -186,47 +348,40 @@ impl Ta {
                 }
                 ctx.bytes += 32;
                 rest = &rest[32..];
-                parser.partial.clear();
-                irq |= parser.packet(&w, ctx);
+                self.partial.clear();
+                irq |= self.packet(&w, ctx);
             } else {
                 break;
             }
         }
         for &b in rest {
-            if ctx.bytes >= 8 << 20 {
+            if ctx.bytes >= MOST_BYTES {
                 break;
             }
-            parser.partial.push(b);
+            self.partial.push(b);
             ctx.bytes += 1;
-            if !matches!(parser.partial.len(), 32 | 64) {
+            if !matches!(self.partial.len(), 32 | 64) {
                 continue;
             }
             let mut w = [0; 16];
-            for (i, b) in parser.partial.as_chunks::<4>().0.iter().enumerate() {
+            for (i, b) in self.partial.as_chunks::<4>().0.iter().enumerate() {
                 w[i] = u32::from_le_bytes(*b);
             }
-            if parser.partial.len() == 32 && parser.needs_more(w[0]) {
+            if self.partial.len() == 32 && self.needs_more(w[0]) {
                 continue;
             }
-            parser.partial.clear();
-            irq |= parser.packet(&w, ctx);
+            self.partial.clear();
+            irq |= self.packet(&w, ctx);
         }
         irq
     }
-}
-impl Parser {
+
     fn needs_more(&self, pcw: u32) -> bool {
         match pcw >> 29 {
-            4 => {
-                self.list.unwrap_or((pcw >> 24) & 7) & 1 == 0
-                    && pcw & 0x30 == 0x20
-                    && (pcw & 64 != 0 || pcw & 12 == 12)
-            }
-            7 => self.header.is_some_and(|m| {
-                m.list & 1 != 0
-                    || m.pcw >> 29 == 5
-                    || (m.pcw & 8 != 0 && (m.pcw & 64 != 0 || m.pcw & 48 == 16))
-            }),
+            4 => is_wide_header(self.list.unwrap_or((pcw >> 24) & 7), pcw),
+            7 => self
+                .header
+                .is_some_and(|m| has_wide_vertices(m.list, m.pcw)),
             _ => false,
         }
     }
@@ -238,11 +393,7 @@ impl Parser {
                 self.header = None;
                 self.strip.clear();
                 self.continues_strip = false;
-                return match self.list.take().unwrap_or(id) {
-                    n @ 0..=3 => 1 << (7 + n),
-                    4 => 1 << 21,
-                    _ => 0,
-                };
+                return end_of(self.list.take().unwrap_or(id));
             }
             1 => self.clip = [w[4] & 63, w[5] & 31, w[6] & 63, w[7] & 31],
             4 | 5 => {
@@ -462,17 +613,13 @@ impl Pvr {
         // the previous stream until data arrives at the new cursor.
         let pass = self.ta.contexts.entry(base).or_default();
         if pass.rewound {
-            let mut triangles = std::mem::take(&mut pass.triangles);
-            triangles.clear();
-            *pass = Pass {
-                triangles,
-                ..Pass::default()
-            };
+            pass.restart();
         }
         if pass.triangles.capacity() == 0
-            && let Some(buf) = self.queue.take_triangle_buf()
+            && pass.raw.is_empty()
+            && let Some(buffers) = self.queue.take_buffers()
         {
-            pass.triangles = buf;
+            (pass.triangles, pass.raw) = buffers;
         }
         pass.rewound = pass.bytes != 0;
         let (region, size) = self.regions(vram);
@@ -518,6 +665,11 @@ impl Pvr {
             };
             let key = word(vram, opb as usize);
             if let Some(mut p) = self.ta.contexts.remove(&key) {
+                if self.ta.current == Some(key) && p.parser.is_none() && !p.raw.is_empty() {
+                    let parser = std::mem::replace(&mut self.ta.parser, Parser::reset());
+                    p.parser = Some(Box::new(parser));
+                    (p.lent, self.ta.lending) = (true, true);
+                }
                 p.autosort = if self.read(0x7c) & (1 << 21) != 0 {
                     flags & (1 << 29) == 0
                 } else {
@@ -615,5 +767,122 @@ impl Pvr {
                 v: [c, b, d],
             },
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::Field;
+
+    fn saved(ta: &Ta) -> Vec<u8> {
+        let mut bytes = vec![0; ta.size()];
+        let mut writer = retroflux_state::Writer::new(&mut bytes[..]);
+        ta.save(&mut writer).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    fn open() -> Ta {
+        let mut ta = Ta::default();
+        ta.reset_parser();
+        ta.current = Some(0);
+        ta.contexts.insert(0, Pass::default());
+        ta
+    }
+
+    /// Packets of every kind, in no sensible order.
+    fn stream(seed: u32) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut bytes = Vec::new();
+        for _ in 0..200 {
+            let kind = [0, 1, 4, 4, 5, 7, 7, 7, 7, 7, 7, 7][next() as usize % 12];
+            let pcw = kind << 29 | (next() >> 8 & 0x17ff_ffff);
+            bytes.extend(pcw.to_le_bytes());
+            for _ in 0..7 {
+                bytes.extend(((next() % 64) as f32).to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn it_makes_no_difference_when_a_stream_is_parsed() {
+        for seed in 1..200 {
+            let bytes = stream(seed);
+            let (mut early, mut late) = (open(), open());
+            for (i, burst) in bytes.chunks(32).enumerate() {
+                let expected = early.feed(burst);
+                early.parse();
+                assert_eq!(late.feed(burst), expected, "{seed} {i}");
+            }
+            assert!(early.contexts[&0].triangles.len() > 5);
+            assert_eq!(late.contexts[&0].triangles.len(), 0);
+            assert!(saved(&early) == saved(&late), "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_stream_can_be_cut_anywhere() {
+        for seed in 1..60 {
+            let bytes = stream(seed);
+            let (mut whole, mut parts) = (open(), open());
+            let expected = whole.feed(&bytes);
+            let mut irq = 0;
+            let mut rest = &bytes[..];
+            let mut size = seed as usize;
+            while !rest.is_empty() {
+                size = size * 5 % 97 + 1;
+                let (part, after) = rest.split_at((size * 4).min(rest.len()));
+                irq |= parts.feed(part);
+                rest = after;
+            }
+            assert_eq!(irq, expected);
+            assert!(saved(&whole) == saved(&parts), "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_drawn_pass_gives_its_parser_back() {
+        for seed in 1..60 {
+            let mut early = Pvr::default();
+            let mut vram = super::super::Vram::default();
+            early.write(0x144, 1 << 31, &mut vram);
+            let mut late = early.clone();
+            for p in [&mut early, &mut late] {
+                p.ta.feed(&stream(seed));
+            }
+            early.ta.parse();
+            assert!(!late.ta.is_parsed());
+            for p in [&mut early, &mut late] {
+                p.write(0x14, 1, &mut vram);
+                assert!(p.ta.contexts.is_empty());
+                p.finish_render();
+            }
+            assert!(saved(&early.ta) == saved(&late.ta), "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_reset_does_not_reach_what_came_before() {
+        for seed in 1..60 {
+            let (first, second) = (stream(seed), stream(seed + 1000));
+            let (mut early, mut late) = (open(), open());
+            for ta in [&mut early, &mut late] {
+                ta.feed(&first);
+            }
+            early.parse();
+            for ta in [&mut early, &mut late] {
+                ta.reset_parser();
+                ta.feed(&second);
+            }
+            assert!(saved(&early) == saved(&late), "{seed}");
+        }
     }
 }

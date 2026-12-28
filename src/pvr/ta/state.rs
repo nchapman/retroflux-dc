@@ -1,7 +1,8 @@
-use super::{Attr, BTreeMap, Material, Parser, Pass, Ta, Triangle, Vertex};
+use super::{Attr, BTreeMap, Material, Parser, Pass, Ta, Tracker, Triangle, Vertex};
 use crate::pvr::state::{load_vec, save_vec};
 use crate::snapshot::{Field, invalid, record};
 use retroflux_state::{Reader, Result, Writer};
+use std::borrow::Cow;
 
 fn valid_clip([x, y, u, v]: [u32; 4]) -> bool {
     x < 64 && y < 32 && u < 64 && v < 32
@@ -19,9 +20,47 @@ record!(Triangle {
     v,
     continues_strip
 });
-record!(Ta { contexts, current, pass, parser }
-    check |ta| ta.pass < (u32::MAX / 24) as usize && (ta.current.is_some() || (ta.contexts.is_empty() && ta.pass == 0))
-    => invalid("TA context"));
+
+/// States hold geometry, whether or not it has been made.
+impl Field for Ta {
+    fn size(&self) -> usize {
+        let ta = self.parsed();
+        ta.contexts.size() + ta.current.size() + ta.pass.size() + ta.parser.size()
+    }
+
+    fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        let ta = self.parsed();
+        ta.contexts.save(w)?;
+        ta.current.save(w)?;
+        ta.pass.save(w)?;
+        ta.parser.save(w)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        *self = Self::default();
+        self.contexts.load(r)?;
+        self.current.load(r)?;
+        self.pass.load(r)?;
+        self.parser.load(r)?;
+        self.tracker = Tracker::of(&self.parser);
+        let unused = self.contexts.is_empty() && self.pass == 0;
+        if self.pass >= (u32::MAX / 24) as usize || (self.current.is_none() && !unused) {
+            return Err(invalid("TA context"));
+        }
+        Ok(())
+    }
+}
+
+impl Ta {
+    fn parsed(&self) -> Cow<'_, Self> {
+        if self.is_parsed() {
+            return Cow::Borrowed(self);
+        }
+        let mut ta = self.clone();
+        ta.parse();
+        Cow::Owned(ta)
+    }
+}
 
 // Bound snapshot metadata to one context per 32-byte block of VRAM.
 const MAX_CONTEXTS: usize = (8 << 20) / 32;
@@ -80,6 +119,9 @@ impl Field for Pass {
             keep_z,
             shared,
             triangles,
+            raw: _, // Parsed by then.
+            parser: _,
+            lent: _,
         } = self;
         bytes.save(w)?;
         rewound.save(w)?;

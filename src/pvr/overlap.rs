@@ -4,7 +4,7 @@ use super::{
     Pvr, Scanout, Surface, Vram,
     framebuffer::PackedCommit,
     gpu::Gpu,
-    ta::{Pass, Triangle},
+    ta::{Buffers, Pass, Returned},
     vram::Mirror,
 };
 use crate::timeline::{Span, span};
@@ -20,7 +20,7 @@ struct Output {
     queued: Option<Scanout>,
     mirror: Mirror,
     regs_buf: Box<[u32]>,
-    passes: Vec<Pass>,
+    passes: Vec<(Pass, Returned)>,
     #[cfg(feature = "profile")]
     work: crate::profile::Work,
 }
@@ -54,7 +54,7 @@ pub(super) struct Queue {
     regs_buf: Option<Box<[u32]>>,
     packed_buf: Option<Vec<[u8; 4]>>,
     packed_commit: Option<PackedCommit>,
-    triangle_bufs: Vec<Vec<Triangle>>,
+    buffers: Vec<Buffers>,
 }
 
 impl Drop for Queue {
@@ -119,14 +119,15 @@ impl Queue {
         }
     }
 
-    pub(super) fn take_triangle_buf(&mut self) -> Option<Vec<Triangle>> {
-        self.triangle_bufs.pop()
+    pub(super) fn take_buffers(&mut self) -> Option<Buffers> {
+        self.buffers.pop()
     }
 
-    pub(super) fn recycle_triangle_buf(&mut self, mut buf: Vec<Triangle>) {
-        if buf.capacity() > 0 && self.triangle_bufs.len() < 4 {
-            buf.clear();
-            self.triangle_bufs.push(buf);
+    fn recycle_buffers(&mut self, (mut triangles, mut raw): Buffers) {
+        if raw.capacity() > 0 && self.buffers.len() < 4 {
+            triangles.clear();
+            raw.clear();
+            self.buffers.push((triangles, raw));
         }
     }
 }
@@ -273,6 +274,8 @@ impl Pvr {
         let packed_buf = self.queue.packed_buf.take().unwrap_or_default();
         let rendering = self.queue.gpu().start(move |seat| {
             let _span = span(Span::Render);
+            let mut passes = passes;
+            let parsers: Vec<_> = passes.iter_mut().map(Pass::parse).collect();
             // No display write address: leave the picture queued for the
             // stepping thread to swap against its original display state.
             let mut renderer = Pvr {
@@ -293,7 +296,7 @@ impl Pvr {
                 queued: renderer.display.queued,
                 mirror,
                 regs_buf: renderer.regs,
-                passes,
+                passes: passes.into_iter().zip(parsers).collect(),
                 #[cfg(feature = "profile")]
                 work: crate::profile::take_work(),
             }
@@ -321,8 +324,9 @@ impl Pvr {
             self.queue.mirror = Some(output.mirror);
             self.queue.regs_buf = Some(output.regs_buf);
             self.queue.recycle_packed_buf(output.packed_buf);
-            for pass in output.passes {
-                self.queue.recycle_triangle_buf(pass.triangles);
+            for (pass, parser) in output.passes {
+                self.ta.return_parser(&pass, parser);
+                self.queue.recycle_buffers(pass.into_buffers());
             }
             if !output.surface.is_texture() {
                 self.display.queued = output.queued;
@@ -336,7 +340,7 @@ impl Pvr {
 
 #[cfg(test)]
 mod tests {
-    use super::super::gpu::NUDGE;
+    use super::super::{gpu::NUDGE, ta::Triangle};
     use super::*;
     use crate::snapshot::Field;
     use retroflux_state::{Reader, Writer};

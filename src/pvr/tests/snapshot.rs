@@ -67,10 +67,13 @@ fn list_rewind_retains_old_packets_only_until_the_next_submission() {
     );
     p.write(0x144, 1 << 31, &mut v);
     let mut q = restore(&p);
-    assert_eq!(p.take_passes(&v)[0].triangles.len(), 2);
+    let mut pass = p.take_passes(&v).remove(0);
+    pass.parse();
+    assert_eq!(pass.triangles.len(), 2);
     // The first write replaces the old stream instead of appending to it.
     send(&mut q, &mut v, [0; 8]);
-    let pass = q.take_passes(&v).pop().unwrap();
+    let mut pass = q.take_passes(&v).pop().unwrap();
+    pass.parse();
     assert_eq!(pass.bytes, 32);
     assert!(pass.triangles.is_empty());
 }
