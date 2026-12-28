@@ -4,6 +4,7 @@
 //! Flycast 6c97987 (flyinghead and contributors, GPL v2). Anything left out
 //! here is interpreted.
 use super::*;
+use crate::sh4::division::{self, Pair};
 use crate::sh4::timing::{self, Handler, Timing};
 use retroflux_cpu::{Word, decoder};
 use retroflux_recompiler::{
@@ -12,6 +13,9 @@ use retroflux_recompiler::{
 
 /// No block goes on after so many cycles. Flycast's end at half a slice too.
 const LONGEST: u32 = 224;
+
+/// Fewer steps of a division than this are quicker one by one.
+const DIVISION: u32 = 8;
 
 pub(super) struct Recorder<'a> {
     pub board: &'a mut Board,
@@ -33,6 +37,49 @@ impl Recorder<'_> {
         }
         self.timing.charge(op)
     }
+
+    /// The registers and the number of steps, if a division goes on at `pc`.
+    fn division(&self, builder: &Builder, pc: u32) -> Option<(Pair, u32)> {
+        let Source::Ram(first) = self.source(pc) else {
+            return None;
+        };
+        if !division::is_rotate(self.board.code_word(pc)) {
+            return None;
+        }
+        let decode = |step: u32| {
+            let at = pc.wrapping_add(4 * step);
+            let words = [at, at.wrapping_add(2)].map(|at| self.board.code_word(at));
+            Pair::decode(words)
+        };
+        let pair = decode(0);
+        let goes_on = |&step: &u32| pair.is_some() && decode(step) == pair;
+        let steps = (0..32).take_while(goes_on).count() as u32;
+        // The block depends on where it ends too, even if it stops before that.
+        let looked = 4 * (steps + 1).min(32);
+        builder.source(first, (first + looked).min(RAM_SIZE));
+        // All of it has to be in one piece of memory.
+        let last = 4 * steps.max(1) - 2;
+        let whole = self.source(pc.wrapping_add(last)) == Source::Ram(first + last);
+        pair.filter(|_| steps >= DIVISION && whole)
+            .map(|pair| (pair, steps))
+    }
+
+    fn divide(&mut self, builder: &Builder, here: &Here<'_>, pair: Pair, steps: u32) -> u32 {
+        let Pair { low, high, divisor } = pair;
+        let arg = steps << 12 | (low << 8 | high << 4 | divisor) as u32;
+        let changes = [R + low, R + high, SR, T];
+        let reads = [R + low, R + high, SR, T, R + divisor];
+        builder.call_with(DIVIDE, imm(arg), here.clock, &reads, &changes);
+        if self.counting == Counting::AsTime {
+            return 2 * steps;
+        }
+        let first = self.charge(here.pc, self.board.code_word(here.pc));
+        let rest = (1..2 * steps).map(|i| {
+            let op = self.board.code_word(here.pc.wrapping_add(2 * i));
+            self.timing.charge(op)
+        });
+        first + rest.sum::<u32>()
+    }
 }
 
 impl Guest for Recorder<'_> {
@@ -44,6 +91,20 @@ impl Guest for Recorder<'_> {
     }
 
     fn translate<'b>(&mut self, builder: &'b Builder, here: &Here<'b>) -> Step<'b> {
+        let division = if here.in_slot {
+            None
+        } else {
+            self.division(builder, here.pc)
+        };
+        if let Some((pair, steps)) = division {
+            let cost = self.divide(builder, here, pair, steps);
+            let long = here.clock + cost >= LONGEST;
+            return Step {
+                size: 4 * steps,
+                cost,
+                flow: if long { Flow::End } else { Flow::Next },
+            };
+        }
         let op = self.board.code_word(here.pc);
         let cost = match self.counting {
             Counting::None => self.charge(here.pc, op),

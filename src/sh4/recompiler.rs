@@ -14,6 +14,7 @@
 //! the state of the machine, so a loaded state goes on as when it was saved.
 pub(crate) use follow::FOLLOWS;
 
+use super::division::Division;
 use super::{Bus, Cpu, Fault, Registers, SR_MASK, Timing};
 use crate::board::{Board, Horizon};
 use follow::Follower;
@@ -117,6 +118,8 @@ const FLUSH: u32 = 0;
 /// With an instruction in the low half, and above that whether banks are
 /// swapped.
 const COMPUTE: u32 = 1 << 17;
+/// Steps of a division. The argument has their number above the registers.
+const DIVIDE: u32 = 1 << 18;
 
 /// How a checker can tell how far generated code got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +180,21 @@ impl Session<'_> {
         if timed || self.fault.is_some() {
             self.stop(clock);
         }
+    }
+
+    fn divide(&mut self, arg: u32) {
+        let [divisor, high, low] = [0, 4, 8].map(|at| (arg >> at & 15) as usize);
+        let regs = &mut self.cpu.regs;
+        let end = Division {
+            low: regs.r[low],
+            high: regs.r[high],
+            q: regs.sr & Q_BIT != 0,
+            t: regs.t != 0,
+        }
+        .run(regs.r[divisor], regs.sr & M_BIT != 0, arg >> 12);
+        (regs.r[low], regs.r[high]) = (end.low, end.high);
+        regs.sr = regs.sr & !Q_BIT | if end.q { Q_BIT } else { 0 };
+        regs.t = u32::from(end.t);
     }
 
     // The interpreter expects the bank in front to be where it belongs.
@@ -244,6 +262,10 @@ impl Machine for Session<'_> {
     }
 
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
+        if id == DIVIDE {
+            self.divide(arg);
+            return 0;
+        }
         if id != FLUSH {
             self.compute(id as u16, id & 1 << 16 != 0);
             // T has a slot of its own, and only comparisons may change it.

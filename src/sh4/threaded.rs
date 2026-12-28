@@ -20,6 +20,7 @@ mod tests;
 
 use self::fused::alone;
 use super::control::Flow;
+use super::division::Division;
 use super::lap::is_long_load;
 use super::timing::{self, Handler as Class, Timing};
 use super::{BLOCKED, Bus, Cpu, Fault};
@@ -2025,75 +2026,6 @@ fn division_steps(ops: &[Op]) -> usize {
     pairs.iter().take(32).take_while(same).count()
 }
 
-/// The registers and flags that a division works on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Division {
-    /// Dividend bits still to come, above the quotient bits so far.
-    low: u32,
-    /// The partial remainder, whose sign is Q.
-    high: u32,
-    q: bool,
-    t: bool,
-}
-
-impl Division {
-    /// ROTCL, then DIV1.
-    #[inline(always)]
-    fn step(&mut self, divisor: u32, m: bool) {
-        let shifted = self.high << 1 | self.low >> 31;
-        self.low = self.low << 1 | u32::from(self.t);
-        let (result, crossed) = if self.q == m {
-            shifted.overflowing_sub(divisor)
-        } else {
-            shifted.overflowing_add(divisor)
-        };
-        self.q = (self.high >> 31 != 0) ^ crossed ^ m;
-        self.high = result;
-        self.t = self.q == m;
-    }
-
-    /// 2 to 32 steps at once, unless the remainder is out of the range that
-    /// a division keeps it in. `m` is the divisor's sign.
-    ///
-    /// Each step doubles the remainder, brings in a bit, and subtracts the
-    /// divisor if the signs agree or else adds it. So it takes the divisor
-    /// away an odd number of times in all, and leaves the one remainder in
-    /// range for which that is so.
-    #[inline(always)]
-    fn steps(self, divisor: u32, m: bool, count: u32) -> Option<Self> {
-        let size = if m {
-            (1 << 32) - i64::from(divisor)
-        } else {
-            i64::from(divisor)
-        };
-        let remainder = i64::from(self.high) - (i64::from(self.q) << 32);
-        // The dividend has to fit 64 bits too.
-        if size == 0
-            || !(-size..size).contains(&remainder)
-            || i64::from(remainder as i32) != remainder
-        {
-            return None;
-        }
-        let dividend = remainder << count | i64::from(self.low) >> (32 - count);
-        let floor = dividend.div_euclid(size);
-        let odd = floor & 1 != 0;
-        let remainder = dividend.rem_euclid(size) - if odd { 0 } else { size };
-        let q = remainder < 0;
-        let t = q == m;
-        // How often the divisor was subtracted, less how often it was added.
-        let net = if m { -(floor | 1) } else { floor | 1 };
-        // Each step's choice is the quotient bit of the one before.
-        let choices = (net + (1 << count) - 1) >> 1;
-        let bits = (choices as u64 & ((1 << (count - 1)) - 1)) | u64::from(self.t) << (count - 1);
-        Some(Self {
-            low: ((u64::from(self.low) << count) | bits) as u32,
-            high: remainder as u32,
-            q,
-            t,
-        })
-    }
-}
-
 /// A run of `division_steps`, with their number in the immediate.
 fn op_divide(
     cpu: &mut Cpu,
@@ -2108,19 +2040,13 @@ fn op_divide(
     let divisor = cpu.r[unpack_rm(step)];
     let count = unpack_imm(d);
     let m = cpu.sr & 0x200 != 0;
-    let mut state = Division {
+    let state = Division {
         low: cpu.r[low],
         high: cpu.r[high],
         q: cpu.sr & 0x100 != 0,
         t: cpu.sr & 1 != 0,
-    };
-    if let Some(end) = state.steps(divisor, m, count) {
-        state = end;
-    } else {
-        for _ in 0..count {
-            state.step(divisor, m);
-        }
     }
+    .run(divisor, m, count);
     cpu.r[low] = state.low;
     cpu.r[high] = state.high;
     cpu.sr = (cpu.sr & !0x101) | u32::from(state.q) << 8 | u32::from(state.t);

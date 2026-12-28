@@ -5,6 +5,7 @@ mod alu;
 mod control;
 #[cfg(test)]
 mod differential;
+mod division;
 mod fpu;
 mod lap;
 mod recompiler;

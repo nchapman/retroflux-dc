@@ -19,6 +19,8 @@ struct Subjected {
     fault: Option<Fault>,
     /// How many bursts generated code kept.
     received: usize,
+    /// How many divisions it did in one go.
+    divided: usize,
 }
 
 impl Subjected {
@@ -73,6 +75,7 @@ impl Subjected {
         board.write32(0xa05f_8144, 1 << 31).unwrap();
         Self {
             received: 0,
+            divided: 0,
             cpu,
             board,
             fault: None,
@@ -122,6 +125,7 @@ impl Machine for Subjected {
     }
 
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
+        self.divided += usize::from(id == DIVIDE);
         self.session(Some(clock), |s, c| s.call(c.unwrap(), id, arg))
     }
 
@@ -294,6 +298,15 @@ fn overwrite(random: &mut Random, at: u32) -> [u16; 5] {
     ]
 }
 
+/// Some steps of a division, usually with three different registers.
+fn division(random: &mut Random) -> Vec<u16> {
+    let [low, high, divisor] = [(); 3].map(|()| random.below(8) as u16);
+    let start = [0x0019, 0x2007 | high << 8 | divisor << 4, 9][random.below(3) as usize];
+    let steps = [32, 16, 1 + random.below(40)][random.below(3) as usize];
+    let step = [0x4024 | low << 8, 0x3004 | high << 8 | divisor << 4];
+    [vec![start], step.repeat(steps as usize)].concat()
+}
+
 fn program(random: &mut Random, encodings: &[Vec<u16>]) -> Vec<u16> {
     let mut words = Vec::new();
     let length = 4 + random.below(60) as usize;
@@ -312,6 +325,10 @@ fn program(random: &mut Random, encodings: &[Vec<u16>]) -> Vec<u16> {
         }
         if random.below(16) == 0 {
             words.extend(jump(random));
+            continue;
+        }
+        if random.below(24) == 0 {
+            words.extend(division(random));
             continue;
         }
         if random.below(24) == 0 {
@@ -395,6 +412,90 @@ fn random_programs_leave_what_the_interpreter_does() {
         .filter(|name| !names.contains(name))
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn a_division_is_done_at_once() {
+    let Some(mut compiler) = retroflux_recompiler::Compiler::new(layout()) else {
+        return;
+    };
+    compiler.set_patience(retroflux_recompiler::Patience::NONE);
+    // DIV0U; 32 times ROTCL R1 and DIV1 R0,R2; ROTCL R1; BRA to itself; NOP.
+    let words = [&[0x0019][..], &[0x4124, 0x3204].repeat(32), &[0x4124]].concat();
+    let mut subject = Subjected::new(&words, &mut Random::new(0), 0x4_0001);
+    (subject.cpu.r[0], subject.cpu.r[1], subject.cpu.r[2]) = (7, 1_000_003, 0);
+    let mut at = At {
+        pc: CODE,
+        context: subject.cpu.regs.unpack(),
+    };
+    let mut now = 0;
+    while now < 80 {
+        let left = compiler.run(&mut subject, at, now, 80, |subject, builder| {
+            subject.record(at, builder);
+        });
+        (at.pc, at.context, now) = (left.pc, left.context, left.now);
+    }
+    assert_eq!(subject.cpu.r[1], 1_000_003 / 7);
+    assert_eq!(subject.divided, 1);
+}
+
+/// Where the CPU gets to with code from before a division goes on for longer,
+/// and with code from after.
+fn before_and_after(adds: usize, pairs: usize) -> Option<[(u64, Vec<u32>); 2]> {
+    const PAIR: [u16; 2] = [0x4124, 0x3204];
+    let back = |len: usize| 0xa000 | (0xffe - len as u16) & 0xfff;
+    // ADD #1,R3 often; a division, whose next step is cut off by NOPs; BRA
+    // to the start; NOP.
+    let mut words = vec![0x7301; adds];
+    words.extend(PAIR.repeat(pairs));
+    words.extend([PAIR[0], 9]);
+    words.extend([back(words.len()), 9]);
+    let mut cpu = Cpu::default();
+    cpu.set_sr(0x4000_0000);
+    (cpu.pc, cpu.r[0]) = (CODE, 7);
+    let mut board = Board::default();
+    board.status(cpu.sr);
+    for (i, &word) in words.iter().enumerate() {
+        board.write16(CODE + 2 * i as u32, word).unwrap();
+    }
+    board.refresh_direct_ram();
+    let run = |recompiler: &mut Recompiler, cpu: &mut Cpu, board: &mut Board| {
+        let mut horizon = Horizon {
+            next: u64::MAX,
+            quiet: 0,
+            slice: 448,
+        };
+        let mut now = 0;
+        while now < 50_000 {
+            let result;
+            (now, result) = recompiler.run(cpu, board, &mut horizon, now, 50_000);
+            result.unwrap();
+        }
+        assert!(recompiler.stats().blocks > 0);
+        (now, cpu.r.to_vec())
+    };
+    let mut old = Recompiler::new()?;
+    run(&mut old, &mut cpu, &mut board);
+    board
+        .write16(CODE + 2 * (adds + 2 * pairs + 1) as u32, PAIR[1])
+        .unwrap();
+    let (mut again, mut copy) = (cpu.clone(), board.clone());
+    copy.forget_code();
+    copy.refresh_direct_ram();
+    let new = run(&mut Recompiler::new()?, &mut again, &mut copy);
+    Some([run(&mut old, &mut cpu, &mut board), new])
+}
+
+#[test]
+fn a_division_that_goes_on_for_longer_replaces_its_block() {
+    for adds in [0, 48, 57, 60, 63] {
+        for pairs in [0, 1, 7, 8, 20, 31] {
+            let Some([old, new]) = before_and_after(adds, pairs) else {
+                return;
+            };
+            assert_eq!(old, new, "{adds} other instructions, {pairs} steps");
+        }
+    }
 }
 
 #[test]
