@@ -44,6 +44,11 @@ type Point = [u32; 12];
 pub(super) struct Scene {
     pub vertices: Vec<Point>,
     pub materials: Vec<Shading>,
+    /// The first vertex of each.
+    pub starts: Vec<u32>,
+    /// The header whose triangles go on in the last step, with the last
+    /// material.
+    open: Option<Material>,
     pub volumes: Vec<[f32; 16]>,
     pub bins: Vec<u32>,
     pub steps: Vec<Step>,
@@ -54,8 +59,6 @@ pub(super) struct Scene {
     /// Every page of VRAM that they can touch.
     pub pages: Pages,
     order: Vec<(f32, u32)>,
-    /// Which triangles of a pass each list has.
-    lists: [Vec<u32>; 5],
     /// Triangles belong to the first pass of the render.
     first_pass: bool,
     /// Volumes shadow this pass's opaque triangles after all of those.
@@ -89,6 +92,7 @@ impl Scene {
     pub fn build(&mut self, view: View, background: &[Triangle], passes: &[Pass]) {
         self.vertices.clear();
         self.materials.clear();
+        self.starts.clear();
         self.volumes.clear();
         self.bins.clear();
         self.steps.clear();
@@ -124,8 +128,9 @@ impl Scene {
     }
 
     fn pass(&mut self, view: View, background: &[Triangle], pass: &Pass) {
-        let mut lists = std::mem::take(&mut self.lists);
-        let kinds = self.sort(view, background, pass, &mut lists);
+        self.open = None;
+        let kinds = self.kinds(view, background, pass);
+        let lists = [0, 1, 2, 3, 4].map(|list| pass.triangles.list(list));
         self.deferred = kinds.deferred;
         // Who looks for a volume from its own pixels.
         let looks = [
@@ -134,7 +139,7 @@ impl Scene {
         ];
         let bins = [0, 1].map(|n| {
             if looks[n] {
-                self.bin_volumes(view, &pass.triangles, &lists[[1, 3][n]])
+                self.bin_volumes(view, &pass.triangles, lists[[1, 3][n]])
             } else {
                 NO_BINS
             }
@@ -143,12 +148,12 @@ impl Scene {
             self.triangle(view, pass, bins, t);
         }
         for list in [0, 4] {
-            for &i in &lists[list] {
+            for &i in lists[list] {
                 self.triangle(view, pass, bins, &pass.triangles[i as usize]);
             }
         }
         if self.deferred {
-            self.cast_volumes(view, &pass.triangles, &lists[1]);
+            self.cast_volumes(view, &pass.triangles, lists[1]);
         }
         if pass.autosort {
             let mut order = std::mem::take(&mut self.order);
@@ -163,41 +168,28 @@ impl Scene {
             }
             self.order = order;
         } else {
-            for &i in &lists[2] {
+            for &i in lists[2] {
                 self.triangle(view, pass, bins, &pass.triangles[i as usize]);
             }
         }
-        self.lists = lists;
     }
 
-    /// Find what is in each list, all at once: a pass can be larger than the
-    /// CPU's caches.
-    fn sort(
-        &self,
-        view: View,
-        background: &[Triangle],
-        pass: &Pass,
-        lists: &mut [Vec<u32>; 5],
-    ) -> Kinds {
-        for list in lists.iter_mut() {
-            list.clear();
-        }
+    fn kinds(&self, view: View, background: &[Triangle], pass: &Pass) -> Kinds {
         let mut shadowed = [false; 2];
         let mut simple = view.casts;
         for t in background {
             shadowed[0] |= t.m.pcw & SHADOW != 0;
             simple &= self.can_defer(view, pass, &t.m);
         }
-        for (i, t) in (0..).zip(&pass.triangles) {
-            lists[t.m.list as usize].push(i);
-            if t.m.list & 1 == 0 {
-                shadowed[usize::from(t.m.list == 2)] |= t.m.pcw & SHADOW != 0;
+        for m in pass.triangles.headers() {
+            if m.list & 1 == 0 {
+                shadowed[usize::from(m.list == 2)] |= m.pcw & SHADOW != 0;
             }
-            simple = simple && self.can_defer(view, pass, &t.m);
+            simple = simple && self.can_defer(view, pass, m);
         }
         Kinds {
             shadowed,
-            deferred: simple && shadowed[0] && !lists[1].is_empty(),
+            deferred: simple && shadowed[0] && !pass.triangles.list(1).is_empty(),
         }
     }
 
@@ -205,6 +197,16 @@ impl Scene {
         if !drawn(&t.m, &t.v, view.cull) {
             return;
         }
+        // Most of them continue a strip.
+        if self.open.as_ref() == Some(&t.m)
+            && self.vertices.len() + 3 <= MAX_VERTICES
+            && let Some(Step::Draw(_, range)) = self.steps.last_mut()
+        {
+            range.end += 3;
+            self.add(t);
+            return;
+        }
+        self.open = None;
         let m = &t.m;
         let bins = if m.pcw & SHADOW == 0 || self.deferred && m.list != 2 {
             NO_BINS
@@ -256,6 +258,7 @@ impl Scene {
         ];
         if self.materials.last() != Some(&shading) {
             self.materials.push(shading);
+            self.starts.push(self.vertices.len() as u32);
             if m.pcw & TEXTURED != 0 {
                 for side in 0..1 + usize::from(state.two_volume) {
                     let texture = Texture::new(m.tsp[side], m.tcw[side], view.stride);
@@ -266,19 +269,28 @@ impl Scene {
                 }
             }
         }
-        let material = self.materials.len() as u32 - 1;
         let start = self.vertices.len() as u32;
-        // Flat shading takes the last vertex, whatever the winding.
-        let flat = (m.pcw & 2 == 0).then_some(&t.v[2]);
-        self.vertices
-            .extend(t.v.iter().map(|v| point(v, flat.unwrap_or(v), material)));
         let end = start + 3;
+        self.add(t);
+        if side == Side::Both && !state.feeds_itself() {
+            self.open = Some(*m);
+        }
         match self.steps.last_mut() {
             Some(Step::Draw(last, range)) if *last == state && !state.feeds_itself() => {
                 range.end = end;
             }
             _ => self.steps.push(Step::Draw(state, start..end)),
         }
+    }
+
+    /// Add the vertices of a triangle that has the last material.
+    #[inline]
+    fn add(&mut self, t: &Triangle) {
+        let material = self.materials.len() as u32 - 1;
+        // Flat shading takes the last vertex, whatever the winding.
+        let shade = |i| &t.v[if t.m.pcw & 2 == 0 { 2 } else { i }];
+        self.vertices
+            .extend_from_slice(&[0, 1, 2].map(|i| point(&t.v[i], shade(i), material)));
     }
 
     /// The factors and buffers to blend with, as in the TSP word.
@@ -314,6 +326,7 @@ impl Scene {
 
     /// Have the volumes of the opaque list shadow what has been drawn.
     fn cast_volumes(&mut self, view: View, triangles: &[Triangle], list: &[u32]) {
+        self.open = None;
         // Where the open volume starts, and its steps.
         let mut start = self.vertices.len() as u32;
         let mut open = self.steps.len();

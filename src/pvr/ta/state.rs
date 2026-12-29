@@ -163,7 +163,10 @@ impl Field for Pass {
             return Err(invalid("TA pass bytes"));
         }
         // Each 32-byte vertex can emit one triangle; 64-byte sprites emit two.
-        load_vec(&mut self.triangles, 0..=self.bytes / 32, r)
+        let mut triangles = Vec::new();
+        load_vec(&mut triangles, 0..=self.bytes / 32, r)?;
+        self.triangles = triangles.into();
+        Ok(())
     }
 }
 

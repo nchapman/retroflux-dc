@@ -8,9 +8,11 @@
 use super::{Pvr, Words, narrow};
 use ahead::{Ahead, Helper, Raw};
 use std::collections::BTreeMap;
+use triangles::Triangles;
 
 mod ahead;
 mod state;
+mod triangles;
 
 type Packet = [u32; 16];
 /// Red, green, blue, alpha. The guest may give fractions, but only their bytes
@@ -93,7 +95,7 @@ impl Vertex {
         }
     }
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Material {
     pub pcw: u32,
     pub isp: u32,
@@ -113,7 +115,7 @@ pub(super) struct Triangle {
 pub(super) struct Pass {
     pub bytes: usize,
     rewound: bool,
-    pub triangles: Vec<Triangle>,
+    pub triangles: Triangles,
     pub autosort: bool,
     pub keep_z: bool,
     pub shared: bool,
@@ -254,7 +256,7 @@ impl Pass {
 /// The parser as a pass leaves it.
 pub(super) type Returned = Option<Box<Parser>>;
 /// What a pass is made of, for the next one.
-pub(super) type Buffers = (Vec<Triangle>, Vec<[u8; 32]>);
+pub(super) type Buffers = (Triangles, Vec<[u8; 32]>);
 impl Ta {
     pub fn reset_parser(&mut self) {
         let parser = std::mem::replace(&mut self.parser, Parser::reset());

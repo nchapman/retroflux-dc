@@ -124,6 +124,9 @@ pub struct Frame<'a> {
     pub vertices: &'a [u8],
     /// `Material` each.
     pub materials: &'a [u8],
+    /// The first vertex of each material. Those of a material come in one go,
+    /// but for any that a [`Step`] has to itself.
+    pub starts: &'a [u32],
     /// `Volume` each.
     pub volumes: &'a [u8],
     /// Which volumes reach which tile.

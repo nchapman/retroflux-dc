@@ -108,6 +108,7 @@ impl Drawer {
             tables: bytemuck::cast_slice(&tables),
             vertices: bytemuck::cast_slice(&scene.vertices),
             materials: bytemuck::cast_slice(&scene.materials),
+            starts: &scene.starts,
             volumes: bytemuck::cast_slice(&scene.volumes),
             bins: bytemuck::cast_slice(&scene.bins),
             items: &self.items,

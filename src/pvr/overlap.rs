@@ -417,7 +417,7 @@ mod tests {
             (v.x, v.y, v.z) = (x, y, 1.);
             v.attr[0].color = Color([0, if green { 255 } else { 0 }, 0, 255]);
         }
-        pass.triangles = vec![t];
+        pass.triangles = vec![t].into();
         pass
     }
 

@@ -600,7 +600,7 @@ fn every_byte_a_texture_reads_reaches_the_gpu() {
                 let t = textured_corner(size | filter, tcw, uv, step);
                 let mut draw = |triangles: Vec<ta::Triangle>| {
                     let mut pass = ta::Pass::default();
-                    pass.triangles = triangles;
+                    pass.triangles = triangles.into();
                     // A new mirror starts with nothing on the GPU.
                     p.clone().draw_now(&mut vram, &[pass]).pixels.into_vec()
                 };
@@ -635,7 +635,7 @@ fn paletted_texels_pick_their_entry_of_the_selected_palette() {
         let tcw = format << 27 | bank << 21 | 0x8000;
         let t = textured_corner(0, tcw, [1. / 16.; 2], [1. / 8.; 2]);
         let mut pass = ta::Pass::default();
-        pass.triangles = vec![t];
+        pass.triangles = vec![t].into();
         let picture = p.draw_now(&mut vram, &[pass]);
         let down = [0, picture.width].map(|at| picture.pixels[at] & 0xff_ffff);
         assert_eq!(down, entries);
@@ -670,7 +670,7 @@ fn filtered_argb8888_palette_colors_round_like_unpacked_bytes() {
         let step = [1. / 512., 1. / 2048.];
         let t = textured_corner(1 << 13, 6 << 27 | 0x8000, [1. / 16.; 2], step);
         let mut pass = ta::Pass::default();
-        pass.triangles = vec![t];
+        pass.triangles = vec![t].into();
         let picture = p.draw_now(&mut vram, &[pass]).pixels.into_vec();
         for (x, expected) in pixels {
             assert_eq!(picture[x] & 255, expected, "{entries:?} at {x}");
@@ -726,7 +726,7 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
             for change in 0..4u32 {
                 let pictures = [0, 1].map(|i| {
                     let mut pass = ta::Pass::default();
-                    pass.triangles = vec![t.clone()];
+                    pass.triangles = vec![t.clone()].into();
                     let p = &mut machines[i];
                     p.write(0x108, (case + change / 2) % 4, &mut memories[i]);
                     p.draw_now(&mut memories[i], &[pass]).pixels.into_vec()
@@ -799,7 +799,7 @@ fn opengl_es_decodes_what_vulkan_does() {
                             }
                         }
                         let mut pass = ta::Pass::default();
-                        pass.triangles = vec![t.clone()];
+                        pass.triangles = vec![t.clone()].into();
                         p.write(0x108, (case + change.min(1)) % 4, vram);
                         p.draw_now(vram, &[pass]).pixels.into_vec()
                     });
@@ -838,7 +838,8 @@ fn a_scene_of_very_many_textures_is_drawn() {
     // Eight by eight mipmaps, each decoded in four parts.
     pass.triangles = (0..1 << 14)
         .map(|n| textured_corner(1 << 13, 1 << 31 | 1 << 27 | (n * 16), [0.; 2], [0.01; 2]))
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     assert_eq!(p.draw_now(&mut vram, &[pass]).pixels[0], 0xffff_ffff);
 }
 
@@ -1312,14 +1313,14 @@ fn face(side: f32) -> ta::Triangle {
 
 fn draw(p: &mut Pvr, triangles: Vec<ta::Triangle>) -> Surface {
     let mut pass = ta::Pass::default();
-    pass.triangles = triangles;
+    pass.triangles = triangles.into();
     p.draw_now(&mut Vram::default(), &[pass])
 }
 
 /// Like `draw`, in a second pass, where opaque polygons do blend.
 fn draw_later(p: &mut Pvr, triangles: Vec<ta::Triangle>) -> Surface {
     let mut pass = ta::Pass::default();
-    pass.triangles = triangles;
+    pass.triangles = triangles.into();
     p.draw_now(&mut Vram::default(), &[ta::Pass::default(), pass])
 }
 
@@ -1388,7 +1389,7 @@ fn a_lost_gpu_is_replaced_without_changing_the_picture() {
         t.m.pcw = 8;
         t.m.tcw[0] = 1 << 27;
         let mut pass = ta::Pass::default();
-        pass.triangles = vec![t];
+        pass.triangles = vec![t].into();
         p.draw_now(&mut vram, &[pass]).pixels.into_vec()
     };
     let before = render(&mut p);
@@ -1658,12 +1659,12 @@ fn table_fog_thickens_with_distance() {
 fn opaque_polygons_replace_the_picture_in_the_first_pass_only() {
     let pass = |gray| {
         let mut pass = ta::Pass::default();
-        pass.triangles = vec![flat(0, 1 << 29 | 1 << 26 | 2 << 22, gray, 60.)];
+        pass.triangles = vec![flat(0, 1 << 29 | 1 << 26 | 2 << 22, gray, 60.)].into();
         pass
     };
     let mut p = sized([2, 2]);
     let mut first = pass(0.5);
-    first.triangles.extend(pass(0.25).triangles);
+    first.triangles.extend(pass(0.25).triangles.iter().cloned());
     let mut v = Vram::default();
     let s = p.draw_now(&mut v, &[first]);
     assert_eq!(s.pixels[0] & 255, 0x40);

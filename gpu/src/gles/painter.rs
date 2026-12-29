@@ -596,13 +596,11 @@ impl Painter {
             };
             let mut start = range.start;
             while start < range.end {
-                let which = vertices[start as usize][VERTEX / 4 - 1];
-                let count = vertices[start as usize..range.end as usize]
-                    .chunks(3)
-                    .take_while(|t| t[0][VERTEX / 4 - 1] == which)
-                    .count() as u32;
-                let end = (start + count * 3).min(range.end);
-                let next = self.choose(gl, *state, &materials[which as usize], stride)?;
+                let which = vertices[start as usize][VERTEX / 4 - 1] as usize;
+                let next = frame.starts.get(which + 1);
+                let end = next.map_or(range.end, |&next| next.min(range.end));
+                assert!(start < end, "the materials are out of order");
+                let next = self.choose(gl, *state, &materials[which], stride)?;
                 match actions.last_mut() {
                     Some(Action::Draw(last))
                         if last.range.end == start
@@ -1059,6 +1057,7 @@ mod tests {
             tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),
             vertices: nothing,
             materials: nothing,
+            starts: &[],
             volumes: nothing,
             bins: nothing,
             items: &[],
