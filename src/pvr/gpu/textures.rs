@@ -152,9 +152,31 @@ mod tests {
         assert_eq!(Texture::new(0o22, 0, 0), Texture::new(!0o55, 0, 0));
         let strided = |stride: usize| Texture::new(0o22, 3 << 25, stride);
         assert_ne!(strided(320), strided(640));
-        assert_eq!(strided(640).extent().1, 640 * 32 * 2 + 4);
         let twiddled = |stride: usize| Texture::new(0o22, 1 << 25, stride);
         assert_eq!(twiddled(320), twiddled(640));
+    }
+
+    /// Games keep textures right in front of the picture. One that seemed to
+    /// reach into it would have every render wait for the last.
+    #[test]
+    fn a_texture_ends_with_its_last_texel() {
+        let len = |tsp, tcw| Texture::new(tsp, tcw, 640).extent().1;
+        let (large, compressed, mipped) = (0o77, 1 << 30, 1 << 31);
+        for (format, bytes) in [(1, 2 << 20), (3, 2 << 20), (5, 1 << 19), (6, 1 << 20)] {
+            assert_eq!(len(large, format << 27), bytes, "format {format}");
+        }
+        // After 2 KiB of codebook, an index is for 4, 16 or 8 texels.
+        for (format, indices) in [(1, 1 << 18), (5, 1 << 16), (6, 1 << 17)] {
+            let tcw = format << 27 | compressed;
+            assert_eq!(len(large, tcw), 2048 + indices, "format {format}");
+        }
+        // The levels of 1, 2 and 4 to a side come after three unused texels.
+        assert_eq!(len(0, 1 << 27 | mipped), (3 + 1 + 4 + 16 + 64) * 2);
+        assert_eq!(len(0, 1 << 27 | mipped | compressed), 2048 + 6 + 16);
+        // The last row is no longer than the texture is wide.
+        let planar = 1 << 27 | 3 << 25;
+        assert_eq!(len(0o62, planar), (31 * 640 + 512) * 2);
+        assert_eq!(len(0o72, planar), (31 * 640 + 1024) * 2);
     }
 
     #[test]

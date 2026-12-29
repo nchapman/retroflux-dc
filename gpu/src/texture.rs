@@ -142,23 +142,32 @@ impl Texture {
         before + self.area()
     }
 
-    /// The bytes that decoding can read, as a start and a length that may run
-    /// past the end of memory. Mirrors `level` and `raw` in the shader.
+    /// The bytes that decoding reads, as a start and a length that may run past
+    /// the end of memory. Mirrors `level` and `raw` in the shader.
     #[must_use]
     pub fn extent(self) -> (usize, usize) {
-        let texels = if self.stride != 0 {
-            self.stride.max(self.width()) * (8 << (self.size & 7))
+        let before = self.start(0);
+        let last_row = self.size(0)[1] - 1;
+        let texels = if self.stride == 0 {
+            self.area()
         } else {
-            self.texels()
-        } as usize;
-        let len = if self.bit(30) {
-            // A codebook, then one index for at least four texels.
-            2048 + 1 + texels.div_ceil(4)
-        } else {
-            // At most two bytes each. YUV reads one more pair of texels.
-            texels * 2 + 4
+            last_row * self.stride + self.width()
         };
-        (self.base(), len)
+        let len = if self.compressed() {
+            let per_index = match self.format() {
+                5 => 16,
+                6 => 8,
+                _ => 4,
+            };
+            2048 + before / 4 + texels.div_ceil(per_index)
+        } else {
+            match self.format() {
+                5 => (before + texels).div_ceil(2),
+                6 => before + texels,
+                _ => (before + texels) * 2,
+            }
+        };
+        (self.base(), len as usize)
     }
 
     /// List what decodes all of it to texel `at` and on.
