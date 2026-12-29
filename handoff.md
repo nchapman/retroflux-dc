@@ -1,4 +1,4 @@
-# Dreamcast performance handoff
+# Dreamcast handoff
 
 ## Goal and constraints
 
@@ -32,7 +32,8 @@ What holds a frame up differs by game; `mise run bottlenecks` ranks them. In Dyn
 Known differences from Flycast in the diagnostic recordings:
 
 - Power Stone's map diamond is solid in Flycast and see-through here. The game composes it in the PVR's secondary accumulation buffer. Flycast's basic OpenGL renderer, the one used on macOS, ignores the bits that select it (`core/rend/gles/gldraw.cpp`). Its per-pixel renderers honor them (`core/rend/gl4/abuffer.cpp`), as this core does. Leave it.
-- Sampled audio of Power Stone, Virtua Tennis and Dynamite Cop mostly matches once shifted by up to four samples. Soulcalibur and Marvel vs. Capcom 2 drift further apart, and Soulcalibur's fight goes differently from about frame 2,100. The cause is not known yet.
+- Sampled audio of Power Stone, Virtua Tennis and Dynamite Cop mostly matches once shifted by up to four samples. Soulcalibur and Marvel vs. Capcom 2 drift further apart, for reasons not known yet.
+- Soulcalibur's fight goes differently from about frame 2,100. Its randomness follows timing, so it also differs between our own interpreter and recompiler.
 
 **Build the export and the profiled program together**, as `tools/build-pgo.sh` does. Built separately, the crate hash changes, LLVM silently ignores the whole profile, and the export loses 12% while driving.
 
@@ -41,6 +42,33 @@ Known differences from Flycast in the diagnostic recordings:
 Drawing is Vulkan, or OpenGL ES 3.1 where there is no Vulkan, on the device that a Retroflux host lends or on one of the core's own. See "Whose device" and "OpenGL ES" in `docs/pvr.md`. macOS has only Vulkan, and needs MoltenVK or a Vulkan loader for it, such as from `brew install molten-vk`. All driver calls are in the `gpu/` crate.
 
 Moving there from wgpu changed the time per frame by less than the noise. It also changed some pixels by one level out of 255 in Mars Matrix and Soulcalibur, from how the shaders are compiled, so older digests of those do not match. Run `mise run test:vulkan` and, on Linux, `mise run test:gles` after changing anything in `gpu/`.
+
+### On a handheld
+
+The goal is 60 fps in play on a board that has only OpenGL ES. Pictures per second at `56d1780`, one run each: 8 seconds in Retroflux with sound, and 600 frames in RetroArch without.
+
+| Game | Retroflux ours | Retroflux Flycast | RetroArch ours | RetroArch Flycast |
+| --- | ---: | ---: | ---: | ---: |
+| Mars Matrix | 59.9 | 59.6 | 60 | 60 |
+| Street Fighter Alpha 3 | 57.5 | 55.2 | 61 | 55 |
+| Gunbird 2 | 56.4 | 59.9 | 60+ | 60 |
+| Marvel vs. Capcom 2 | 54.8 | 29.4 | 59 | 30 |
+| Soulcalibur | 51.1 | not measured | 59 | 41 |
+| Zombie Revenge | 49.8 | bad run | 57 | 24 |
+| Crazy Taxi 2 | 44.6 | 25.5 | 57 | 24 |
+| Virtua Tennis | 42.2 | 20.8 | 50 | 23 |
+| Power Stone | 34.6 | 38.2 | 36 | 34 |
+
+Dynamite Cop is left out: its saved state was taken while the game was paused, so it needs a new one. These need the toolkit's EGL fences ([retroflux#51](https://github.com/nchapman/retroflux/pull/51)), which `Cargo.toml` pins.
+
+Open, in order:
+
+1. Power Stone loses to Flycast. The GPU limits it, and textures are not the cause.
+2. Retroflux is slower than RetroArch with this core. Sound is off in RetroArch, which may be part of it.
+3. Gunbird 2 is slightly behind Flycast in Retroflux, with sound underruns.
+4. What limits Virtua Tennis is not known.
+
+At `de15c67`, still pictures of ten games in play, drawn on the board with OpenGL ES, match those drawn with Vulkan on a Mac except for thin lines at edges.
 
 ### Caches are not emulated
 
@@ -92,5 +120,6 @@ mise run profile -- --window "$SONIC_CHD" target/speed/sonic-val.bin "$SONIC_OUT
 
 - Local held-out windows under `target/speed/`: `route-95.bin`, `route-2501.bin`, `taxi-val.bin`, `sonic-val.bin`. The first three use Taxi. Compare `cases[0].digest` between two builds on one machine, and build `--example profile_replay` anew each time, since building the workspace alone leaves the old program in place; the older `*-pivot1.json` digests include software-drawn pictures. Train PGO on `taxi.bin` and `sonic.bin` plus the `dynamite-cop`, `soulcalibur`, `virtua-tennis` and `mars-matrix` windows, never on a held-out window, using the Rust toolchain's `llvm-profdata`, not an older system LLVM. Local helpers `target/paired/train.sh` and `target/paired-perf.sh` are scratch scripts; inspect before reuse and use fresh output names to avoid overwrites.
 - Full replay expected Rust digest on an Apple M4 Max, with `DC_CPU=interpreter`: `667465d6cbd6f529cfa58e3651c6aae15db9f57ea02bd814c15a0bfc33ff7b46`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `acd430a8…4c6b` when cache emulation was removed, `47758a70…0d37` when table fog and other drawing errors were fixed, and `602a8d24…79d4` before the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
+- Checked on ten discs at `de15c67`: `mise run follow` finds no difference between generated code and the interpreter, and `export_parity` finds none between the SDK and the export in video, audio, RAM, reset, states and battery saves.
 - Before landing code: run `mise run check`, full workspace tests, `mise run build:export`, `mise run test:parity`, benchmarks and review. Use separate Cargo target directories for worktrees.
 - **Flycast acceptance is separate and blocked.** `mise run lab -- --local retroflux.local.toml verify` returned `no project suites match this selection`. See `docs/gl-investigation.md` and `suites/gameplay/README.md`. Do not claim Flycast parity from Rust digest matches. Do not substitute scripted input or change the pinned reference to manufacture a pass.
