@@ -245,8 +245,11 @@ impl Vram {
     pub(super) fn hold(&mut self, picture: PackedCommit) {
         self.assert_landed();
         self.whole.take();
-        let covered = self.held.extract_if(.., |old| picture.covers(old));
-        self.spent.extend(covered);
+        let covered: Vec<_> = self
+            .held
+            .extract_if(.., |old| picture.covers(old))
+            .collect();
+        covered.into_iter().for_each(|old| self.retire(old));
         if self.held.len() == MOST_HELD {
             self.put_oldest(1);
         }
@@ -264,10 +267,21 @@ impl Vram {
     #[cold]
     fn put_oldest(&mut self, count: usize) {
         self.whole.take();
-        for picture in self.held.drain(..count) {
+        for picture in self.held.drain(..count).collect::<Vec<_>>() {
             let (start, len) = picture.extent();
             self.dirty.cover(start, len);
             picture.apply(&mut self.bytes);
+            self.retire(picture);
+        }
+    }
+
+    /// Keep a picture that is done with if it has an allocation. One that nobody
+    /// looked at has none, but would keep memory of the device.
+    fn retire(&mut self, picture: Arc<PackedCommit>) {
+        if picture.is_ready() {
+            if self.spent.len() == MOST_HELD {
+                self.spent.remove(0);
+            }
             self.spent.push(picture);
         }
     }
@@ -276,7 +290,6 @@ impl Vram {
     pub(super) fn spare(&mut self) -> Option<Vec<[u8; 4]>> {
         let unused = self.spent.iter().position(|p| Arc::strong_count(p) == 1);
         let unused = unused.map(|i| self.spent.swap_remove(i));
-        self.spent.truncate(MOST_HELD);
         unused.and_then(Arc::into_inner).map(PackedCommit::into_buf)
     }
 
@@ -441,11 +454,34 @@ impl Mirror {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retroflux_dc_gpu::Later;
 
     fn uploads(mirror: &mut Mirror) -> Vec<(usize, usize)> {
         let mut runs = Vec::new();
         mirror.refresh(&Pages::ALL, |at, bytes| runs.push((at, bytes.len())));
         runs
+    }
+
+    #[test]
+    fn pictures_that_are_done_with_do_not_pile_up() {
+        let mut vram = Vram::default();
+        let device = Arc::new(());
+        for i in 0..100 {
+            // Nobody asks for an allocation, as when there is one to spare.
+            let rows = Arc::clone(&device);
+            let words = Later::new(move || {
+                let _rows = rows;
+                vec![[0; 4]; 320]
+            });
+            vram.hold(PackedCommit::later(i % 2 * 1280, 1280, 320, 320, words));
+            if i % 10 == 0 {
+                vram.hold(PackedCommit::new(0x10_0000, 1280, 320, vec![[0; 4]; 320]));
+                vram.put_oldest(1);
+            }
+            assert!(vram.spent.len() <= MOST_HELD);
+            // Those that nobody looked at have no allocation to keep them for.
+            assert!(Arc::strong_count(&device) <= 1 + MOST_HELD);
+        }
     }
 
     #[test]

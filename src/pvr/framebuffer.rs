@@ -195,7 +195,7 @@ impl PackedCommit {
     }
 
     /// With this many words.
-    fn later(
+    pub(super) fn later(
         start: usize,
         pitch: usize,
         row_words: usize,
@@ -212,6 +212,11 @@ impl PackedCommit {
             count,
             len,
         }
+    }
+
+    /// Whether its words are there already.
+    pub(super) fn is_ready(&self) -> bool {
+        self.words.is_ready()
     }
 
     /// The allocation, if it has one.
