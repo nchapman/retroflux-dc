@@ -381,6 +381,8 @@ struct Ahead {
 }
 
 pub(crate) struct Deferred {
+    #[cfg(feature = "timing-controls")]
+    pub(crate) sample_clock: crate::system::controls::Clock,
     // Absent only while the worker owns it.
     sound: Option<Box<Sound>>,
     // The CPU thread's clock. `Sound::phase` catches up on settling.
@@ -412,12 +414,18 @@ impl Default for Deferred {
 impl Clone for Deferred {
     fn clone(&self) -> Self {
         // Not `home`, which would leave a second copy behind.
-        if let (Some(held), Some(ahead)) = (&self.held, self.ahead)
+        let sound = if let (Some(held), Some(ahead)) = (&self.held, self.ahead)
             && held.end.get().is_none()
         {
-            return Self::new(held.work_out(ahead.elapsed, self.phase));
+            held.work_out(ahead.elapsed, self.phase)
+        } else {
+            Box::new(self.home().clone())
+        };
+        Self {
+            #[cfg(feature = "timing-controls")]
+            sample_clock: self.sample_clock,
+            ..Self::new(sound)
         }
-        Self::new(Box::new(self.home().clone()))
     }
 }
 
@@ -438,6 +446,8 @@ impl Field for Deferred {
 impl Deferred {
     fn new(sound: Box<Sound>) -> Self {
         Self {
+            #[cfg(feature = "timing-controls")]
+            sample_clock: Default::default(),
             phase: sound.phase,
             sound: Some(sound),
             pending: Vec::new(),
@@ -450,6 +460,11 @@ impl Deferred {
             enabled: false,
             worker: None,
         }
+    }
+
+    #[cfg(feature = "timing-controls")]
+    pub(crate) fn arm_budget(&self) -> u32 {
+        self.home().arm_budget
     }
 
     /// Snapshots and clones are taken only between public execution calls.
@@ -683,7 +698,12 @@ impl Deferred {
 
     /// The same for one of those that follow, counted from one.
     pub(crate) fn cycles_to_samples(&self, samples: u32) -> u32 {
-        samples * SAMPLE_CLOCKS - self.phase
+        let cycles = samples * SAMPLE_CLOCKS - self.phase;
+        // The scheduler may skip a tie, but never a tick beyond it. A
+        // faster clock can step right over equality in one board cycle.
+        #[cfg(feature = "timing-controls")]
+        let cycles = self.sample_clock.until(cycles + 1) - 1;
+        cycles
     }
 
     pub(crate) fn advance_scheduled(
@@ -692,6 +712,8 @@ impl Deferred {
         dispatch: bool,
         mut external: impl FnMut() -> [i16; 2],
     ) {
+        #[cfg(feature = "timing-controls")]
+        let cycles = self.sample_clock.advance(cycles);
         self.phase += cycles;
         if !dispatch && self.phase <= SAMPLE_CLOCKS {
             if !self.enabled {

@@ -49,6 +49,10 @@ around anything that happens thousands of times per frame.
 
 ## Recorded gameplay
 
+The [Dreamcast task](../tools/profile-replay.sh) uses a path-backed disc and
+can restore prepared windows. It produces Lab captures directly, rather than
+consuming the frozen workload used by `profile capture`.
+
 Run on an otherwise idle host using a trusted disc and existing recording.
 Choose a **new** directory under the ignored `target/` tree. Start with a
 clean working tree for a revision suitable for sharing.

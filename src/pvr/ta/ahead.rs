@@ -7,14 +7,8 @@
 //! copied or saved machine does.
 use super::{Parser, Pass};
 use crate::timeline::{Span, span};
-use std::{
-    sync::{
-        Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, Sender, channel},
-    },
-    thread,
-};
+use retroflux_worker::{Mode, Stopped, Worker};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 type Burst = [u8; 32];
 
@@ -80,136 +74,97 @@ impl Raw {
     }
 }
 
-enum Message {
-    /// Parse what follows for this one, starting like this.
-    Begin(u64, Box<(Parser, Pass)>),
-    More(u64, Arc<Vec<Burst>>),
-    /// Hand over what has come of it.
-    Take(u64, Sender<Box<(Parser, Pass)>>),
-    /// Nobody wants it.
-    Forget(u64),
-    /// Tell when all that came before is done.
-    Rest(Sender<()>),
+/// Only the list worker writes this. The claim keeps it alive between chunks;
+/// dropping the claim abandons it without having to send a cancellation.
+type State = Arc<Mutex<Box<(Parser, Pass)>>>;
+
+struct Batch {
+    state: State,
+    chunk: Arc<Vec<Burst>>,
 }
 
-/// The thread that does it, for every machine in the process.
-struct Worker {
-    /// None only while this is dropped.
-    messages: Option<Sender<Message>>,
-    thread: Option<thread::JoinHandle<()>>,
+impl Batch {
+    fn parse(batch: &mut Option<Self>) {
+        // Release the chunk and any abandoned pass on the worker. Only an
+        // acknowledgement needs to make the return trip.
+        let batch = batch.take().unwrap();
+        let _span = span(Span::Lists);
+        let mut state = batch.state.lock().unwrap();
+        let (parser, pass) = &mut **state;
+        parser.feed(batch.chunk.as_flattened(), pass);
+    }
 }
 
-/// Keeps the thread from ending between passes, once one needed it.
+/// One queue for every machine. The SH-4 submits work and either it or the
+/// renderer can take a pass. Parsing never needs the queue lock.
+struct Lists(Mutex<Worker<Option<Batch>>>);
+
+static SHARED: Mutex<Weak<Lists>> = Mutex::new(Weak::new());
+
+impl Lists {
+    fn shared() -> Arc<Self> {
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lists) = shared.upgrade() {
+            return lists;
+        }
+        let worker = Worker::new("dc-lists", Mode::Auto, Batch::parse);
+        let lists = Arc::new(Self(Mutex::new(worker)));
+        *shared = Arc::downgrade(&lists);
+        lists
+    }
+
+    fn submit(&self, batch: Batch) -> Result<(), Stopped> {
+        let mut worker = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A guest can start lists repeatedly without ever drawing them.
+        if worker.pending() >= 64 {
+            worker.receive()?;
+        }
+        worker.submit(Some(batch))
+    }
+
+    fn rest(&self) -> Result<(), Stopped> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rest(drop)
+    }
+}
+
+/// Keep the worker between passes, once one needed it.
 #[derive(Clone, Default)]
 pub(super) struct Helper {
-    worker: Option<Arc<Worker>>,
-    /// The host gave us none, so do not ask for every burst.
-    refused: bool,
-    /// It may still have work of this machine's.
+    lists: Option<Arc<Lists>>,
     busy: bool,
 }
 
 impl Helper {
-    /// Wait until the thread has nothing left to do for this machine.
     pub fn rest(&mut self) {
         if std::mem::take(&mut self.busy)
-            && let Some(worker) = &self.worker
+            && let Some(lists) = &self.lists
         {
-            let (to, rested) = channel();
-            worker.send(Message::Rest(to));
-            // It has nothing left to do either if it is gone.
-            let _ = rested.recv();
+            // A stopped worker is also at rest. Claims still have the bursts.
+            let _ = lists.rest();
         }
     }
 
-    /// The thread, unless the host gives us none.
-    fn worker(&mut self) -> Option<Arc<Worker>> {
-        if self.worker.is_none() && !self.refused {
-            self.worker = Worker::shared().ok();
-            self.refused = self.worker.is_none();
-        }
-        self.worker.clone()
-    }
-}
-
-static SHARED: Mutex<Weak<Worker>> = Mutex::new(Weak::new());
-
-impl Worker {
-    fn shared() -> std::io::Result<Arc<Self>> {
-        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(worker) = shared.upgrade() {
-            return Ok(worker);
-        }
-        let (messages, theirs) = channel();
-        let thread = thread::Builder::new()
-            .name("dc-lists".into())
-            .spawn(move || serve(&theirs))?;
-        let worker = Arc::new(Self {
-            messages: Some(messages),
-            thread: Some(thread),
+    #[cfg(test)]
+    pub fn with_worker(mode: Mode, mut before: impl FnMut() + Send + 'static) -> Self {
+        let worker = Worker::new("test-lists", mode, move |batch| {
+            before();
+            Batch::parse(batch);
         });
-        *shared = Arc::downgrade(&worker);
-        Ok(worker)
-    }
-
-    fn send(&self, message: Message) {
-        if let Some(messages) = &self.messages {
-            // If it is gone, whoever wants a result finds out.
-            let _ = messages.send(message);
+        assert_eq!(worker.threaded(), mode == Mode::Thread);
+        Self {
+            lists: Some(Arc::new(Lists(Mutex::new(worker)))),
+            busy: false,
         }
     }
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.messages = None;
-        if let Some(thread) = self.thread.take() {
-            // An export may be unloaded after its last machine.
-            let _ = thread.join();
-        }
-    }
-}
-
-fn serve(messages: &Receiver<Message>) {
-    let mut begun: Vec<(u64, Box<(Parser, Pass)>)> = Vec::new();
-    for message in messages {
-        match message {
-            Message::Begin(id, start) => begun.push((id, start)),
-            Message::More(id, chunk) => {
-                if let Some((_, state)) = begun.iter_mut().find(|(other, _)| *other == id) {
-                    let _span = span(Span::Lists);
-                    let (parser, pass) = &mut **state;
-                    parser.feed(chunk.as_flattened(), pass);
-                }
-            }
-            Message::Take(id, to) => {
-                if let Some(at) = begun.iter().position(|(other, _)| *other == id) {
-                    let _ = to.send(begun.swap_remove(at).1);
-                }
-            }
-            Message::Forget(id) => begun.retain(|(other, _)| *other != id),
-            Message::Rest(to) => {
-                let _ = to.send(());
-            }
-        }
-    }
-}
-
-/// A pass's claim to what the thread makes of its first chunks.
 struct Claim {
-    worker: Arc<Worker>,
-    id: u64,
+    lists: Arc<Lists>,
+    state: State,
     chunks: usize,
-    /// The thread has nothing left of it.
-    taken: bool,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        if !self.taken {
-            self.worker.send(Message::Forget(self.id));
-        }
-    }
 }
 
 /// How far another thread got with a pass, if it has any of it. A copy starts
@@ -231,12 +186,12 @@ impl Ahead {
 
     /// What was made of the first so many chunks.
     pub fn take(&mut self) -> Option<(usize, Box<(Parser, Pass)>)> {
-        let mut claim = self.0.take()?;
-        let (to, made) = channel();
-        claim.worker.send(Message::Take(claim.id, to));
-        claim.taken = true;
-        // If the thread has failed, so will whoever parses it all again.
-        Some((claim.chunks, made.recv().ok()?))
+        let claim = self.0.take()?;
+        // A failed worker may have parsed only a prefix. In that case the
+        // caller replays the original bursts, just as it does for a copy.
+        claim.lists.rest().ok()?;
+        let state = Arc::into_inner(claim.state)?.into_inner().ok()?;
+        Some((claim.chunks, state))
     }
 }
 
@@ -250,33 +205,31 @@ impl Pass {
             if !self.raw.sealed.is_empty() || !self.triangles.is_empty() {
                 return;
             }
-            let Some(worker) = helper.worker() else {
-                return;
-            };
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let pass = Self {
                 bytes: self.bytes - 32 * self.raw.len(),
                 triangles: std::mem::take(&mut self.triangles),
                 ..Self::default()
             };
-            worker.send(Message::Begin(id, Box::new((parser.clone(), pass))));
             self.ahead.0 = Some(Claim {
-                worker,
-                id,
+                lists: Arc::clone(helper.lists.get_or_insert_with(Lists::shared)),
+                state: Arc::new(Mutex::new(Box::new((parser.clone(), pass)))),
                 chunks: 0,
-                taken: false,
             });
         }
         if let Some(claim) = &mut self.ahead.0 {
             let buffer = Vec::with_capacity(CHUNK + CHUNK / 4);
             let chunk = Arc::new(std::mem::replace(&mut self.raw.open, buffer));
-            claim
-                .worker
-                .send(Message::More(claim.id, Arc::clone(&chunk)));
-            claim.chunks += 1;
-            helper.busy = true;
+            let batch = Batch {
+                state: Arc::clone(&claim.state),
+                chunk: Arc::clone(&chunk),
+            };
             self.raw.sealed.push(chunk);
+            if claim.lists.submit(batch).is_ok() {
+                claim.chunks += 1;
+                helper.busy = true;
+            } else {
+                self.ahead.0 = None;
+            }
         }
     }
 }

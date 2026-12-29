@@ -178,3 +178,79 @@ Each ends with the checks above and a time on the board.
 flyinghead and contributors, GNU GPL v2: `core/hw/sh4/dyna/{decoder,driver,blockmanager,ssa}.cpp`,
 `shil_canonical.h` and `core/rec-ARM64/rec_arm64.cpp`. Consulted for behavior and
 comparison. Check each file's notice when porting from it.
+
+## Lab fast-mode replay
+
+Use `suite fast-mode` from the pinned Lab. `LOCK` is an existing frozen suite lock
+whose recordings and CHDs are available to Lab. The Dreamcast pilot has
+[no such lock yet](../suites/gameplay/README.md); this command does not
+record anything or establish parity with Flycast. Use a host that permits
+native code generation and a supported GPU. Otherwise the recompiler may
+fall back to the interpreter, or the renderer may not start.
+
+```sh
+# From the guest root. Set LOCK to the lock file.
+export CARGO_BUILD_JOBS=2
+cargo build --locked --release -p retroflux-dc-libretro
+cargo build --locked --release -p retroflux-dc-libretro \
+  --features timing-controls --target-dir target/lab
+lib=libretroflux_dc_libretro.dylib  # Linux: libretroflux_dc_libretro.so
+mise run lab -- suite fast-mode "$LOCK" \
+  --exact "target/lab/release/$lib" --exact-option retroflux_dc_cpu=interpreter \
+  --candidate "target/release/$lib" --candidate-option retroflux_dc_cpu=recompiler \
+  --control retroflux_dc_timing=sh4-cost-95 --control retroflux_dc_timing=sh4-cost-105 \
+  --control retroflux_dc_timing=render-95 --control retroflux_dc_timing=render-105 \
+  --control retroflux_dc_timing=arm-95 --control retroflux_dc_timing=arm-105 \
+  --control retroflux_dc_timing=aica-99 --control retroflux_dc_timing=aica-101 \
+  --window 600 --slip 4 --json
+```
+
+First repeat with `--candidate-option retroflux_dc_cpu=interpreter` to check
+exact against exact across the builds. For speed comparisons add `--baseline`
+with a compatible **normal** previous export; do not time against the control
+build. Replay an outlier with the report's command (`--case ID --from-frame N`,
+one-based). A different path through a game is a lead, not a verdict.
+
+Each `--control` changes one startup setting on a fresh interpreter, not the
+candidate. The option, fractions and extra work are absent from normal builds.
+The default `exact` uses unmodified clocks. Restoring the same exact state
+keeps the selected control, including for a pending render, and starts its
+fractional adjustment at zero. Do not use a nudged run as the checkpoint
+source. Reset keeps the choice. The no-disc bar has no Dreamcast clocks.
+
+| Value | What changes relative to the board clock |
+| --- | --- |
+| `sh4-cost-95`, `sh4-cost-105` | Charge 95% or 105% of decoded SH-4 issue cycles, including slots, not sleep. Step retirements without the one-to-one idle-loop and run-ahead optimizations. |
+| `render-95`, `render-105` | Progress toward the PowerVR render-done interrupt at 95% or 105% speed. No change to scanout, GPU work or pixels. |
+| `arm-95`, `arm-105` | Give ARM7 486 or 538 clocks per AICA tick instead of 512. Keep instruction debt and the IRQ extension rule. |
+| `aica-99`, `aica-101` | Run the 4,535-cycle sample timer at 99% or 101% speed, including its timers and ARM dispatch. This changes PCM counts, not the advertised rate. |
+
+SPG field boundaries, board timers, disc and DMA stay on the common time
+base. These are test perturbations, not estimates of hardware variation.
+The unmodified schedules follow Flycast `6c97987589022eb883dcdc02c02ed69f1c44d247`
+(flyinghead and contributors, derived from Reicast, GPL v2): `core/hw/sh4/`
+`interpr/sh4_interpreter.cpp` and `sh4_sched.h`, `pvr/Renderer_if.cpp` and
+`pvr/spg.cpp`, `arm7/arm7.cpp` and `aica/aica.cpp`. See [SH-4](sh4-timing.md),
+[PowerVR](pvr.md) and [ARM7](arm7.md) for notices and reference measurements.
+
+### What the controls probe
+
+- Interrupts can wait for the current generated block. Translation checks
+  the 224-cycle threshold after an operation, **not** a hard cap before a
+  slot or fused division. Pairing and the first three memory surcharges
+  restart at block boundaries. No cumulative drift bound or isolated speed
+  figure is known for block shape. The interpreter/recompiler field times
+  above are aggregate measurements, not a price per shortcut.
+- The recompiler can check sound one sample late (4,535 cycles; 0.6 ms saved
+  per field above). It can pass up to 100,000 cycles at once while waiting
+  for a timer (roughly twice that late; 2.3 ms saved in Dynamite Cop).
+- Fusing 8–32 division steps saves host work, **not guest cycles**. The cost
+  test below compares generated code with individual interpreted steps on
+  seeded operands in short blocks. It does not bound drift when the two
+  engines choose different block boundaries. The other timing shortcuts do
+  not yet have randomized per-shortcut cost checks.
+
+```sh
+cargo test --locked --lib --features timing-controls system::controls
+cargo test --locked --lib fused_divisions_charge_every_step
+```

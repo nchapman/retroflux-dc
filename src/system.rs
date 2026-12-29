@@ -1,4 +1,6 @@
 //! Dreamcast board execution, independent of host clocks and presentation.
+#[cfg(feature = "timing-controls")]
+pub(crate) mod controls;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -130,6 +132,8 @@ pub struct Dreamcast {
     )]
     blocks: crate::sh4::BlockCache,
     engine: Engine,
+    #[cfg(feature = "timing-controls")]
+    sh4_cost: controls::Clock,
     probes: Probes,
     /// A panic interrupted execution, so devices may be half way through
     /// something. Only a reset is safe.
@@ -197,6 +201,8 @@ impl Dreamcast {
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
             engine: Engine::default(),
+            #[cfg(feature = "timing-controls")]
+            sh4_cost: controls::Clock::default(),
             probes: Probes::default(),
             failed: false,
         }
@@ -229,6 +235,8 @@ impl Dreamcast {
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
             engine: Engine::default(),
+            #[cfg(feature = "timing-controls")]
+            sh4_cost: controls::Clock::default(),
             probes: Probes::default(),
             failed: false,
         })
@@ -381,7 +389,11 @@ impl Dreamcast {
                 }
                 let pc = self.cpu.pc;
                 match self.cpu.step_decoded(&mut self.board) {
-                    Ok(cost) => elapsed += cost,
+                    Ok(cost) => {
+                        #[cfg(feature = "timing-controls")]
+                        let cost = self.sh4_cost.advance(cost);
+                        elapsed += cost;
+                    }
                     Err(fault) => {
                         self.ticks += u64::from(elapsed);
                         return Err(format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks));
@@ -471,6 +483,12 @@ impl Dreamcast {
             let elapsed = (now - self.ticks) as u32;
             return Some(result.map(|()| elapsed).map_err(|fault| (fault, elapsed)));
         }
+        // The threaded interpreter and idle-loop proofs assume one issue
+        // cycle per board tick. Charge individual retirements instead.
+        #[cfg(feature = "timing-controls")]
+        if self.sh4_cost.adjusted() {
+            return None;
+        }
         #[cfg(feature = "profile")]
         return None;
         #[cfg(not(feature = "profile"))]
@@ -510,6 +528,10 @@ impl Dreamcast {
     /// device. Generated code can take an interrupt from the sound hardware a
     /// sample late, which halves how often it has to stop.
     fn quiet_slices(&mut self) -> u32 {
+        #[cfg(feature = "timing-controls")]
+        if self.sh4_cost.adjusted() {
+            return 0;
+        }
         let samples = match self.engine {
             Engine::Recompiler(Some(_)) => 2,
             _ => 1,
@@ -519,6 +541,10 @@ impl Dreamcast {
 
     /// The loop that the CPU is in, if it only waits or counts.
     fn find_loop(&mut self) -> Option<Lap> {
+        #[cfg(feature = "timing-controls")]
+        if self.sh4_cost.adjusted() {
+            return None;
+        }
         let deadlines = Deadlines {
             next: self.next_slice as i64 - self.ticks as i64,
             every: SLICE as u32,
@@ -663,6 +689,8 @@ impl Dreamcast {
         fresh.board.pvr.inherit_gpu(&self.board.pvr);
         fresh.load_vmu(self.vmu());
         fresh.engine = self.engine.clone();
+        #[cfg(feature = "timing-controls")]
+        fresh.inherit_clocks(self);
         *self = fresh;
     }
 

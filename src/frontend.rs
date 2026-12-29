@@ -248,7 +248,7 @@ fn present(
     frame.present_xrgb8888(&scaled, size.width, size.height, width)
 }
 
-const CPU: &str = "retroflux_dc_cpu";
+pub(crate) const CPU: &str = "retroflux_dc_cpu";
 
 impl Emulator for Core {
     const VIDEO: Video = DISPLAY.video();
@@ -260,13 +260,21 @@ impl Emulator for Core {
     };
     const NEED_FULLPATH: bool = true;
     const STATE_BYTES: usize = STATE_SIZE;
-    const OPTIONS: &'static [CoreOption] = &[CoreOption {
-        key: CPU,
-        description: "CPU (interpreter = slower, exact timing, reload required)",
-        default: "recompiler",
-        values: &["recompiler", "interpreter"],
-    }];
-    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[CPU];
+    const OPTIONS: &'static [CoreOption] = &[
+        CoreOption {
+            key: CPU,
+            description: "CPU (interpreter = slower, exact timing, reload required)",
+            default: "recompiler",
+            values: &["recompiler", "interpreter"],
+        },
+        #[cfg(feature = "timing-controls")]
+        crate::system::controls::OPTION,
+    ];
+    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[
+        CPU,
+        #[cfg(feature = "timing-controls")]
+        crate::system::controls::OPTION.key,
+    ];
     const ATOMIC_RESTORE: bool = true;
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &[
         button(Button::B, "A"),
@@ -310,6 +318,8 @@ impl Emulator for Core {
         let mut dc = Dreamcast::from_chd_file(content.file)?;
         // Hosts that forbid generated code get the interpreter anyway.
         dc.recompile(options.contains(&(CPU, "recompiler")));
+        #[cfg(feature = "timing-controls")]
+        dc.configure_timing(options)?;
         Ok(Self(Mode::Console(Box::new(Console::new(dc)))))
     }
     fn system_ram(&self) -> &[u8] {
@@ -460,6 +470,20 @@ impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_controls_are_startup_only_and_opt_in() {
+        let timing = "retroflux_dc_timing";
+        let enabled = cfg!(feature = "timing-controls");
+        assert_eq!(Core::STARTUP_ONLY_OPTIONS.contains(&timing), enabled);
+        assert_eq!(
+            Core::OPTIONS
+                .iter()
+                .find(|o| o.key == timing)
+                .map(|o| o.default),
+            enabled.then_some("exact")
+        );
+    }
 
     #[test]
     fn port_a_uses_dreamcast_labels_and_left_stick_deadzone() {

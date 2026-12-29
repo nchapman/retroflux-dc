@@ -162,8 +162,10 @@ fn gd_chd_distinguishes_physical_padding_pregaps_and_stored_frames() {
             "TRACK:3 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:5 PAD:0 PREGAP:44993 PGTYPE:NONE PGSUB:NONE POSTGAP:0",
         ],
     );
+    let id = *blake3::hash(&raw[..124]).as_bytes();
     fs::write(&path, raw).unwrap();
     let d = Drive::open(&path).unwrap();
+    assert_eq!(d.chd_id(), Some(id));
     assert_eq!(d.tracks()[1].start_fad, 154);
     assert_eq!(d.tracks()[1].end_fad, 154);
     assert_eq!(d.session(2), [1, 0, 3, 0, 0xb0, 0x5e]);
@@ -184,7 +186,7 @@ fn gd_chd_distinguishes_physical_padding_pregaps_and_stored_frames() {
 fn an_unreadable_chd_hunk_fails_only_its_own_sectors() {
     let image = Image::new();
     let path = image.0.join("damaged.chd");
-    let mut raw = v5(
+    let raw = v5(
         b"CHGD",
         &[
             "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PAD:0 PREGAP:0 PGTYPE:NONE PGSUB:NONE POSTGAP:0",
@@ -192,10 +194,16 @@ fn an_unreadable_chd_hunk_fails_only_its_own_sectors() {
             "TRACK:3 TYPE:MODE1 SUBTYPE:NONE FRAMES:8 PAD:0 PREGAP:44992 PGTYPE:NONE PGSUB:NONE POSTGAP:0",
         ],
     );
-    // The last hunk lies outside the file.
-    raw[124 + 3 * 4..124 + 4 * 4].copy_from_slice(&1000u32.to_be_bytes());
-    fs::write(&path, raw).unwrap();
+    fs::write(&path, &raw).unwrap();
     let d = Drive::open(&path).unwrap();
+    // Simulate a read failure *after* the map passed preflight.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((raw.len() - 2448 * 4) as u64)
+        .unwrap();
+    d.begin_field();
     let base = d.tracks()[2].start_fad;
     let mut data = [0; 2048];
     // Sequential reads up to it, twice into it, then back and elsewhere.
@@ -217,7 +225,54 @@ fn an_unreadable_chd_hunk_fails_only_its_own_sectors() {
             assert_eq!(data[0], first, "sector {addr}");
         }
     }
+    d.end_field();
 }
+
+#[test]
+fn chd_field_boundaries_and_clones_do_not_change_sector_data() {
+    let image = Image::new();
+    let path = image.0.join("fields.chd");
+    fs::write(&path, v5(b"CHTR", &["TRACK:1 TYPE:MODE1 FRAMES:16"])).unwrap();
+    let drive = Drive::open(path).unwrap();
+    let mut clone = drive.clone();
+    let mut bytes = [0; 2048];
+    for index in [0, 1, 4, 11, 5, 15, 14, 9, 0] {
+        drive.begin_field();
+        drive.read_sector(150 + index, &mut bytes).unwrap();
+        assert_eq!(bytes[0], index as u8 + 1);
+        drive.end_field();
+        clone.reset(true);
+        clone.read_sector(165 - index, &mut bytes).unwrap();
+        assert_eq!(bytes[0], 16 - index as u8);
+    }
+}
+
+#[test]
+fn invalid_chd_map_is_rejected_before_mount() {
+    let image = Image::new();
+    let path = image.0.join("bad.chd");
+    let mut raw = v5(b"CHTR", &["TRACK:1 TYPE:MODE1 FRAMES:16"]);
+    // The last hunk lies outside the file.
+    raw[136..140].copy_from_slice(&1000u32.to_be_bytes());
+    fs::write(&path, raw).unwrap();
+    assert!(Drive::open(&path).is_err());
+}
+
+#[test]
+fn raw_q_keeps_drive_control_and_bcd_for_unmapped_frames() {
+    let image = Image::new();
+    let d = image.gdi();
+    for (mut fad, q) in [
+        (45150, [0x40, 3, 1, 0, 0, 0, 0, 0x10, 2, 0, 0xc2, 0x73]),
+        (152, [0, 0x10, 1, 0, 0, 0, 0, 0, 2, 2, 0xad, 0xf2]),
+    ] {
+        let raw = d.hle_subcode(&mut fad, 0);
+        for (i, &byte) in raw[4..].iter().enumerate() {
+            assert_eq!(byte, (q[i / 8] >> (7 - i % 8) & 1) << 6);
+        }
+    }
+}
+
 #[test]
 fn mil_cd_last_track_and_mode_two() {
     let image = Image::new();
@@ -234,10 +289,7 @@ fn mil_cd_last_track_and_mode_two() {
     d.read_sector(11553, &mut data).unwrap();
     assert_eq!(data[0], 123);
 }
-#[test]
-fn compressed_legacy_hunk_and_crc_failure() {
-    let image = Image::new();
-    let path = image.0.join("legacy.chd");
+fn legacy() -> Vec<u8> {
     let mut bytes = vec![0; 1024];
     bytes[..8].copy_from_slice(b"MComprHD");
     for (i, v) in [
@@ -271,12 +323,21 @@ fn compressed_legacy_hunk_and_crc_failure() {
             "TRACK:3 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PAD:0",
         ],
     );
+    bytes
+}
+
+#[test]
+fn compressed_legacy_hunk_and_crc_failure() {
+    let image = Image::new();
+    let path = image.0.join("legacy.chd");
+    let mut bytes = legacy();
     fs::write(&path, &bytes).unwrap();
     let mut raw = [0; 2352];
-    Drive::open(&path)
-        .unwrap()
-        .read_sector(154, &mut raw)
-        .unwrap();
+    let d = Drive::open(&path).unwrap();
+    // v4: the 124-byte state key also covers the first map entry.
+    assert_eq!(d.chd_id(), Some(*blake3::hash(&bytes[..124]).as_bytes()));
+    d.read_sector(154, &mut raw).unwrap();
+    drop(d);
     assert_eq!(&raw[..2], &[0x34, 0x12]);
     bytes[116] ^= 1;
     fs::write(&path, bytes).unwrap();
@@ -561,5 +622,52 @@ fn each_dma_burst_drops_the_code_it_overwrites() {
             assert_eq!(dropped, dropped_by.is_some_and(|n| bursts >= n), "{code}");
         }
         assert_eq!(bursts, 4);
+    }
+}
+
+// Repeat the compressed fixture's map entry, not a self-reference: every
+// hunk requires DEFLATE and CRC, without a large test file.
+#[test]
+#[ignore = "synthetic sequential read benchmark; run in release mode"]
+fn stream_chd() {
+    const HUNKS: u32 = 8192;
+    let image = Image::new();
+    let path = image.0.join("stream.chd");
+    let fixture = legacy();
+    let mut bytes = fixture[..108].to_vec();
+    let offset = 108 + (HUNKS + 1) * 16;
+    bytes[24..28].copy_from_slice(&HUNKS.to_be_bytes());
+    bytes[32..36].copy_from_slice(&(29376 * HUNKS).to_be_bytes());
+    bytes[40..44].copy_from_slice(&(offset + 48).to_be_bytes());
+    for _ in 0..HUNKS {
+        bytes.extend(u64::from(offset).to_be_bytes());
+        bytes.extend(&fixture[116..124]);
+    }
+    bytes.extend(&fixture[124..140]);
+    bytes.extend(&fixture[160..208]);
+    let meta = bytes.len();
+    bytes.resize(meta + 256, 0);
+    metadata(
+        &mut bytes,
+        meta,
+        b"CHGT",
+        &[
+            "TRACK:1 TYPE:MODE1 FRAMES:4",
+            "TRACK:2 TYPE:AUDIO FRAMES:4",
+            &format!("TRACK:3 TYPE:MODE1 FRAMES:{}", HUNKS * 12 - 8),
+        ],
+    );
+    fs::write(&path, bytes).unwrap();
+    let drive = Drive::open(path).unwrap();
+    for _ in 0..5 {
+        let mut sector = [0; 2048];
+        let start = std::time::Instant::now();
+        drive.begin_field();
+        for fad in 150..150 + HUNKS * 12 {
+            drive.read_sector(fad, &mut sector).unwrap();
+            assert_eq!(std::hint::black_box(&sector)[0], 0x34);
+        }
+        drive.end_field();
+        eprintln!("{} sectors in {:?}", HUNKS * 12, start.elapsed());
     }
 }

@@ -1026,4 +1026,87 @@ mod tests {
             assert!(saved(&early) == saved(&late), "{seed}");
         }
     }
+
+    #[test]
+    fn lists_can_finish_before_or_after_the_guest_sees_the_interrupts() {
+        use retroflux_worker::Mode;
+        use std::sync::mpsc::channel;
+
+        let bytes = stream(12);
+        let mut plain = open();
+        let expected: Vec<_> = bytes
+            .chunks(32 * 9)
+            .map(|chunk| {
+                chunk.chunks(32).fold(0, |irq, burst| {
+                    let irq = irq | plain.feed(burst);
+                    plain.parse();
+                    irq
+                })
+            })
+            .collect();
+        assert!(expected.iter().any(|irq| *irq != 0));
+        for mode in [Mode::Inline, Mode::Thread] {
+            let mut ta = open();
+            let (resume, wait) = channel();
+            let mut gate = (mode == Mode::Thread).then_some(wait);
+            ta.helper = Helper::with_worker(mode, move || {
+                if let Some(wait) = gate.take() {
+                    wait.recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                }
+            });
+            let got: Vec<_> = bytes.chunks(32 * 9).map(|chunk| ta.feed(chunk)).collect();
+            if mode == Mode::Thread {
+                resume.send(()).unwrap();
+            }
+            assert_eq!(got, expected);
+            ta.rest();
+            assert!(ta.contexts[&0].ahead.is_begun());
+            ta.parse();
+            assert!(saved(&ta) == saved(&plain));
+        }
+    }
+
+    #[test]
+    fn a_stopped_list_worker_never_supplies_partial_geometry() {
+        use retroflux_worker::Mode;
+        for mode in [Mode::Inline, Mode::Thread] {
+            let mut ta = open();
+            let mut first = true;
+            ta.helper = Helper::with_worker(mode, move || {
+                assert!(std::mem::take(&mut first), "stopped between chunks");
+            });
+            for chunk in stream(7).chunks(32 * 10) {
+                ta.feed(chunk);
+            }
+            ta.rest();
+            let expected = saved(&ta.clone());
+            ta.parse();
+            assert!(saved(&ta) == expected);
+        }
+    }
+
+    #[test]
+    fn resting_keeps_the_prefix_but_not_an_abandoned_pass() {
+        use retroflux_worker::Mode;
+        let mut ta = open();
+        ta.helper = Helper::with_worker(Mode::Thread, || {});
+        let abandoned = stream(19);
+        // More batches than the queue retains, without drawing a picture.
+        for _ in 0..4 {
+            for chunk in abandoned.chunks(32 * 10) {
+                ta.feed(chunk);
+            }
+        }
+        ta.contexts.get_mut(&0).unwrap().restart();
+        ta.reset_parser();
+        let bytes = stream(20);
+        let (first, last) = bytes.split_at(32 * 101);
+        ta.feed(first);
+        ta.rest();
+        ta.feed(last);
+        let expected = saved(&ta.clone());
+        ta.parse();
+        assert!(saved(&ta) == expected);
+    }
 }

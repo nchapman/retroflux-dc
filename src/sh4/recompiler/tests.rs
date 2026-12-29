@@ -15,6 +15,8 @@ const QUEUE: u32 = 0xe000_0020;
 const WINDOW: usize = 512;
 
 std::thread_local! {
+    /// How many timer handlers have returned on this machine.
+    static RETURNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// How many accesses to other memory than RAM were done the short way.
     static SIMPLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -24,6 +26,8 @@ struct Subjected {
     cpu: Cpu,
     board: Board,
     fault: Option<Fault>,
+    /// When to underflow timer zero, in instructions.
+    timer: Option<u64>,
     /// How many bursts generated code kept.
     received: usize,
     /// How many divisions it did in one go.
@@ -86,6 +90,7 @@ impl Subjected {
         }
         board.write32(0xa05f_8144, 1 << 31).unwrap();
         Self {
+            timer: None,
             received: 0,
             divided: 0,
             cpu,
@@ -170,6 +175,38 @@ impl Subject for Subjected {
     /// The CPU, code, data, VRAM, what bursts reach, on-chip RAM, sound
     /// memory, the TA's list, interrupts and any fault.
     type State = (Cpu, [Vec<u8>; 7], Vec<[u8; 32]>, u32, Option<Fault>);
+
+    fn events(&mut self, at: At, now: u64, deadline: u64) -> (At, u64) {
+        let Some(due) = self.timer else {
+            return (at, deadline);
+        };
+        if now < due {
+            return (at, deadline.min(due));
+        }
+
+        // A block can pass the deadline, but never stop between BRA and its
+        // slot. Each pair counts once in R0, each three-word handler once in
+        // the other bank's R0.
+        self.cpu.pc = at.pc;
+        self.cpu.regs.pack(at.context);
+        assert_eq!((at.pc, self.cpu.sr), (CODE, 0x4000_0001));
+        assert_eq!(now, u64::from(2 * self.cpu.r[0] + 3 * self.cpu.bank[0]));
+        assert_eq!(self.board.interrupt(), None);
+        RETURNS.set(self.cpu.bank[0]);
+
+        // One tick of TMU0, independent of the instruction-count clock.
+        self.board.write32(0xffd8_000c, 0).unwrap();
+        self.board.advance(16);
+        self.cpu.poll_interrupt(&mut self.board);
+        assert_eq!(self.board.read32(0xff00_0028).unwrap(), 0x400);
+        assert_eq!((self.cpu.spc, self.cpu.ssr), (CODE, 0x4000_0001));
+        assert_eq!(self.cpu.pc, VECTORS + 0x600);
+        let pc = std::mem::replace(&mut self.cpu.pc, 0);
+        let context = self.cpu.regs.unpack();
+        let next = now + 128;
+        self.timer = Some(next);
+        (At { pc, context }, deadline.min(next))
+    }
 
     fn interpret(&mut self, at: At, now: u64) -> (At, u64) {
         self.cpu.pc = at.pc;
@@ -450,6 +487,43 @@ fn random_programs_leave_what_the_interpreter_does() {
 }
 
 #[test]
+fn timer_interrupts_return_to_the_loop_after_its_delay_slot() {
+    let Some(mut lockstep) = Lockstep::new(layout()) else {
+        return;
+    };
+    const MODE: u32 = 0x24_0001;
+    let make = || {
+        // BRA to itself; ADD #1,R0. The first interrupt falls inside the pair.
+        let mut s = Subjected::new(&[0xaffe, 0x7001], &mut Random::new(0), MODE);
+        s.cpu.set_sr(0x4000_0001);
+        s.board.status(s.cpu.sr);
+        s.cpu.pc = 0;
+        s.cpu.regs.unpack();
+        s.cpu.r[0] = 0;
+        s.cpu.bank[0] = 0;
+        s.cpu.r[8] = 0xffd8_0010;
+        s.cpu.r[9] = 32;
+        s.board.write16(0xffd0_0004, 0x8000).unwrap(); // Priority 8.
+        s.board.write16(0xffd8_0010, 32).unwrap(); // Enable underflow interrupts.
+        s.board.write8(0xffd8_0004, 1).unwrap();
+        // Clear underflow with MOV.W R9,@R8; RTE; ADD #1,R0 in the old bank.
+        for (i, op) in [0x2891, 0x002b, 0x7001].into_iter().enumerate() {
+            s.board.write16(VECTORS + 0x600 + 2 * i as u32, op).unwrap();
+        }
+        s.timer = Some(1);
+        RETURNS.set(0);
+        s
+    };
+    let start = At {
+        pc: CODE,
+        context: of_fpscr(MODE),
+    };
+    lockstep.run(make, start, 1024, 0).unwrap();
+    assert!(RETURNS.get() > 1);
+    assert!(lockstep.compiler().stats().runs > 0);
+}
+
+#[test]
 fn a_division_is_done_at_once() {
     let Some(mut compiler) = retroflux_recompiler::Compiler::new(layout()) else {
         return;
@@ -472,6 +546,51 @@ fn a_division_is_done_at_once() {
     }
     assert_eq!(subject.cpu.r[1], 1_000_003 / 7);
     assert_eq!(subject.divided, 1);
+}
+
+// Unlike lockstep, use the production cycle counter. Keep the block short
+// and start with cold pairing so only the fused division is under test.
+#[cfg(not(feature = "follow"))]
+#[test]
+fn fused_divisions_charge_every_step() {
+    let Some(mut compiler) = Recompiler::new() else {
+        return;
+    };
+    compiler
+        .compiler
+        .set_patience(retroflux_recompiler::Patience::NONE);
+    let mut random = Random::new(59);
+    let mut board = Board::default();
+    board.refresh_direct_ram();
+    for steps in 8..=32 {
+        let mut words = vec![0x0019]; // DIV0U
+        words.extend([0x4124, 0x3204].repeat(steps)); // ROTCL R1; DIV1 R0,R2
+        words.extend([0x4124, 0xaffe, 9]); // ROTCL R1; BRA to itself; NOP
+        for (i, word) in words.into_iter().enumerate() {
+            board.write16(CODE + 2 * i as u32, word).unwrap();
+        }
+        let mut exact = Cpu::default();
+        exact.set_sr(0x4000_0000);
+        exact.pc = CODE;
+        board.status(exact.sr);
+        exact.r[0] = random.next() | 1;
+        exact.r[1] = random.next();
+        exact.r[2] = random.next();
+        let mut fast = exact.clone();
+        let mut horizon = Horizon {
+            next: u64::MAX,
+            quiet: 0,
+            slice: 448,
+            timed: 0,
+        };
+        let (elapsed, result) = compiler.run(&mut fast, &mut board, &mut horizon, 0, 1);
+        result.unwrap();
+        let cost: u64 = (0..2 * steps + 3)
+            .map(|_| u64::from(exact.step_decoded(&mut board).unwrap()))
+            .sum();
+        assert_eq!((fast.pc, elapsed), (exact.pc, cost), "{steps} steps");
+    }
+    assert!(compiler.stats().blocks > 0);
 }
 
 #[test]

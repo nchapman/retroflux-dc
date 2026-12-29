@@ -65,9 +65,9 @@ impl Guard {
 }
 
 #[cfg(feature = "timeline")]
-pub(crate) use recording::span;
-#[cfg(feature = "timeline")]
 pub use recording::{Event, take};
+#[cfg(feature = "timeline")]
+pub(crate) use recording::{disc_wait, span};
 
 #[cfg(feature = "timeline")]
 mod recording {
@@ -109,17 +109,34 @@ mod recording {
         pub(crate) fn end(self) {}
     }
 
+    // The shared reader measures time in receive(), not the wall time of
+    // a cache lookup. Attribute it to the host call that collected the data.
+    pub(crate) fn disc_wait(duration: std::time::Duration) {
+        if !duration.is_zero() {
+            let end = now();
+            record(
+                Span::WaitDisc,
+                end.saturating_sub(duration.as_nanos() as u64),
+                end,
+            );
+        }
+    }
+
     impl Drop for Guard {
         fn drop(&mut self) {
-            let event = Event {
-                span: self.0,
-                thread: thread::current().id(),
-                start: self.1,
-                end: now(),
-            };
-            let mut events = EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
-            events.push(event);
+            record(self.0, self.1, now());
         }
+    }
+
+    fn record(span: Span, start: u64, end: u64) {
+        let event = Event {
+            span,
+            thread: thread::current().id(),
+            start,
+            end,
+        };
+        let mut events = EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        events.push(event);
     }
 
     /// Everything that ended since the last call, in every machine, in the

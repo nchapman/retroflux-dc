@@ -26,13 +26,15 @@ pub(crate) struct Sound {
     aica: Aica,
     arm: Arm7,
     phase: u32,
+    #[cfg(feature = "timing-controls")]
+    pub(crate) arm_budget: u32,
     overshoot: u32,
 }
 
 // One final block can overrun even at zero credit. At most 32 words,
 // each bounded by the 41 clocks of LDM with every register including PC.
 const MAX_DEBT: u32 = 32 * 41;
-record!(Sound { wave, aica, arm, phase, overshoot }
+record!(Sound { wave, aica, arm, phase, overshoot } skip { #[cfg(feature = "timing-controls")] arm_budget }
     check |s| s.phase <= SAMPLE_CLOCKS && s.overshoot <= MAX_DEBT => invalid("sound clock phase or ARM overshoot")
 );
 
@@ -43,6 +45,8 @@ impl Default for Sound {
             aica: Aica::default(),
             arm: Arm7::default(),
             phase: 0,
+            #[cfg(feature = "timing-controls")]
+            arm_budget: ARM_CLOCKS,
             overshoot: 0,
         }
     }
@@ -91,6 +95,8 @@ impl Sound {
             aica,
             arm,
             phase: self.phase,
+            #[cfg(feature = "timing-controls")]
+            arm_budget: self.arm_budget,
             overshoot: mark.overshoot,
         }
     }
@@ -170,7 +176,11 @@ impl Sound {
             signalled: false,
         };
         let mut elapsed = self.overshoot;
-        let mut budget = ARM_CLOCKS;
+        #[cfg(feature = "timing-controls")]
+        let clocks = self.arm_budget;
+        #[cfg(not(feature = "timing-controls"))]
+        let clocks = ARM_CLOCKS;
+        let mut budget = clocks;
         while (elapsed < budget || (BLOCK && elapsed == budget)) && !bus.aica.arm_reset() {
             let fiq = bus.aica.fiq();
             let cost = if BLOCK {
@@ -180,7 +190,7 @@ impl Sound {
             } else {
                 self.arm.step(&mut bus, fiq)
             };
-            if bus.signalled && elapsed < ARM_CLOCKS {
+            if bus.signalled && elapsed < clocks {
                 // Flycast's avoidRaceCondition leaves 50 clocks at the IRQ
                 // write. Compiled code already charged the block on entry;
                 // the interpreter charged only the six base clocks.

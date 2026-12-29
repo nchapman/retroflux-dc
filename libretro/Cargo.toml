@@ -8,6 +8,9 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+timing-controls = ["native_core/timing-controls"]
+
 [dependencies]
 native_core = { package = "retroflux-dc", path = ".." }
 retroflux-libretro-export.workspace = true

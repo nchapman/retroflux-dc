@@ -53,6 +53,8 @@ impl Field for Pvr {
             callback,
             display,
             remaining,
+            #[cfg(feature = "timing-controls")]
+                render_clock: _,
             pending,
             queue: _, // A field always joins its render before returning.
             ta,

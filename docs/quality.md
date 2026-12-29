@@ -77,12 +77,13 @@ mise run bench:compare -- HEAD --pairs 4 --json
 ```
 
 This executes both revisions. Use Python 3, Git and tar on an idle machine.
-The [driver](../tools/bench_compare.py) builds the same current
-[probe](../examples/bench.rs) against the selected commit and worktree
-in separate release directories. It alternates order and reports the median
-paired change (negative is faster). Each process warms up for 30 steps and
-times 600 more with counting sinks. A fresh, untimed pass digests AV
-configuration, frames, audio, final machine state and persistent memory.
+The task runs `sh tools/lab.sh bench-compare` with the pinned Lab. It builds
+the current [probe](../examples/bench.rs) against both the selected commit
+and the worktree in separate release directories. It alternates order and
+reports the median paired change (negative is faster). Each process warms up
+for 30 steps and times 600 more with counting sinks. A fresh, untimed pass
+digests AV configuration, frames, audio, final machine state and persistent
+memory.
 Case order, step counts and digests must agree across trials. Check p95,
 p99 and the slowest 60-step window as well as throughput. Profile a slow
 window before optimizing; compare the optimized path with a simple stepper

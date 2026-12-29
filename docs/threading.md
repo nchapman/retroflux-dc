@@ -8,7 +8,7 @@ call returns, even after a fault or a panic.
 | Worker | Works on | Host thread meets it at |
 | --- | --- | --- |
 | `dc-render`, `src/pvr/overlap.rs` | A latched copy of registers, passes and changed VRAM | `Pvr::land`, `land_at`, `finish_render` |
-| `dc-lists`, `src/pvr/ta/ahead.rs` | Copies of what has arrived of a display list | Never: `dc-render` takes what it made |
+| `dc-lists`, `src/pvr/ta/ahead.rs` | Copies of what has arrived of a display list | When a pass is parsed (usually by `dc-render`) or at field end |
 | `dc-sound`, `src/sound/deferred.rs` | The sound state itself, ahead of the clock | `Deferred::settle`, `irq` |
 | `dc-disc`, `src/gdrom/media.rs` | Compressed hunks of an unchanging image | `Cache::load` |
 
@@ -26,6 +26,13 @@ call returns, even after a fault or a panic.
 Never branch on whether a worker has finished unless both ways give the guest
 the same result. `Board::begin_field` starts them and `Board::end_field`
 stops them; a new worker belongs there too.
+
+`dc-lists` shares one `retroflux-worker` queue across machines. A batch is a
+sealed chunk of bursts and a reference to just that pass's parser and geometry.
+The SH-4 still tracks list ends as the bursts arrive, even if the helper runs
+inline. At field end the queue drains, but unfinished lists keep their geometry.
+If the worker stops, a pass can be parsed again from its original bursts; no
+partial result is used.
 
 ## Failures
 

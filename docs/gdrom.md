@@ -21,8 +21,12 @@ is GPL v2. Consulted files under `core/`:
   Lars Olsson and redream; `reios/gdrom_hle.cpp` credits pre-nulldc HLE and
   redream. The drive does not implement those BIOS calls.
 
-The decoder is `chd` 0.4 by Ronny Chan (BSD-3-Clause), with default CD
-features and `verify_block_crc`. It is not a port of bundled libchdr.
+`retroflux-disc` handles CHD preflight, track records, verified decoding,
+read-ahead and Q encoding. It uses `chd` 0.4 by Ronny Chan (BSD-3-Clause),
+not Flycast's bundled libchdr. This core selects the reported position,
+control/ADR, session layout and byte order. State identity remains BLAKE3
+of the first 124 file bytes (including the CHD digest fields), not the
+shared sampled fingerprint.
 
 ## Board contract
 
@@ -35,8 +39,10 @@ features and `verify_block_crc`. It is not a port of bundled libchdr.
 - `Clone` checkpoints the packet and PIO cursor, read-ahead, DMA registers
   and remaining cycles, INTRQ, sense, mode, spin-up and CD-DA transport. Clone
   RAM and the board clock with the drive. Clones share read-only file handles
-  and a synchronized hunk cache that reads eight ahead during a field, not guest-visible cursors. Keep files
-  immutable while mounted. This is not a portable byte save-state format.
+  and a synchronized hunk cache, not guest-visible cursors. During a field
+  the cache reads eight hunks ahead when a worker is available; otherwise
+  it decodes on demand. End of field drains speculation. Keep files immutable
+  while mounted. This is not a portable byte save-state format.
 - `disc_type()` returns Flycast type codes. `tracks()` exposes numbered tracks
   with inclusive `start_fad`, `end_fad`, `ctrl`, `sector_size` and `is_data()`.
   `base_fad()` returns 45150 on GD-ROM and the last session start on CD.
@@ -69,9 +75,21 @@ pregaps, hidden padding, four-frame alignment, audio byte order and the
 Flycast MIL-CD session heuristic. Stored subcode and postgaps are ignored;
 Q information is synthesized. Parent CHDs, binary CHCD, CDI and CUE files
 are not supported. Standalone 2048-byte ISO and GDI (2048/2352, local
-relative track files) are supported. Bounds include 99 tracks, 256 metadata
-entries, 16 MiB hunks, one million hunks, 2 GB logical bytes and 64 alias
-hops. Cooked-to-raw reads zero-pad instead of reconstructing ECC.
+relative track files) are supported. Cooked-to-raw reads zero-pad instead
+of reconstructing ECC.
+
+The shared reader accepts standalone CD/GD CHDs v3–5. It checks map
+extents and aliases at mount rather than waiting for a bad sector read.
+CRC and later I/O failures still affect only the requested hunk. Shared
+limits include 99 tracks, 256 metadata entries, 4 KiB per track record,
+2 GB logical bytes, 4 GiB files and 64 alias hops. Compared with the old
+local parser it requires whole 2448-byte frames, 2448-byte v5 units,
+well-formed track fields and hunks up to 1 MiB (formerly 16 MiB).
+
+The `profile` counter `dc.media.hunks_decoded` counts demand cache fills.
+With `timeline`, `wait.disc` records worker receive time on the host.
+The shared worker does not expose individual decode spans, so the legacy
+`disc.decode` series is unavailable (reported as zero).
 
 ATA packet, identify, diagnostics, set features, abort and soft reset are
 handled. SPI includes test, status/mode/error, TOC/session, both reads,
@@ -92,6 +110,12 @@ only logging, interrupt sinks and the absent swap schedule. Each line is
 an optional wrapping `h = h*33 + word` over drained PIO data, then INTRQ,
 alternate status, error, reason, sector number, count low/high and status.
 This is not a DMA, codec, firmware or gameplay differential.
+
+For a sequential read measurement run
+`cargo test --release --locked --lib gdrom::tests::stream_chd -- --ignored --nocapture`.
+This reads all 98,304 sectors of a synthetic v4 disc five times, with
+DEFLATE, checksum verification and field read-ahead. It measures the
+mounted reader, not opening, drive timing or gameplay.
 
 Reproduce the reference twice on macOS from the project root (on Linux
 use `-Wl,--gc-sections` in place of `-Wl,-dead_strip`):

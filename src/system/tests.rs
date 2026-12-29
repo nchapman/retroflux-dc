@@ -700,7 +700,7 @@ fn waiting_for_a_timer_read_as_a_float_ends() {
 
 /// Counts at `ENTRY + 20` forever, by the immediate of the second word.
 #[cfg(test)]
-fn counter() -> Dreamcast {
+pub(super) fn counter() -> Dreamcast {
     // MOVA +20,R0; ADD #1,R1; MOV.L R1,@R0; BRA to the ADD; NOP.
     let words = [0xc704u16, 0x7101, 0x2012, 0xaffc, 9];
     let program: Vec<u8> = words.iter().flat_map(|op| op.to_le_bytes()).collect();

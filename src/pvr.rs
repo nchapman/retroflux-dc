@@ -24,6 +24,8 @@ pub(crate) struct Pvr {
     callback: u32,
     display: DisplayWatch,
     remaining: Option<u32>,
+    #[cfg(feature = "timing-controls")]
+    pub(crate) render_clock: crate::system::controls::Clock,
     pending: Option<Surface>,
     queue: overlap::Queue,
     ta: Ta,
@@ -58,6 +60,8 @@ impl Default for Pvr {
             callback: 1,
             display: DisplayWatch::default(),
             remaining: None,
+            #[cfg(feature = "timing-controls")]
+            render_clock: Default::default(),
             pending: None,
             queue: Default::default(),
             ta: Ta::default(),
@@ -229,7 +233,11 @@ impl Pvr {
 
     pub(crate) fn cycles_to_callback(&self) -> u32 {
         let scan = (self.callback - self.deferred) * self.line_cycles() - self.phase;
-        self.remaining.map_or(scan, |timer| scan.min(timer))
+        self.remaining.map_or(scan, |timer| {
+            #[cfg(feature = "timing-controls")]
+            let timer = self.render_clock.until(timer);
+            scan.min(timer)
+        })
     }
 
     pub(crate) fn cycles_to_field_end(&self) -> u32 {
@@ -285,6 +293,8 @@ impl Pvr {
     ) -> u32 {
         let mut irq = 0;
         if let Some(timer) = &mut self.remaining {
+            #[cfg(feature = "timing-controls")]
+            let cycles = self.render_clock.advance(cycles);
             *timer = timer.saturating_sub(cycles);
             if dispatch && *timer == 0 {
                 self.complete_render(vram);

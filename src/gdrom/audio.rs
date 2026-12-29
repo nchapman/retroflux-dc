@@ -24,26 +24,6 @@ impl Audio {
         self.state = Playback::None;
     }
 }
-fn bcd(n: u32) -> u8 {
-    (((n / 10) << 4) | (n % 10)) as u8
-}
-fn msf(fad: u32) -> [u8; 3] {
-    [bcd(fad / 4500), bcd(fad / 75 % 60), bcd(fad % 75)]
-}
-fn crc(bytes: &[u8]) -> u16 {
-    let mut value = 0u16;
-    for &b in bytes {
-        value ^= u16::from(b) << 8;
-        for _ in 0..8 {
-            value = if value & 0x8000 != 0 {
-                value << 1 ^ 0x1021
-            } else {
-                value << 1
-            };
-        }
-    }
-    !value
-}
 impl Drive {
     pub(crate) fn unit_playing(&self) -> bool {
         self.unit == PLAY
@@ -258,17 +238,16 @@ impl Drive {
         match format {
             0 => {
                 result[3] = 100;
-                let mut q = [0; 12];
-                q[0] = control;
-                q[1] = bcd(u32::from(n));
-                q[2] = 1;
-                q[3..6].copy_from_slice(&msf(elapsed));
-                q[7..10].copy_from_slice(&msf(address));
-                let checksum = crc(&q[..10]);
-                q[10..].copy_from_slice(&checksum.to_be_bytes());
-                for (i, byte) in result[4..].iter_mut().enumerate() {
-                    *byte = ((q[i / 8] >> (7 - i % 8)) & 1) << 6;
-                }
+                let position = retroflux_disc::Position {
+                    control_adr: control,
+                    // Flycast BCD-encodes even the unmapped marker (170),
+                    // yielding 0x10 rather than the standard lead-out 0xaa.
+                    track: if n == 0xaa { 10 } else { n },
+                    index: 1,
+                    relative: elapsed,
+                    absolute: address,
+                };
+                result[4..].copy_from_slice(&position.interleaved());
             }
             2 => {
                 result[3] = 24;
