@@ -145,10 +145,13 @@ impl Pool {
         if storage.is_null() || !extensions.contains("GL_EXT_buffer_storage") {
             return None;
         }
+        let display = own::egl().ok()?.get_current_display()?;
+        // Not every display has fences.
+        Fence::new(own::egl().ok()?, display).ok()?;
         Some(Self {
             // SAFETY: this is what the extension declares.
             storage: unsafe { std::mem::transmute::<*const c_void, BufferStorage>(storage) },
-            display: own::egl().ok()?.get_current_display()?,
+            display,
             regions: Vec::new(),
             rows: Vec::new(),
         })

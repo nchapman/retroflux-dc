@@ -86,7 +86,7 @@ depends = ["lock"]
 run = "sh tools/test-vulkan.sh"
 
 [tasks."test:gles"]
-description = "Draw with OpenGL ES, which needs Linux and Mesa or another ES 3.1 driver"
+description = "Draw with OpenGL ES, which needs Linux with drivers for ES 3.1 and, to compare, Vulkan"
 depends = ["lock"]
 env = { RETROFLUX_DC_GPU = "gles" }
 run = [

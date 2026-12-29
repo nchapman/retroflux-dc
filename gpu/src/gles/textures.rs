@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 /// Texels to keep, at up to four bytes each. A scene may go beyond it.
 const CAPACITY: usize = 16 << 20;
+/// Textures to keep. Each takes the driver some memory, however small it is.
+const MOST: usize = 4096;
 const PAGE: usize = 4096;
 /// Colors that share a palette number.
 const BANK: usize = 16;
@@ -111,6 +113,19 @@ impl Textures {
 
     /// Begin a scene that has this palette.
     pub fn begin(&mut self, gl: &glow::Context, palette: Palette) {
+        // A host has its own ways to upload. These are the defaults.
+        // SAFETY: the context is current.
+        unsafe {
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            for name in [
+                glow::UNPACK_ROW_LENGTH,
+                glow::UNPACK_SKIP_ROWS,
+                glow::UNPACK_SKIP_PIXELS,
+            ] {
+                gl.pixel_store_i32(name, 0);
+            }
+        }
         self.scene += 1;
         let written = std::mem::take(&mut self.written);
         let format = palette.format != self.palette.format;
@@ -132,7 +147,7 @@ impl Textures {
                 entry.current &= !touches(&written, start, len) && banks & colors == 0;
             }
         }
-        if self.texels > CAPACITY {
+        if self.texels > CAPACITY || self.entries.len() > MOST {
             let scene = self.scene;
             let texels = &mut self.texels;
             self.entries.retain(|_, entry| {
@@ -212,7 +227,7 @@ impl Textures {
                 .level(&self.ram, &self.palette, texture, bank, level);
             let [width, height] = texture.size(level).map(|n| n as i32);
             // SAFETY: as above. A level has as many texels as `size` says, and
-            // they have no gaps between the rows.
+            // `begin` had rows start at multiples of four bytes, as these do.
             unsafe {
                 gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
@@ -491,5 +506,75 @@ impl Chroma {
     fn with(&self, luma: u16) -> u32 {
         let [r, g, b] = self.0.map(|n| (i32::from(luma) + n).clamp(0, 255) as u32);
         0xff00_0000 | b << 16 | g << 8 | r
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::gles::own::Own;
+
+    /// The bytes of the 2x2 level of an 8x8 texture with 16 bits to a texel.
+    fn second_smallest(gl: &glow::Context) -> [u8; 16] {
+        let mut textures = Textures::default();
+        let noise: Vec<u8> = (0..256u32).map(|i| (i * 167 + 13) as u8).collect();
+        textures.write(0, &noise);
+        let palette = Palette {
+            format: 0,
+            colors: vec![0; 1024],
+        };
+        textures.begin(gl, palette);
+        let texture = textures.find(gl, 0, 1 << 31 | 1 << 27, 0).unwrap();
+        let mut pixels = [0; 16];
+        // SAFETY: the context is current, and the pixels have room for a level.
+        unsafe {
+            let framebuffer = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                2,
+            );
+            gl.read_pixels(
+                0,
+                0,
+                2,
+                2,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+            gl.delete_framebuffer(framebuffer);
+        }
+        textures.destroy(gl);
+        check(gl).unwrap();
+        pixels
+    }
+
+    #[test]
+    fn how_a_host_uploads_does_not_change_textures() {
+        let own = Own::open().unwrap();
+        let gl = own.context().gl();
+        let expected = second_smallest(gl);
+        assert_ne!(expected[..8], expected[8..]);
+        for (name, value) in [
+            (glow::UNPACK_ALIGNMENT, 8),
+            (glow::UNPACK_ROW_LENGTH, 16),
+            (glow::UNPACK_SKIP_ROWS, 1),
+            (glow::UNPACK_SKIP_PIXELS, 1),
+        ] {
+            // SAFETY: the context is current.
+            unsafe { gl.pixel_store_i32(name, value) };
+            assert_eq!(second_smallest(gl), expected, "{name:#x}");
+        }
+        // SAFETY: the context is current.
+        unsafe {
+            let buffer = gl.create_buffer().unwrap();
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer));
+            gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, 4096, glow::STREAM_DRAW);
+        }
+        assert_eq!(second_smallest(gl), expected);
     }
 }

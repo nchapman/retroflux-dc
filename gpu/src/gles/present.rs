@@ -1,5 +1,5 @@
 //! Shows a finished picture in the frame that a host lends.
-use super::{check, shaders};
+use super::{check, shaders, take_over};
 use crate::{Picture, Result, shaders::shader};
 use retroflux_graphics::gles::{
     GlesContext, GlesFrame,
@@ -35,6 +35,7 @@ impl Screen {
     }
 
     fn create(&mut self, gl: &glow::Context) -> Result<()> {
+        take_over(gl)?;
         let shader = shader(include_str!("present.wgsl"));
         let places = &[((0, 0), 0), ((0, 1), 0)];
         self.program = Some(shaders::program(gl, &shader, &[], places)?.0);
@@ -59,6 +60,7 @@ impl Screen {
         let count = picture.width as usize * picture.height as usize;
         assert!(count > 0 && picture.pixels.len() == count, "not a picture");
         let gl = frame.gl();
+        take_over(gl)?;
         let source = [picture.width, picture.height];
         let shown: [u32; 2] = frame.extent().into();
         let there = picture.pixels.shown().and_then(|(rows, view)| {

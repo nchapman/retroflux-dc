@@ -5,6 +5,7 @@ use super::{
     rows::{Fence, Pool, Rows, Slot},
     shaders,
     shaders::Places,
+    take_over,
     textures::{Palette, Textures},
 };
 use crate::{
@@ -305,8 +306,7 @@ impl Painter {
 
     /// Everything that does not depend on what is drawn.
     fn create(&mut self, gl: &glow::Context) -> Result<()> {
-        // Whatever the host left behind.
-        let _ = check(gl);
+        take_over(gl)?;
         // SAFETY: the context is current, and each object is recorded for
         // `destroy`. The attributes are those of a `Frame`'s vertices.
         unsafe {
@@ -367,6 +367,7 @@ impl Painter {
         assert!(!self.pending, "the GPU is still busy");
         frame.check();
         let gl = context.gl();
+        take_over(gl)?;
         if self.target.size != frame.size {
             self.create_target(gl, frame.size)?;
         }
@@ -407,10 +408,12 @@ impl Painter {
     /// # Errors
     /// If the context is lost.
     pub fn finish(&mut self, context: &GlesContext) -> Result<()> {
-        if std::mem::take(&mut self.pending) {
-            // SAFETY: the context is current.
-            unsafe { context.gl().finish() };
+        if !std::mem::take(&mut self.pending) {
+            // Any error by now is the host's.
+            return Ok(());
         }
+        // SAFETY: the context is current.
+        unsafe { context.gl().finish() };
         check(context.gl()).inspect_err(|_| self.failed = true)
     }
 
@@ -1038,4 +1041,43 @@ fn blend(tsp: u8) -> (u32, u32) {
         factor(tsp >> 5, [glow::DST_COLOR, glow::ONE_MINUS_DST_COLOR]),
         factor(tsp >> 2, [glow::SRC_COLOR, glow::ONE_MINUS_SRC_COLOR]),
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{GLOBALS, TABLES, gles::own::Own};
+
+    #[test]
+    fn an_error_of_the_host_is_not_ours() {
+        let own = Own::open().unwrap();
+        let context = own.context();
+        let nothing = bytemuck::cast_slice(&[0u32; 0]);
+        let frame = Frame {
+            size: [32, 32],
+            globals: bytemuck::cast_slice(&[0u32; GLOBALS / 4]),
+            tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),
+            vertices: nothing,
+            materials: nothing,
+            volumes: nothing,
+            bins: nothing,
+            items: &[],
+            decoded: true,
+            steps: &[],
+        };
+        // SAFETY: the context is current. There is no such capability.
+        let blunder = || unsafe { context.gl().enable(0xdead) };
+        blunder();
+        let mut painter = Painter::new(context).unwrap();
+        for _ in 0..2 {
+            blunder();
+            painter.draw(context, &frame).unwrap();
+            painter.finish(context).unwrap();
+            painter.read(context).unwrap();
+            blunder();
+            // Without anything to wait for.
+            painter.finish(context).unwrap();
+        }
+        painter.destroy(context);
+    }
 }
