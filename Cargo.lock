@@ -707,7 +707,7 @@ dependencies = [
  "retroflux-compare",
  "retroflux-core",
  "retroflux-cpu",
- "retroflux-dc-vulkan",
+ "retroflux-dc-gpu",
  "retroflux-dsp",
  "retroflux-libretro",
  "retroflux-recompiler",
@@ -722,21 +722,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "retroflux-dc-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "khronos-egl",
+ "naga",
+ "retroflux-graphics",
+ "retroflux-sdk",
+]
+
+[[package]]
 name = "retroflux-dc-libretro"
 version = "0.1.0"
 dependencies = [
  "retroflux-dc",
  "retroflux-libretro-export",
-]
-
-[[package]]
-name = "retroflux-dc-vulkan"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "naga",
- "retroflux-graphics",
- "retroflux-sdk",
 ]
 
 [[package]]
@@ -750,6 +751,7 @@ version = "0.2.0"
 source = "git+https://github.com/nchapman/retroflux.git?rev=c23d975564aaa5f24d4db1fd04fb2b0b430bc747#c23d975564aaa5f24d4db1fd04fb2b0b430bc747"
 dependencies = [
  "ash",
+ "glow",
  "retroflux-core",
 ]
 

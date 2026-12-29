@@ -11,7 +11,7 @@ use std::{
 };
 
 const SIZE: usize = 8 << 20;
-const _: () = assert!(SIZE == retroflux_dc_vulkan::RAM);
+const _: () = assert!(SIZE == retroflux_dc_gpu::RAM);
 const PAGE: usize = 4096;
 const PAGES: usize = SIZE / PAGE;
 /// How many pictures may wait beside memory. Games draw to two or three places

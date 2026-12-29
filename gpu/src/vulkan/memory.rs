@@ -140,7 +140,7 @@ impl Image {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .usage(usage);
-        let aspect = if format == crate::painter::DEPTH {
+        let aspect = if format == super::painter::DEPTH {
             vk::ImageAspectFlags::DEPTH
         } else {
             vk::ImageAspectFlags::COLOR

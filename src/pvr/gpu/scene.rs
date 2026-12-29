@@ -4,7 +4,7 @@ use super::super::{
     vram::Pages,
 };
 use super::textures::{ABSENT, Texture};
-use retroflux_dc_vulkan::{State, Step};
+use retroflux_dc_gpu::{Cast, State, Step};
 
 /// Far beyond any game, these keep every buffer within the sizes that all GPUs
 /// allow and the work per pixel finite, whatever the guest submits.
@@ -19,6 +19,9 @@ const EXCLUDE: u32 = u32::MAX;
 const TEXTURED: u32 = 1 << 3;
 const TWO_VOLUME: u32 = 1 << 6;
 const SHADOW: u32 = 1 << 7;
+/// Ways to blend, as in the top byte of the TSP word: not at all, and by alpha.
+const REPLACE: u8 = 1 << 5;
+const MIX: u8 = 4 << 5 | 5 << 2;
 /// In a volume's header, the bit that means two volumes in a polygon's.
 const VOLUME_LAST: u32 = 1 << 6;
 
@@ -53,6 +56,8 @@ pub(super) struct Scene {
     order: Vec<(f32, u32)>,
     /// Triangles belong to the first pass of the render.
     first_pass: bool,
+    /// Volumes shadow this pass's opaque triangles after all of those.
+    deferred: bool,
     /// A limit was reached.
     full: bool,
 }
@@ -65,6 +70,9 @@ pub(super) struct View {
     pub cull: f32,
     /// Texels per row of a texture that takes its stride from a register.
     pub stride: usize,
+    /// The painter can draw volumes, so that not every pixel must look for
+    /// those that reach it.
+    pub casts: bool,
 }
 
 impl Scene {
@@ -106,7 +114,15 @@ impl Scene {
     }
 
     fn pass(&mut self, view: View, background: &[Triangle], pass: &Pass) {
-        let bins = [1, 3].map(|list| self.bin_volumes(view, list, &pass.triangles));
+        self.deferred = view.casts && self.can_defer(view, background, pass);
+        let translucent = |t: &Triangle| t.m.list == 2;
+        let shadowed = |t: &Triangle| translucent(t) && t.m.pcw & SHADOW != 0;
+        // Who looks for the opaque list's volumes from its own pixels.
+        let bins = if self.deferred && !(pass.shared && pass.triangles.iter().any(shadowed)) {
+            [NO_BINS, self.bin_volumes(view, 3, &pass.triangles)]
+        } else {
+            [1, 3].map(|list| self.bin_volumes(view, list, &pass.triangles))
+        };
         for t in background {
             self.triangle(view, pass, bins, t);
         }
@@ -115,7 +131,9 @@ impl Scene {
                 self.triangle(view, pass, bins, t);
             }
         }
-        let translucent = |t: &Triangle| t.m.list == 2;
+        if self.deferred {
+            self.cast_volumes(view, &pass.triangles);
+        }
         if !pass.autosort {
             for t in pass.triangles.iter().filter(|t| translucent(t)) {
                 self.triangle(view, pass, bins, t);
@@ -142,7 +160,7 @@ impl Scene {
             return;
         }
         let m = &t.m;
-        let bins = if m.pcw & SHADOW == 0 {
+        let bins = if m.pcw & SHADOW == 0 || self.deferred && m.list != 2 {
             NO_BINS
         } else {
             bins[usize::from(m.list == 2 && !pass.shared)]
@@ -167,12 +185,7 @@ impl Scene {
             self.full = true;
             return;
         }
-        let mut blend = (m.tsp[usize::from(side == Side::Shadowed)] >> 24) as u8;
-        if self.first_pass && m.list == 0 {
-            // Nothing lies behind these, so they replace the picture whatever
-            // their factors say. The buffer selection still counts.
-            blend = blend & 3 | 1 << 5;
-        }
+        let blend = self.blend(m, side);
         let state = State {
             blend,
             depth: depth as u8,
@@ -180,6 +193,7 @@ impl Scene {
             rejects: m.list == 4 || side != Side::Both || clips(m, view.size),
             shadowed: bins != NO_BINS,
             two_volume: m.pcw & TWO_VOLUME != 0 && bins != NO_BINS,
+            mark: (self.deferred && m.list != 2).then_some(m.pcw & SHADOW != 0),
         };
         let [a, b, c, d] = m.clip;
         let shading = [
@@ -219,6 +233,94 @@ impl Scene {
             }
             _ => self.steps.push(Step::Draw(state, start..end)),
         }
+    }
+
+    /// The factors and buffers to blend with, as in the TSP word.
+    fn blend(&self, m: &Material, side: Side) -> u8 {
+        let blend = (m.tsp[usize::from(side == Side::Shadowed)] >> 24) as u8;
+        if self.first_pass && m.list == 0 {
+            // Nothing lies behind these, so they replace the picture whatever
+            // their factors say. The buffer selection still counts.
+            blend & 3 | REPLACE
+        } else {
+            blend
+        }
+    }
+
+    /// Whether darkening the finished opaque part of a pass comes to the same
+    /// as having each pixel look for its shadow: the picture then shows what
+    /// the depth is of, and nothing that was mixed from several triangles.
+    fn can_defer(&self, view: View, background: &[Triangle], pass: &Pass) -> bool {
+        let mut volumes = false;
+        for t in background.iter().chain(&pass.triangles) {
+            let m = &t.m;
+            match m.list {
+                0 | 4 => {
+                    let (depth, write) = depth_state(m, pass.autosort);
+                    let blend = self.blend(m, Side::Both);
+                    // Alpha is one wherever an alpha test succeeds.
+                    let replaces = blend == REPLACE || m.list == 4 && blend == MIX;
+                    let shadowed = m.pcw & SHADOW != 0;
+                    let simple = write && m.pcw & TWO_VOLUME == 0;
+                    if depth != 0 && !(replaces && (simple || !shadowed)) {
+                        return false;
+                    }
+                }
+                1 if clips(m, view.size) => return false,
+                1 => volumes = true,
+                _ => {}
+            }
+        }
+        volumes
+    }
+
+    /// Have the volumes of the opaque list shadow what has been drawn.
+    fn cast_volumes(&mut self, view: View, triangles: &[Triangle]) {
+        // Where the open volume starts, and its steps.
+        let mut start = self.vertices.len() as u32;
+        let mut open = self.steps.len();
+        let mut faces = triangles.iter().filter(|t| t.m.list == 1).peekable();
+        while let Some(t) = faces.next() {
+            if drawn(&t.m, &t.v, 0.) {
+                if self.vertices.len() + 6 > MAX_VERTICES {
+                    self.full = true;
+                    break;
+                }
+                let at = self.vertices.len() as u32;
+                self.vertices
+                    .extend(t.v.iter().map(|v| corner(v.x, v.y, v.z)));
+                let cast = if sets(t) { Cast::Set } else { Cast::Toggle };
+                match &mut self.steps[open..] {
+                    [.., Step::Cast(last, range)] if *last == cast => range.end = at + 3,
+                    _ => self.steps.push(Step::Cast(cast, at..at + 3)),
+                }
+            }
+            let mode = t.m.isp >> 29;
+            let continues = faces.peek().is_some_and(|next| next.continues_strip);
+            if (mode == 1 || mode == 2) && !continues {
+                let end = self.vertices.len() as u32;
+                if start != end {
+                    let cast = if mode == 1 {
+                        Cast::Include
+                    } else {
+                        Cast::Exclude
+                    };
+                    self.steps.push(Step::Cast(cast, start..end));
+                }
+                start = end;
+                open = self.steps.len();
+            }
+        }
+        // One that never ended counts for nothing.
+        self.steps.truncate(open);
+        self.vertices.truncate(start as usize);
+        let [width, height] = view.size.map(|n| n as f32);
+        self.vertices.extend([
+            corner(0., 0., 1.),
+            corner(width * 2., 0., 1.),
+            corner(0., height * 2., 1.),
+        ]);
+        self.steps.push(Step::Darken(start..start + 3));
     }
 
     /// List the volume triangles over each tile, in submission order with the
@@ -364,6 +466,18 @@ fn reaches(volume: &[f32; 16], tile: [usize; 2]) -> bool {
         })
 }
 
+/// Open volumes set the inside state rather than toggling it.
+fn sets(t: &Triangle) -> bool {
+    t.m.pcw & VOLUME_LAST == 0 && t.m.isp >> 29 > 0
+}
+
+/// A vertex that has nothing but a position.
+fn corner(x: f32, y: f32, z: f32) -> Point {
+    let mut point = [0; 12];
+    point[..3].copy_from_slice(&[x, y, z].map(f32::to_bits));
+    point
+}
+
 /// Edge and depth planes of a volume triangle. Each edge is evaluated from
 /// its lower endpoint, so both triangles that share it agree on every pixel.
 fn volume(t: &Triangle) -> Option<[f32; 16]> {
@@ -386,9 +500,7 @@ fn volume(t: &Triangle) -> Option<[f32; 16]> {
     out[12] = dx as f32;
     out[13] = dy as f32;
     out[14] = (a[2] - dx * a[0] - dy * a[1]) as f32;
-    // Open volumes set the inside state rather than toggling it.
-    let sets = t.m.pcw & VOLUME_LAST == 0 && t.m.isp >> 29 > 0;
-    out[15] = f32::from(u8::from(sets));
+    out[15] = f32::from(u8::from(sets(t)));
     out.iter().all(|n| n.is_finite()).then_some(out)
 }
 

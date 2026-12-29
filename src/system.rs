@@ -282,9 +282,9 @@ impl Dreamcast {
     }
 
     /// The same image, for someone to show without copying it.
-    pub(crate) fn picture(&self) -> Option<(retroflux_dc_vulkan::Picture, f64)> {
+    pub(crate) fn picture(&self) -> Option<(retroflux_dc_gpu::Picture, f64)> {
         let image = self.board.pvr.image()?;
-        let picture = retroflux_dc_vulkan::Picture {
+        let picture = retroflux_dc_gpu::Picture {
             width: image.width as u32,
             height: image.height as u32,
             pixels: std::sync::Arc::clone(&image.pixels),

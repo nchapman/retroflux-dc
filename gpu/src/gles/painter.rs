@@ -1,0 +1,997 @@
+//! Draws one scene at a time and reads it back.
+use super::{
+    check,
+    own::function,
+    shaders,
+    shaders::Places,
+    textures::{Palette, Textures},
+};
+use crate::{
+    Cast, Frame, RAM, Result, State, Step, Texture, VERTEX,
+    shaders::{ROWS, TEXTURED as TEXTURED_DRAW},
+};
+use retroflux_graphics::{
+    Acceleration,
+    gles::{
+        GlesContext,
+        glow::{self, HasContext},
+    },
+};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    ops::Range,
+};
+
+const STORAGE: u32 = glow::SHADER_STORAGE_BUFFER;
+const UNIFORM: u32 = glow::UNIFORM_BUFFER;
+
+/// Blocks for uniforms.
+const GLOBALS: u32 = 0;
+const FOG: u32 = 1;
+/// Blocks for storage.
+const VOLUMES: u32 = 0;
+const BINS: u32 = 1;
+/// Units for textures.
+const ACCUMULATION: u32 = 0;
+const TEXTURES: [u32; 2] = [1, 2];
+
+const PLACES: Places = &[
+    ((0, 0), GLOBALS as u8),
+    ((0, 1), FOG as u8),
+    ((0, 3), VOLUMES as u8),
+    ((0, 4), BINS as u8),
+    ((1, 0), ACCUMULATION as u8),
+    ((1, 1), TEXTURES[0] as u8),
+    ((1, 2), TEXTURES[1] as u8),
+];
+
+/// Entries of a frame's tables that are for fog. The rest is the palette.
+const FOG_BYTES: usize = 128 * 4;
+/// Where a frame's globals have these.
+const SHADOW_SCALE: usize = 84;
+const PALETTE_FORMAT: usize = 88;
+const STRIDE: usize = 92;
+
+/// The planes that say what is nearest.
+const DEPTHS: u32 = glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT;
+
+const TEXTURED: u32 = 1 << 3;
+const MIPPED: u32 = 1 << 31;
+const BUMP: u32 = 4 << 27;
+
+/// The words of a `Material` that matter here.
+type Material = [u32; 10];
+
+/// Has the driver put the first row at the top and depth between 0 and 1, as
+/// every other API does. Without it most of the depths would round to the same.
+#[derive(Clone, Copy)]
+pub(super) struct Clip(unsafe extern "system" fn(u32, u32));
+
+impl Clip {
+    const LOWER_LEFT: u32 = 0x8ca1;
+    const UPPER_LEFT: u32 = 0x8ca2;
+    const NEGATIVE_ONE_TO_ONE: u32 = 0x935e;
+    const ZERO_TO_ONE: u32 = 0x935f;
+
+    fn find(gl: &glow::Context) -> Result<Self> {
+        let found = function("glClipControlEXT");
+        if found.is_null() || !gl.supported_extensions().contains("GL_EXT_clip_control") {
+            return Err("the OpenGL ES driver lacks GL_EXT_clip_control".into());
+        }
+        // SAFETY: this is what the extension declares.
+        Ok(Self(unsafe {
+            std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32)>(
+                found,
+            )
+        }))
+    }
+
+    fn set(self, ours: bool) {
+        // SAFETY: the current context has the extension.
+        unsafe {
+            if ours {
+                self.0(Self::UPPER_LEFT, Self::ZERO_TO_ONE);
+            } else {
+                self.0(Self::LOWER_LEFT, Self::NEGATIVE_ONE_TO_ONE);
+            }
+        }
+    }
+}
+
+/// What it draws to, all of one size. The first is the picture, and the second
+/// a buffer that a scene can blend with.
+#[derive(Default)]
+struct Target {
+    size: [u32; 2],
+    colors: [Option<glow::Texture>; 2],
+    /// What a draw reads while the secondary buffer may itself be drawn to.
+    copy: Option<glow::Texture>,
+    /// With a stencil. See `Mark`.
+    depth: Option<glow::Renderbuffer>,
+    framebuffers: [Option<glow::Framebuffer>; 2],
+}
+
+/// What `draw.wgsl` has fixed for a program.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct Look {
+    rejects: bool,
+    shadowed: bool,
+    two_volume: bool,
+    secondary: bool,
+    punch: bool,
+    pcw: u32,
+    /// TSP and TCW of each set of parameters.
+    words: [[u32; 2]; 2],
+}
+
+impl Look {
+    fn new(state: State, material: &Material) -> Self {
+        let &[pcw, tsp0, tcw0, tsp1, tcw1, _, _, flags, ..] = material;
+        if state.reads_secondary() {
+            // Only which pixels it has matters, and only alpha tests depend on
+            // the color.
+            let punch = flags & 7 == 4;
+            if !punch {
+                return Self {
+                    rejects: state.rejects,
+                    shadowed: state.shadowed && state.rejects,
+                    secondary: true,
+                    pcw: if state.rejects { pcw & 3 << 16 } else { 0 },
+                    ..Self::default()
+                };
+            }
+        }
+        let textured = pcw & TEXTURED != 0;
+        let words = |tsp: u32, tcw: u32| {
+            // Color combination, fog, clamping and use of alpha.
+            let mut fixed = [tsp & 0x00f0_0000, 0];
+            if textured {
+                fixed[0] |= tsp & 0x0008_00c0;
+                if tcw & 7 << 27 == BUMP {
+                    fixed[1] |= BUMP;
+                }
+                if tcw & MIPPED != 0 {
+                    fixed[0] |= tsp & 0x6f00;
+                    fixed[1] |= MIPPED;
+                }
+            }
+            fixed
+        };
+        let clip = if state.rejects { 3 << 16 } else { 0 };
+        Self {
+            rejects: state.rejects,
+            shadowed: state.shadowed,
+            two_volume: state.two_volume,
+            secondary: state.reads_secondary(),
+            punch: flags & 7 == 4,
+            pcw: pcw & (clip | TEXTURED | 4),
+            words: [
+                words(tsp0, tcw0),
+                if state.two_volume {
+                    words(tsp1, tcw1)
+                } else {
+                    [0; 2]
+                },
+            ],
+        }
+    }
+
+    fn constants(self) -> [(&'static str, u32); 10] {
+        let [[tsp0, tcw0], [tsp1, tcw1]] = self.words;
+        [
+            ("REJECTS", self.rejects.into()),
+            ("SHADOWED", self.shadowed.into()),
+            ("TWO_VOLUME", self.two_volume.into()),
+            ("SECONDARY", self.secondary.into()),
+            ("PUNCH", self.punch.into()),
+            ("PCW", self.pcw),
+            ("TSP0", tsp0),
+            ("TCW0", tcw0),
+            ("TSP1", tsp1),
+            ("TCW1", tcw1),
+        ]
+    }
+}
+
+/// How to filter a texture and what lies past its edges.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Sampling {
+    /// The bits of the TSP word to clamp and to mirror.
+    edges: u32,
+    smooth: bool,
+    mipped: bool,
+}
+
+/// Vertices that can be drawn at once.
+struct Draw {
+    state: State,
+    look: Look,
+    textures: [Option<(glow::Texture, glow::Sampler)>; 2],
+    /// `Here`.
+    here: [u32; 3],
+    range: Range<u32>,
+}
+
+enum Action {
+    ClearDepth,
+    Draw(Draw),
+    Cast(Cast, Range<u32>),
+    Darken(Range<u32>),
+}
+
+/// Bits of the stencil.
+struct Mark;
+
+impl Mark {
+    /// In shadow, going by the volumes that have ended.
+    const SHADOW: u32 = 1;
+    /// Inside of the volume that has yet to end.
+    const INSIDE: u32 = 2;
+    /// Volumes can shadow it.
+    const SHADOWED: u32 = 128;
+}
+
+/// Draws scenes in the context it was created in, which must be current and is
+/// what all of its methods must be given. Dropping it leaks what it holds;
+/// `destroy` does not.
+pub(crate) struct Painter {
+    clip: Clip,
+    /// The GPU can sample twice along the longer axis of a footprint.
+    anisotropic: bool,
+    /// With where the members of `Here` go, unless it does without them.
+    programs: HashMap<Look, (glow::Program, Vec<Option<glow::UniformLocation>>)>,
+    samplers: HashMap<Sampling, glow::Sampler>,
+    textures: Textures,
+    inputs: Option<glow::VertexArray>,
+    vertices: Option<glow::Buffer>,
+    uniforms: [Option<glow::Buffer>; 2],
+    storage: [Option<glow::Buffer>; 2],
+    /// Where the driver puts the picture for the CPU, in rows.
+    rows: Option<glow::Buffer>,
+    /// Puts it there.
+    unroll: Option<glow::Program>,
+    target: Target,
+    pending: bool,
+    failed: bool,
+}
+
+impl Painter {
+    /// # Errors
+    /// If the device lacks something, such as memory.
+    pub fn new(context: &GlesContext) -> Result<Self> {
+        let gl = context.gl();
+        let mut painter = Self {
+            clip: Clip::find(gl)?,
+            // Drivers without a GPU take far more than two samples, and blur
+            // what has its natural size.
+            anisotropic: context.acceleration() != Acceleration::Software
+                && gl
+                    .supported_extensions()
+                    .contains("GL_EXT_texture_filter_anisotropic"),
+            programs: HashMap::new(),
+            samplers: HashMap::new(),
+            textures: Textures::default(),
+            inputs: None,
+            vertices: None,
+            uniforms: [None; 2],
+            storage: [None; 2],
+            rows: None,
+            unroll: None,
+            target: Target::default(),
+            pending: false,
+            failed: false,
+        };
+        if let Err(e) = painter.create(gl) {
+            painter.destroy(context);
+            return Err(e);
+        }
+        Ok(painter)
+    }
+
+    /// Everything that does not depend on what is drawn.
+    fn create(&mut self, gl: &glow::Context) -> Result<()> {
+        // Whatever the host left behind.
+        let _ = check(gl);
+        // SAFETY: the context is current, and each object is recorded for
+        // `destroy`. The attributes are those of a `Frame`'s vertices.
+        unsafe {
+            let limit = |name| gl.get_parameter_i32(name).max(0) as usize;
+            if limit(glow::MAX_FRAGMENT_SHADER_STORAGE_BLOCKS) < self.storage.len() {
+                return Err("the GPU cannot draw with storage buffers".into());
+            }
+            for buffer in self.storage.iter_mut().chain(&mut self.uniforms) {
+                *buffer = Some(gl.create_buffer()?);
+            }
+            self.rows = Some(gl.create_buffer()?);
+            self.vertices = Some(gl.create_buffer()?);
+            self.inputs = Some(gl.create_vertex_array()?);
+            gl.bind_vertex_array(self.inputs);
+            gl.bind_buffer(glow::ARRAY_BUFFER, self.vertices);
+            let stride = VERTEX as i32;
+            for (at, count, offset) in [(0, 3, 0), (1, 2, 12), (2, 2, 20)] {
+                gl.vertex_attrib_pointer_f32(at, count, glow::FLOAT, false, stride, offset);
+            }
+            for (at, offset) in [(3, 28), (4, 32), (5, 36), (6, 40)] {
+                gl.vertex_attrib_pointer_f32(at, 4, glow::UNSIGNED_BYTE, true, stride, offset);
+            }
+            gl.vertex_attrib_pointer_i32(7, 1, glow::UNSIGNED_INT, stride, 44);
+            for at in 0..8 {
+                gl.enable_vertex_attrib_array(at);
+            }
+            gl.bind_vertex_array(None);
+        }
+        self.unroll = Some(shaders::compute(gl, &ROWS, &[((0, 0), 0), ((0, 1), 0)])?);
+        check(gl)
+    }
+
+    /// Replace part of video memory, from byte `at`.
+    ///
+    /// # Panics
+    /// Outside of video memory, or while drawing.
+    pub fn write_ram(&mut self, at: usize, bytes: &[u8]) {
+        assert!(!self.pending, "video memory is in use");
+        assert!(at <= RAM && bytes.len() <= RAM - at, "not video memory");
+        self.textures.write(at, bytes);
+    }
+
+    /// Start drawing. Call `finish` next.
+    ///
+    /// # Errors
+    /// If the context is lost or lacks something, such as memory. The painter
+    /// is of no use after that.
+    ///
+    /// # Panics
+    /// If the frame does not have the sizes and ranges that it should.
+    pub fn draw(&mut self, context: &GlesContext, frame: &Frame<'_>) -> Result<()> {
+        // Stays set if this fails or unwinds, half way through anything.
+        if std::mem::replace(&mut self.failed, true) {
+            return Err("an earlier picture failed".into());
+        }
+        assert!(!self.pending, "the GPU is still busy");
+        frame.check();
+        let gl = context.gl();
+        if self.target.size != frame.size {
+            self.create_target(gl, frame.size)?;
+        }
+        let palette = Palette {
+            format: word(frame, PALETTE_FORMAT),
+            colors: bytemuck::pod_collect_to_vec(&frame.tables[FOG_BYTES..]),
+        };
+        // SAFETY: the context is current.
+        unsafe { gl.active_texture(glow::TEXTURE0) };
+        self.textures.begin(gl, palette);
+        let actions = self.plan(gl, frame, word(frame, STRIDE))?;
+        self.upload(gl, frame);
+        self.record(gl, frame, &actions);
+        self.pending = true;
+        self.leave(gl);
+        check(gl)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Wait until the picture is drawn.
+    ///
+    /// # Errors
+    /// If the context is lost.
+    pub fn finish(&mut self, context: &GlesContext) -> Result<()> {
+        if std::mem::take(&mut self.pending) {
+            // SAFETY: the context is current.
+            unsafe { context.gl().finish() };
+        }
+        check(context.gl()).inspect_err(|_| self.failed = true)
+    }
+
+    /// Put the rows of the last picture in `out`, top first, as 0xAARRGGBB
+    /// words.
+    ///
+    /// # Errors
+    /// If the context is lost.
+    ///
+    /// # Panics
+    /// While drawing.
+    pub fn read(&mut self, context: &GlesContext, out: &mut Vec<u32>) -> Result<()> {
+        assert!(!self.pending, "the picture is not finished");
+        let gl = context.gl();
+        let [width, height] = self.target.size.map(|n| n as usize);
+        let bytes = width * height * 4;
+        out.resize(width * height, 0);
+        // SAFETY: the context is current. `leave_rows` put this many bytes in
+        // the buffer, which stay mapped while they are copied.
+        unsafe {
+            gl.bind_buffer(STORAGE, self.rows);
+            let from = gl.map_buffer_range(STORAGE, 0, bytes as i32, glow::MAP_READ_BIT);
+            if !from.is_null() {
+                let from = std::slice::from_raw_parts(from, bytes);
+                bytemuck::cast_slice_mut(out).copy_from_slice(from);
+                gl.unmap_buffer(STORAGE);
+            }
+            gl.bind_buffer(STORAGE, None);
+        }
+        check(gl).inspect_err(|_| self.failed = true)
+    }
+
+    /// Put the picture where the CPU can read it.
+    fn leave_rows(&self, gl: &glow::Context) {
+        let [width, height] = self.target.size;
+        // SAFETY: the context is current. The buffer has room for every pixel,
+        // and the shader stays within that.
+        unsafe {
+            gl.use_program(self.unroll);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, self.target.colors[0]);
+            gl.bind_sampler(0, None);
+            gl.bind_buffer_base(STORAGE, 0, self.rows);
+            gl.dispatch_compute(width.div_ceil(16), height.div_ceil(16), 1);
+            gl.memory_barrier(glow::BUFFER_UPDATE_BARRIER_BIT);
+        }
+    }
+
+    /// Whether the device is known to have nothing left to do.
+    pub fn is_idle(&self) -> bool {
+        !self.pending
+    }
+
+    /// Have the next picture fail as it does on a lost device.
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// Give everything back to the context.
+    pub fn destroy(mut self, context: &GlesContext) {
+        let gl = context.gl();
+        self.target.release(gl);
+        self.textures.destroy(gl);
+        // SAFETY: the context is current, and these are its own. It keeps what
+        // it still draws with until that is done.
+        unsafe {
+            let programs = self.programs.into_values().map(|(program, _)| program);
+            for program in programs.chain(self.unroll) {
+                gl.delete_program(program);
+            }
+            for sampler in self.samplers.into_values() {
+                gl.delete_sampler(sampler);
+            }
+            for buffer in self
+                .storage
+                .into_iter()
+                .chain(self.uniforms)
+                .chain([self.rows, self.vertices])
+                .flatten()
+            {
+                gl.delete_buffer(buffer);
+            }
+            if let Some(inputs) = self.inputs {
+                gl.delete_vertex_array(inputs);
+            }
+        }
+        let _ = check(gl);
+    }
+
+    fn create_target(&mut self, gl: &glow::Context, size: [u32; 2]) -> Result<()> {
+        self.target.release(gl);
+        let [width, height] = size.map(|n| n as i32);
+        let target = &mut self.target;
+        // SAFETY: the context is current, and each object is recorded for
+        // `release`.
+        unsafe {
+            for texture in target.colors.iter_mut().chain([&mut target.copy]) {
+                *texture = Some(gl.create_texture()?);
+                gl.bind_texture(glow::TEXTURE_2D, *texture);
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, width, height);
+                for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::NEAREST as i32);
+                }
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            target.depth = Some(gl.create_renderbuffer()?);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, target.depth);
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH32F_STENCIL8, width, height);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            for (framebuffer, color) in target.framebuffers.iter_mut().zip(target.colors) {
+                *framebuffer = Some(gl.create_framebuffer()?);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, *framebuffer);
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    color,
+                    0,
+                );
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::DEPTH_STENCIL_ATTACHMENT,
+                    glow::RENDERBUFFER,
+                    target.depth,
+                );
+                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                if status != glow::FRAMEBUFFER_COMPLETE {
+                    return Err(format!("the GPU cannot draw to this size: {status:#x}").into());
+                }
+            }
+        }
+        // SAFETY: the context is current.
+        unsafe {
+            gl.bind_buffer(STORAGE, self.rows);
+            gl.buffer_data_size(STORAGE, width * height * 4, glow::STREAM_READ);
+            gl.bind_buffer(STORAGE, None);
+        }
+        check(gl)?;
+        // Set last, so that a failure is not taken for a usable target.
+        self.target.size = size;
+        Ok(())
+    }
+
+    /// Have everything that the steps draw with, and split them where that
+    /// changes.
+    fn plan(&mut self, gl: &glow::Context, frame: &Frame<'_>, stride: u32) -> Result<Vec<Action>> {
+        // For what shows nothing of its own.
+        self.have(gl, Look::default())?;
+        let vertices: &[[u32; VERTEX / 4]] = bytemuck::cast_slice(frame.vertices);
+        let materials: &[Material] = bytemuck::cast_slice(frame.materials);
+        let mut actions = Vec::with_capacity(frame.steps.len());
+        for step in frame.steps {
+            let (state, range) = match step {
+                Step::Draw(state, range) => (state, range),
+                Step::ClearDepth => {
+                    actions.push(Action::ClearDepth);
+                    continue;
+                }
+                Step::Cast(cast, range) => {
+                    actions.push(Action::Cast(*cast, range.clone()));
+                    continue;
+                }
+                Step::Darken(range) => {
+                    actions.push(Action::Darken(range.clone()));
+                    continue;
+                }
+            };
+            let mut start = range.start;
+            while start < range.end {
+                let which = vertices[start as usize][VERTEX / 4 - 1];
+                let count = vertices[start as usize..range.end as usize]
+                    .chunks(3)
+                    .take_while(|t| t[0][VERTEX / 4 - 1] == which)
+                    .count() as u32;
+                let end = (start + count * 3).min(range.end);
+                let next = self.choose(gl, *state, &materials[which as usize], stride)?;
+                match actions.last_mut() {
+                    Some(Action::Draw(last))
+                        if last.range.end == start
+                            && last.state == *state
+                            && !state.feeds_itself()
+                            && last.look == next.look
+                            && last.textures == next.textures
+                            && last.here == next.here =>
+                    {
+                        last.range.end = end;
+                    }
+                    _ => actions.push(Action::Draw(Draw {
+                        range: start..end,
+                        ..next
+                    })),
+                }
+                start = end;
+            }
+        }
+        Ok(actions)
+    }
+
+    fn have(&mut self, gl: &glow::Context, look: Look) -> Result<()> {
+        if let Entry::Vacant(vacant) = self.programs.entry(look) {
+            let constants = look.constants();
+            vacant.insert(shaders::program(gl, &TEXTURED_DRAW, &constants, PLACES)?);
+        }
+        Ok(())
+    }
+
+    /// What a material needs, for no vertices yet.
+    fn choose(
+        &mut self,
+        gl: &glow::Context,
+        state: State,
+        material: &Material,
+        stride: u32,
+    ) -> Result<Draw> {
+        let look = Look::new(state, material);
+        self.have(gl, look)?;
+        let mut textures = [None; 2];
+        if look.pcw & TEXTURED != 0 {
+            for side in 0..1 + usize::from(look.two_volume) {
+                let [tsp, tcw] = [material[1 + side * 2], material[2 + side * 2]];
+                let mipped = look.words[side][1] & MIPPED != 0
+                    && !look.punch
+                    && Texture::new(tsp, tcw, 0).mipped();
+                textures[side] = Some((
+                    self.textures.find(gl, tsp, tcw, stride)?,
+                    self.sampler(gl, tsp, mipped)?,
+                ));
+            }
+        }
+        let [_, _, _, _, _, clip, bins, flags, ..] = *material;
+        Ok(Draw {
+            state,
+            look,
+            textures,
+            here: [
+                if look.pcw >> 16 & 3 >= 2 { clip } else { 0 },
+                if look.shadowed { bins } else { 0 },
+                if look.shadowed && look.rejects {
+                    flags >> 3 & 3
+                } else {
+                    0
+                },
+            ],
+            range: 0..0,
+        })
+    }
+
+    fn sampler(&mut self, gl: &glow::Context, tsp: u32, mipped: bool) -> Result<glow::Sampler> {
+        let smooth = tsp & 0x6000 != 0;
+        let sampling = Sampling {
+            edges: tsp & 0x7_8000,
+            smooth,
+            mipped: mipped && smooth,
+        };
+        if let Some(&sampler) = self.samplers.get(&sampling) {
+            return Ok(sampler);
+        }
+        let edge = |clamp: u32, mirror: u32| {
+            if tsp >> clamp & 1 != 0 {
+                glow::CLAMP_TO_EDGE
+            } else if tsp >> mirror & 1 != 0 {
+                glow::MIRRORED_REPEAT
+            } else {
+                glow::REPEAT
+            }
+        };
+        let [near, far] = match (sampling.smooth, sampling.mipped) {
+            (false, _) => [glow::NEAREST; 2],
+            (true, false) => [glow::LINEAR; 2],
+            (true, true) => [glow::LINEAR, glow::LINEAR_MIPMAP_LINEAR],
+        };
+        // SAFETY: the context is current, and `destroy` deletes the sampler.
+        let sampler = unsafe {
+            let sampler = gl.create_sampler()?;
+            self.samplers.insert(sampling, sampler);
+            for (name, value) in [
+                (glow::TEXTURE_WRAP_S, edge(16, 18)),
+                (glow::TEXTURE_WRAP_T, edge(15, 17)),
+                (glow::TEXTURE_MAG_FILTER, near),
+                (glow::TEXTURE_MIN_FILTER, far),
+            ] {
+                gl.sampler_parameter_i32(sampler, name, value as i32);
+            }
+            if smooth && self.anisotropic {
+                gl.sampler_parameter_f32(sampler, glow::TEXTURE_MAX_ANISOTROPY_EXT, 2.);
+            }
+            sampler
+        };
+        Ok(sampler)
+    }
+
+    fn upload(&self, gl: &glow::Context, frame: &Frame<'_>) {
+        // SAFETY: the context is current. Nothing is empty, which some drivers
+        // would not bind.
+        unsafe {
+            let fill = |target, buffer, bytes: &[u8]| {
+                gl.bind_buffer(target, buffer);
+                let bytes = if bytes.is_empty() { &[0; 64] } else { bytes };
+                gl.buffer_data_u8_slice(target, bytes, glow::STREAM_DRAW);
+            };
+            fill(glow::ARRAY_BUFFER, self.vertices, frame.vertices);
+            for (block, bytes) in [(GLOBALS, frame.globals), (FOG, &frame.tables[..FOG_BYTES])] {
+                fill(UNIFORM, self.uniforms[block as usize], bytes);
+                gl.bind_buffer_base(UNIFORM, block, self.uniforms[block as usize]);
+            }
+            for (block, bytes) in [(VOLUMES, frame.volumes), (BINS, frame.bins)] {
+                fill(STORAGE, self.storage[block as usize], bytes);
+                gl.bind_buffer_base(STORAGE, block, self.storage[block as usize]);
+            }
+        }
+    }
+
+    /// Do every step.
+    fn record(&self, gl: &glow::Context, frame: &Frame<'_>, actions: &[Action]) {
+        let [width, height] = frame.size.map(|n| n as i32);
+        self.clip.set(true);
+        // SAFETY: the context is current, everything bound is its own, and
+        // `Frame::check` looked at the ranges.
+        unsafe {
+            for off in [
+                glow::CULL_FACE,
+                glow::SCISSOR_TEST,
+                glow::STENCIL_TEST,
+                glow::DITHER,
+                glow::POLYGON_OFFSET_FILL,
+                glow::SAMPLE_ALPHA_TO_COVERAGE,
+                glow::SAMPLE_COVERAGE,
+            ] {
+                gl.disable(off);
+            }
+            gl.enable(glow::DEPTH_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.clear_color(0., 0., 0., 0.);
+            gl.clear_depth_f32(0.);
+            gl.depth_range_f32(0., 1.);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.viewport(0, 0, width, height);
+            gl.bind_vertex_array(self.inputs);
+            gl.active_texture(glow::TEXTURE0 + ACCUMULATION);
+            gl.bind_texture(glow::TEXTURE_2D, self.target.copy);
+            gl.bind_sampler(ACCUMULATION, None);
+        }
+        // Buffers start out black and infinitely far away.
+        if frame.uses_secondary() {
+            self.enter(gl, 1);
+            clear(gl, glow::COLOR_BUFFER_BIT);
+        }
+        self.enter(gl, 0);
+        clear(gl, glow::COLOR_BUFFER_BIT | DEPTHS);
+        let mut into = 0;
+        // Whether the copy still shows what is in the secondary buffer.
+        let mut copied = false;
+        let mut last: Option<&Draw> = None;
+        for action in actions {
+            let draw = match action {
+                Action::Draw(draw) => draw,
+                other => {
+                    match other {
+                        Action::Cast(cast, range) => self.cast(gl, *cast, range),
+                        Action::Darken(range) => self.darken(gl, range, frame),
+                        _ => clear(gl, DEPTHS),
+                    }
+                    // Those changed the state that this is about.
+                    last = None;
+                    continue;
+                }
+            };
+            let state = draw.state;
+            if state.reads_secondary() && !std::mem::replace(&mut copied, true) {
+                self.copy_secondary(gl);
+                into = usize::MAX;
+            }
+            let wanted = usize::from(state.writes_secondary());
+            if into != wanted {
+                into = wanted;
+                self.enter(gl, into);
+            }
+            self.set(gl, draw, last);
+            last = Some(draw);
+            let count = (draw.range.end - draw.range.start) as i32;
+            // SAFETY: as above.
+            unsafe { gl.draw_arrays(glow::TRIANGLES, draw.range.start as i32, count) };
+            copied &= !state.writes_secondary();
+        }
+    }
+
+    /// Draw to one of the colors from now on.
+    fn enter(&self, gl: &glow::Context, into: usize) {
+        // SAFETY: the context is current and the framebuffer complete.
+        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, self.target.framebuffers[into]) };
+    }
+
+    /// Draw in this way from now on, given what was drawn before if nothing
+    /// else has happened since. `plan` made the program.
+    fn set(&self, gl: &glow::Context, draw: &Draw, last: Option<&Draw>) {
+        // SAFETY: the context is current, and these are values that it knows.
+        unsafe {
+            if last.is_none_or(|last| last.look != draw.look || last.here != draw.here) {
+                let (program, here) = &self.programs[&draw.look];
+                gl.use_program(Some(*program));
+                for (place, value) in here.iter().zip(draw.here) {
+                    gl.uniform_1_u32(place.as_ref(), value);
+                }
+            }
+            for (side, unit) in TEXTURES.into_iter().enumerate() {
+                let Some((texture, sampler)) = draw.textures[side] else {
+                    continue;
+                };
+                if last.is_none_or(|last| last.textures[side] != draw.textures[side]) {
+                    gl.active_texture(glow::TEXTURE0 + unit);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    gl.bind_sampler(unit, Some(sampler));
+                }
+            }
+            if last.is_some_and(|last| last.state == draw.state) {
+                return;
+            }
+            // Larger reciprocal depths are nearer, and the scale keeps their
+            // order. The guest numbers the comparisons as OpenGL does.
+            gl.depth_func(glow::NEVER + u32::from(draw.state.depth & 7));
+            gl.depth_mask(draw.state.write);
+            if let Some(shadowed) = draw.state.mark {
+                gl.enable(glow::STENCIL_TEST);
+                gl.stencil_mask(Mark::SHADOWED);
+                let mark = if shadowed { Mark::SHADOWED } else { 0 };
+                gl.stencil_func(glow::ALWAYS, mark as i32, u32::MAX);
+                gl.stencil_op(glow::KEEP, glow::KEEP, glow::REPLACE);
+            } else {
+                gl.disable(glow::STENCIL_TEST);
+            }
+            let (from, to) = blend(draw.state.blend);
+            if (from, to) == (glow::ONE, glow::ZERO) {
+                gl.disable(glow::BLEND);
+            } else {
+                gl.enable(glow::BLEND);
+                gl.blend_func(from, to);
+            }
+        }
+    }
+
+    /// Have part of a volume change the stencil.
+    fn cast(&self, gl: &glow::Context, cast: Cast, range: &Range<u32>) {
+        let state = Mark::SHADOW | Mark::INSIDE;
+        // SAFETY: the context is current, `plan` made the program, and these
+        // are values that it knows.
+        unsafe {
+            gl.use_program(Some(self.programs[&Look::default()].0));
+            gl.color_mask(false, false, false, false);
+            gl.depth_mask(false);
+            gl.disable(glow::BLEND);
+            gl.enable(glow::STENCIL_TEST);
+            match cast {
+                Cast::Toggle | Cast::Set => {
+                    gl.depth_func(glow::GREATER);
+                    gl.stencil_mask(Mark::INSIDE);
+                    gl.stencil_func(glow::ALWAYS, Mark::INSIDE as i32, u32::MAX);
+                    let op = if cast == Cast::Set {
+                        glow::REPLACE
+                    } else {
+                        glow::INVERT
+                    };
+                    gl.stencil_op(glow::KEEP, glow::KEEP, op);
+                }
+                // Doing these to a pixel again changes nothing, so it does not
+                // matter how many of the triangles cover it.
+                Cast::Include | Cast::Exclude => {
+                    gl.depth_func(glow::ALWAYS);
+                    gl.stencil_mask(state);
+                    let (test, op) = if cast == Cast::Include {
+                        // Either bit leaves the lower one.
+                        (glow::LEQUAL, glow::REPLACE)
+                    } else {
+                        // Only the lower bit alone survives.
+                        (glow::EQUAL, glow::KEEP)
+                    };
+                    gl.stencil_func(test, Mark::SHADOW as i32, state);
+                    gl.stencil_op(glow::ZERO, glow::ZERO, op);
+                }
+            }
+            gl.draw_arrays(
+                glow::TRIANGLES,
+                range.start as i32,
+                (range.end - range.start) as i32,
+            );
+            gl.color_mask(true, true, true, true);
+        }
+    }
+
+    /// Darken what the stencil says, and have it say nothing any more.
+    fn darken(&self, gl: &glow::Context, range: &Range<u32>, frame: &Frame<'_>) {
+        let scale = f32::from_bits(word(frame, SHADOW_SCALE));
+        // SAFETY: as in `cast`.
+        unsafe {
+            gl.use_program(Some(self.programs[&Look::default()].0));
+            gl.depth_mask(false);
+            gl.depth_func(glow::ALWAYS);
+            gl.enable(glow::BLEND);
+            gl.blend_color(scale, scale, scale, 1.);
+            gl.blend_func(glow::ZERO, glow::CONSTANT_COLOR);
+            gl.enable(glow::STENCIL_TEST);
+            gl.stencil_mask(u32::MAX);
+            let shadow = Mark::SHADOWED | Mark::SHADOW;
+            gl.stencil_func(glow::EQUAL, shadow as i32, shadow);
+            gl.stencil_op(glow::ZERO, glow::ZERO, glow::ZERO);
+            gl.draw_arrays(
+                glow::TRIANGLES,
+                range.start as i32,
+                (range.end - range.start) as i32,
+            );
+        }
+    }
+
+    /// Let the next draws read what is in the secondary buffer now.
+    fn copy_secondary(&self, gl: &glow::Context) {
+        let [width, height] = self.target.size.map(|n| n as i32);
+        self.enter(gl, 1);
+        // SAFETY: the context is current, and the copy has this size and is
+        // bound to this unit.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0 + ACCUMULATION);
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        }
+    }
+
+    /// Leave a host's context the way that contexts start out, as far as this
+    /// changed it.
+    fn leave(&self, gl: &glow::Context) {
+        self.clip.set(false);
+        // SAFETY: the context is current, and the picture is what is bound.
+        unsafe {
+            self.enter(gl, 0);
+            // Nothing needs the depths any more, so tilers need not keep them.
+            gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::DEPTH_STENCIL_ATTACHMENT]);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.leave_rows(gl);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.stencil_mask(u32::MAX);
+            gl.stencil_func(glow::ALWAYS, 0, u32::MAX);
+            gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+            gl.blend_color(0., 0., 0., 0.);
+            gl.disable(glow::BLEND);
+            gl.enable(glow::DITHER);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(true);
+            gl.clear_depth_f32(1.);
+            gl.blend_func(glow::ONE, glow::ZERO);
+            gl.use_program(None);
+            gl.bind_vertex_array(None);
+            for unit in TEXTURES.into_iter().chain([ACCUMULATION]) {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.bind_sampler(unit, None);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            for block in 0..2 {
+                gl.bind_buffer_base(STORAGE, block, None);
+                gl.bind_buffer_base(UNIFORM, block, None);
+            }
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.flush();
+        }
+    }
+}
+
+impl Target {
+    fn release(&mut self, gl: &glow::Context) {
+        // SAFETY: the context is current, and these are its own.
+        unsafe {
+            for framebuffer in self.framebuffers.into_iter().flatten() {
+                gl.delete_framebuffer(framebuffer);
+            }
+            for texture in self.colors.into_iter().chain([self.copy]).flatten() {
+                gl.delete_texture(texture);
+            }
+            if let Some(depth) = self.depth {
+                gl.delete_renderbuffer(depth);
+            }
+        }
+        *self = Self::default();
+    }
+}
+
+/// One of a frame's globals.
+fn word(frame: &Frame<'_>, at: usize) -> u32 {
+    bytemuck::pod_read_unaligned(&frame.globals[at..at + 4])
+}
+
+/// Clear these planes of what is drawn to.
+fn clear(gl: &glow::Context, planes: u32) {
+    // SAFETY: the context is current.
+    unsafe {
+        gl.depth_mask(true);
+        gl.stencil_mask(u32::MAX);
+        gl.clear(planes);
+    }
+}
+
+/// Source and destination factors share a numbering, except that "other
+/// color" means the opposite operand.
+fn blend(tsp: u8) -> (u32, u32) {
+    let factor = |n: u8, other: [u32; 2]| match n & 7 {
+        0 => glow::ZERO,
+        1 => glow::ONE,
+        2 => other[0],
+        3 => other[1],
+        4 => glow::SRC_ALPHA,
+        5 => glow::ONE_MINUS_SRC_ALPHA,
+        6 => glow::DST_ALPHA,
+        _ => glow::ONE_MINUS_DST_ALPHA,
+    };
+    (
+        factor(tsp >> 5, [glow::DST_COLOR, glow::ONE_MINUS_DST_COLOR]),
+        factor(tsp >> 2, [glow::SRC_COLOR, glow::ONE_MINUS_SRC_COLOR]),
+    )
+}

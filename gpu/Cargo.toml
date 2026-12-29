@@ -1,0 +1,17 @@
+[package]
+name = "retroflux-dc-gpu"
+description = "Every driver call that the Dreamcast core makes, behind a safe interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = "1"
+khronos-egl = { version = "6", features = ["dynamic"] }
+naga = { version = "31.0.1", features = ["glsl-out", "wgsl-in", "spv-out"] }
+retroflux-graphics = { workspace = true, features = ["gles", "vulkan"] }
+retroflux-sdk.workspace = true
+
+[lints]
+workspace = true

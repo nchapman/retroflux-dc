@@ -1,5 +1,5 @@
 //! A device of the core's own, for hosts that only take pixels.
-use crate::Result;
+use crate::{Result, SOFTWARE_GPU};
 use retroflux_graphics::vulkan::{
     VkContext,
     ash::{Device, Entry, Instance, vk},
@@ -7,13 +7,10 @@ use retroflux_graphics::vulkan::{
 use retroflux_sdk::VkRequirements;
 use std::{ffi::CStr, sync::LazyLock};
 
-/// Set to accept a driver that draws on the CPU, as in CI. It is far too slow
-/// to play on.
-const SOFTWARE_GPU: &str = "RETROFLUX_DC_SOFTWARE_GPU";
-
 /// Stays loaded, because some drivers do not survive being unloaded.
 static ENTRY: LazyLock<std::result::Result<Entry, String>> = LazyLock::new(|| {
     // SAFETY: this is the platform's Vulkan library, and is never unloaded.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut entry = unsafe { Entry::load() };
     // On macOS that is optional, and Homebrew keeps it out of the usual paths.
     // MoltenVK alone will do: it has the same entry points.

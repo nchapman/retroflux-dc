@@ -1,8 +1,8 @@
-//! The thread that has the GPU. A Vulkan context stays on one thread, so
+//! The thread that has the GPU. A device's context stays on one thread, so
 //! machines send their work there: to a thread of ours that opened a device,
 //! or to the host's, for as long as it lends us one.
 use super::{Drawer, Mirror, Pass, Pvr, Result, Surface};
-use retroflux_dc_vulkan::{Own, VkContext};
+use retroflux_dc_gpu::{Api, Context, Own};
 use retroflux_sdk::GraphicsError;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -65,12 +65,18 @@ impl Gpu {
 
     /// Open a device that no other machine shares.
     pub fn spawn() -> std::result::Result<Self, String> {
+        Self::spawn_with(None)
+    }
+
+    /// As `spawn`, with a device of this kind if one is given.
+    pub fn spawn_with(api: Option<Api>) -> std::result::Result<Self, String> {
         let (messages, theirs) = channel();
         let (opened, result) = channel();
         let thread = thread::Builder::new()
             .name("dc-render".into())
             .spawn(move || {
                 let mut home = Home::default();
+                home.api = api;
                 let open = home.open().map(|_| ()).map_err(|e| e.to_string());
                 let failed = open.is_err();
                 let _ = opened.send(open);
@@ -152,7 +158,7 @@ impl Default for Loan {
 
 impl Loan {
     /// Do the work that arrives until `end`.
-    pub fn serve(&self, drawer: &mut Drawer, context: &VkContext) -> Result<()> {
+    pub fn serve(&self, drawer: &mut Drawer, context: Context<'_>) -> Result<()> {
         let mut seat = Seat::Lent {
             drawer,
             context,
@@ -206,14 +212,16 @@ fn serve(messages: &Receiver<Message>, seat: &mut Seat<'_>) {
 /// A device of ours, and what is on it. There is none after a failure.
 #[derive(Default)]
 pub(crate) struct Home {
+    /// The only kind of device to open, if that matters.
+    api: Option<Api>,
     own: Option<Own>,
     drawer: Drawer,
 }
 
 impl Home {
-    fn open(&mut self) -> Result<(&mut Drawer, &VkContext)> {
+    fn open(&mut self) -> Result<(&mut Drawer, Context<'_>)> {
         if self.own.is_none() {
-            self.own = Some(Own::open()?);
+            self.own = Some(self.api.map_or_else(Own::open, Own::open_with)?);
         }
         let context = self.own.as_ref().expect("just opened").context();
         self.drawer.prepare(context)?;
@@ -240,7 +248,7 @@ pub(crate) enum Seat<'a> {
     Own(&'a mut Home),
     Lent {
         drawer: &'a mut Drawer,
-        context: &'a VkContext,
+        context: Context<'a>,
         /// Why the host's device is of no more use.
         failure: Option<GraphicsError>,
     },
@@ -263,7 +271,7 @@ impl Seat<'_> {
                 context,
                 failure,
             } => {
-                if let Err(e) = drawer.draw(context, p, vram, passes, target) {
+                if let Err(e) = drawer.draw(*context, p, vram, passes, target) {
                     let message = format!("GPU render failed: {e}");
                     *failure = Some(e);
                     // The host hears about it, so do not print it as a panic.
@@ -295,17 +303,17 @@ impl Seat<'_> {
                 drawer, context, ..
             } => {
                 // If it is stuck, that is for the host to deal with.
-                let _ = drawer.release(context);
+                let _ = drawer.release(*context);
             }
         }
     }
 
-    fn drawer(&mut self) -> Option<(&mut Drawer, &VkContext)> {
+    fn drawer(&mut self) -> Option<(&mut Drawer, Context<'_>)> {
         match self {
             Self::Own(home) => Some((&mut home.drawer, home.own.as_ref()?.context())),
             Self::Lent {
                 drawer, context, ..
-            } => Some((drawer, context)),
+            } => Some((drawer, *context)),
         }
     }
 
@@ -336,6 +344,11 @@ impl Gpu {
 
     pub fn is_idle(&self) -> bool {
         self.ask(|drawer| drawer.painter.as_ref().is_none_or(|p| p.is_idle()))
+    }
+
+    /// What the device is driven with.
+    pub fn api(&self) -> Api {
+        self.ask(|drawer| drawer.painter.as_ref().unwrap().api())
     }
 
     /// Whether the last render decoded a texture in advance.

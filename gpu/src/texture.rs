@@ -1,0 +1,185 @@
+//! What the guest calls a texture, as far as decoding it goes.
+
+/// Texels that one item decodes. Matches the shader.
+pub const ITEM: u32 = 1024;
+
+/// Everything that decides which texels memory decodes to. Palettes apply
+/// when drawing, so that changing one leaves the texture alone.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Texture {
+    size: u32,
+    tcw: u32,
+    stride: u32,
+}
+
+/// Matches `Item` in the shader.
+pub type Item = [u32; 6];
+
+impl Texture {
+    /// What a material's words say, given the register for the stride.
+    #[must_use]
+    pub fn new(tsp: u32, tcw: u32, stride: usize) -> Self {
+        let paletted = matches!(tcw >> 27 & 7, 5 | 6);
+        let size = tsp & 0x3f;
+        // The palette number overlaps the bits for other layouts.
+        let tcw = if paletted { tcw & !(0x3f << 21) } else { tcw };
+        let mut texture = Self {
+            size,
+            tcw,
+            stride: 0,
+        };
+        if texture.planar() && texture.bit(25) {
+            texture.stride = stride as u32;
+        }
+        texture
+    }
+
+    fn bit(self, n: u32) -> bool {
+        self.tcw >> n & 1 != 0
+    }
+
+    /// How it stores its texels, as the guest numbers that.
+    #[must_use]
+    pub fn format(self) -> u32 {
+        self.tcw >> 27 & 7
+    }
+
+    /// Its texels are numbers within a palette.
+    #[must_use]
+    pub fn paletted(self) -> bool {
+        matches!(self.format(), 5 | 6)
+    }
+
+    /// Its texels come from a codebook at its start.
+    #[must_use]
+    pub fn compressed(self) -> bool {
+        self.bit(30)
+    }
+
+    /// The byte that it starts at.
+    #[must_use]
+    pub fn base(self) -> usize {
+        (self.tcw & 0x1f_ffff) as usize * 8
+    }
+
+    /// Texels from one row to the next, if it is in rows.
+    #[must_use]
+    pub fn stride(self) -> u32 {
+        if self.stride == 0 {
+            self.width()
+        } else {
+            self.stride
+        }
+    }
+
+    /// Mip levels, from the full size down to one texel.
+    #[must_use]
+    pub fn levels(self) -> u32 {
+        if self.mipped() {
+            self.width().ilog2() + 1
+        } else {
+            1
+        }
+    }
+
+    /// Width and height of a level.
+    #[must_use]
+    pub fn size(self, level: u32) -> [u32; 2] {
+        if self.mipped() {
+            [self.width() >> level; 2]
+        } else {
+            [self.width(), 8 << (self.size & 7)]
+        }
+    }
+
+    /// Texels ahead of a level.
+    #[must_use]
+    pub fn start(self, level: u32) -> u32 {
+        if self.mipped() {
+            before(self.width() >> level)
+        } else {
+            0
+        }
+    }
+
+    /// In rows, not twiddled. Compressed mipmaps are always twiddled.
+    #[must_use]
+    pub fn planar(self) -> bool {
+        self.bit(26) && !(self.bit(30) && self.bit(31))
+    }
+
+    /// It has smaller levels, of which the smallest comes first.
+    #[must_use]
+    pub fn mipped(self) -> bool {
+        self.bit(31) && !self.planar()
+    }
+
+    /// Of the full-size level.
+    #[must_use]
+    pub fn width(self) -> u32 {
+        8 << (self.size >> 3)
+    }
+
+    /// Texels in the full-size level.
+    #[must_use]
+    pub fn area(self) -> u32 {
+        if self.mipped() {
+            self.width() * self.width()
+        } else {
+            self.width() * (8 << (self.size & 7))
+        }
+    }
+
+    /// Texels in all levels.
+    #[must_use]
+    pub fn texels(self) -> u32 {
+        // Smaller levels come first.
+        let before = if self.mipped() {
+            before(self.width())
+        } else {
+            0
+        };
+        before + self.area()
+    }
+
+    /// The bytes that decoding can read, as a start and a length that may run
+    /// past the end of memory. Mirrors `level` and `raw` in the shader.
+    #[must_use]
+    pub fn extent(self) -> (usize, usize) {
+        let texels = if self.stride != 0 {
+            self.stride.max(self.width()) * (8 << (self.size & 7))
+        } else {
+            self.texels()
+        } as usize;
+        let len = if self.bit(30) {
+            // A codebook, then one index for at least four texels.
+            2048 + 1 + texels.div_ceil(4)
+        } else {
+            // At most two bytes each. YUV reads one more pair of texels.
+            texels * 2 + 4
+        };
+        (self.base(), len)
+    }
+
+    /// List what decodes all of it to texel `at` and on.
+    pub fn decode(self, at: u32, items: &mut Vec<Item>) {
+        let mut level = |lod, start, count| {
+            for first in (0..count).step_by(ITEM as usize) {
+                items.push([self.size, self.tcw, self.stride, lod, first, at + start]);
+            }
+        };
+        if self.mipped() {
+            for lod in 0..=self.width().ilog2() {
+                let side = self.width() >> lod;
+                level(lod, before(side), side * side);
+            }
+        } else {
+            level(0, 0, self.area());
+        }
+    }
+}
+
+/// Texels ahead of the mip level with this many to a side.
+fn before(side: u32) -> u32 {
+    3 + (side * side - 1) / 3
+}

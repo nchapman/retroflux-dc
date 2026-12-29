@@ -1,29 +1,18 @@
 //! Shows a finished picture in the frame that a host lends.
-use crate::{
-    Result,
+use super::{
     memory::{Access, Buffer, Kinds, kinds},
     painter::create_pipeline,
     shaders,
 };
+use crate::{Picture, Result, shaders::PRESENT};
 use naga::ShaderStage;
 use retroflux_graphics::vulkan::{
     FORMAT, VkContext, VkFrame,
     ash::{Device, vk},
 };
 use retroflux_sdk::Generation;
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 use vk::ShaderStageFlags as Stage;
-
-/// A finished picture, for whoever shows it.
-#[derive(Clone, Default)]
-pub struct Picture {
-    /// In pixels.
-    pub width: u32,
-    /// In pixels.
-    pub height: u32,
-    /// Rows of 0xffRRGGBB words, top first, without gaps.
-    pub pixels: Arc<Vec<u32>>,
-}
 
 /// Stretches pictures over a host's frames. Every method must be given the
 /// device it was created on. Dropping it leaks what it holds; `destroy` does
@@ -121,7 +110,7 @@ impl Screen {
             (ShaderStage::Vertex, "vertex"),
             (ShaderStage::Fragment, "fragment"),
         ]) {
-            *module = shaders::module(device, &shaders::PRESENT.compile(stage, entry, &[])?)?;
+            *module = shaders::module(device, &shaders::compile(&PRESENT, stage, entry, &[])?)?;
         }
         self.pipeline = create_pipeline(
             device,

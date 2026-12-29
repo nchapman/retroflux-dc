@@ -1,5 +1,5 @@
 [workspace]
-members = ["libretro", "vulkan"]
+members = ["gpu", "libretro"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -9,10 +9,10 @@ retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d
 retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
 retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
 retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
-retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747", features = ["vulkan"] }
+retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747", features = ["gles", "vulkan"] }
 retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
 retroflux-graphics = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
-retroflux-dc-vulkan = { path = "vulkan" }
+retroflux-dc-gpu = { path = "gpu" }
 retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
 
 [workspace.package]
@@ -48,7 +48,7 @@ retroflux-recompiler.workspace = true
 retroflux-state.workspace = true
 retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true
-retroflux-dc-vulkan.workspace = true
+retroflux-dc-gpu.workspace = true
 
 [dev-dependencies]
 retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
@@ -69,6 +69,10 @@ test = true
 # The tests step millions of instructions. Overflow checks stay on.
 [profile.test]
 opt-level = 1
+
+# Decodes whole textures and copies whole pictures.
+[profile.test.package.retroflux-dc-gpu]
+opt-level = 3
 
 [lints]
 workspace = true

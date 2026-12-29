@@ -10,7 +10,7 @@ use super::{
     vram::Mirror,
 };
 use crate::timeline::{Span, span};
-use retroflux_dc_vulkan::{Frame, Painter, VkContext};
+use retroflux_dc_gpu::{Context, Frame, Painter};
 use retroflux_sdk::GraphicsError;
 use scene::{Scene, View};
 #[cfg(test)]
@@ -49,7 +49,7 @@ impl Default for Drawer {
 
 impl Drawer {
     /// Find out whether the device will do.
-    pub fn prepare(&mut self, context: &VkContext) -> Result<&mut Painter> {
+    pub fn prepare(&mut self, context: Context<'_>) -> Result<&mut Painter> {
         if self.painter.is_none() {
             self.memory = 0;
             self.painter = Some(Painter::new(context, self.capacity)?);
@@ -59,14 +59,14 @@ impl Drawer {
 
     /// Returns whether the device is done with everything. If not, it must not
     /// be destroyed.
-    pub fn release(&mut self, context: &VkContext) -> bool {
+    pub fn release(&mut self, context: Context<'_>) -> bool {
         self.painter.take().is_none_or(|p| p.destroy(context))
     }
 
     /// Draw every pass into `target`, whose size is already set.
     fn draw(
         &mut self,
-        context: &VkContext,
+        context: Context<'_>,
         p: &Pvr,
         vram: &mut Mirror,
         passes: &[Pass],
@@ -81,6 +81,7 @@ impl Drawer {
             size,
             cull: f32::from_bits(p.read(0x78)),
             stride: stride(p),
+            casts: painter.casts(),
         };
         scene.build(view, &p.background(vram), passes);
         #[cfg(feature = "profile")]
@@ -88,7 +89,9 @@ impl Drawer {
         if !vram.claim(&mut self.memory) {
             self.textures = Textures::default();
         }
-        let changed = vram.refresh(&scene.pages, |at, bytes| painter.write_ram(at, bytes));
+        let changed = vram.refresh(&scene.pages, |at, bytes| {
+            painter.write_ram(context, at, bytes);
+        });
         self.textures.changed(&changed);
         let used = &scene.textures;
         let places = self.textures.place(used, self.capacity, &mut self.items);
@@ -117,9 +120,7 @@ impl Drawer {
         painter.finish(context)?;
         drawing.end();
         let _span = span(Span::RenderCopy);
-        target.pixels.clear();
-        target.pixels.extend_from_slice(painter.picture());
-        Ok(())
+        painter.read(context, &mut target.pixels)
     }
 }
 

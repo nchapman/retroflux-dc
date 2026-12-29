@@ -7,7 +7,7 @@ use crate::{
     machine::{HEIGHT, Machine, WIDTH},
 };
 use display::{DISPLAY, Guest, Lender};
-use retroflux_dc_vulkan::Picture;
+use retroflux_dc_gpu::Picture;
 use retroflux_sdk::{
     AvInfo, Button, Content, Control, CoreError, CoreInfo, CoreOption, Device, Emulator, Firmware,
     FrameContext, Geometry, InputDescriptor, Joypad, Output, PathContent, Step, StereoSample,

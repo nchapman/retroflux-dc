@@ -1,6 +1,8 @@
 //! Which textures the GPU holds decoded, and where. Each is decoded when a
 //! scene first uses it and again once the memory under it has changed.
 use super::super::vram::Pages;
+use retroflux_dc_gpu::ITEM;
+pub(super) use retroflux_dc_gpu::{Item, Texture};
 use std::collections::HashMap;
 
 /// Texels that fit, at one word each.
@@ -9,117 +11,9 @@ pub(super) const CAPACITY: u32 = 1 << 24;
 const COUNT: u32 = 1 << 12;
 /// In place of a position: decode from VRAM while drawing.
 pub(super) const ABSENT: u32 = u32::MAX;
-/// Texels that one item decodes. Matches the shader.
-const ITEM: u32 = 1024;
 // Each of up to 11 levels can end in a partly used item. One dispatch may have
 // this many on any device.
 const _: () = assert!(CAPACITY / ITEM + COUNT * 11 <= 65535);
-
-/// Everything that decides which texels memory decodes to. Palettes apply
-/// when drawing, so that changing one leaves the texture alone.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) struct Texture {
-    size: u32,
-    tcw: u32,
-    stride: u32,
-}
-
-/// Matches `Item` in the shader.
-pub(super) type Item = [u32; 6];
-
-impl Texture {
-    pub fn new(tsp: u32, tcw: u32, stride: usize) -> Self {
-        let paletted = matches!(tcw >> 27 & 7, 5 | 6);
-        let size = tsp & 0x3f;
-        // The palette number overlaps the bits for other layouts.
-        let tcw = if paletted { tcw & !(0x3f << 21) } else { tcw };
-        let mut texture = Self {
-            size,
-            tcw,
-            stride: 0,
-        };
-        if texture.planar() && texture.bit(25) {
-            texture.stride = stride as u32;
-        }
-        texture
-    }
-
-    fn bit(self, n: u32) -> bool {
-        self.tcw >> n & 1 != 0
-    }
-
-    /// In rows, not twiddled. Compressed mipmaps are always twiddled.
-    fn planar(self) -> bool {
-        self.bit(26) && !(self.bit(30) && self.bit(31))
-    }
-
-    fn mipped(self) -> bool {
-        self.bit(31) && !self.planar()
-    }
-
-    fn width(self) -> u32 {
-        8 << (self.size >> 3)
-    }
-
-    /// Texels in the full-size level.
-    fn area(self) -> u32 {
-        if self.mipped() {
-            self.width() * self.width()
-        } else {
-            self.width() * (8 << (self.size & 7))
-        }
-    }
-
-    /// Texels in all levels.
-    fn texels(self) -> u32 {
-        // Smaller levels come first.
-        let before = if self.mipped() {
-            before(self.width())
-        } else {
-            0
-        };
-        before + self.area()
-    }
-
-    /// The bytes that decoding can read, as a start and a length that may run
-    /// past the end of memory. Mirrors `level` and `raw` in the shader.
-    pub fn extent(self) -> (usize, usize) {
-        let texels = if self.stride != 0 {
-            self.stride.max(self.width()) * (8 << (self.size & 7))
-        } else {
-            self.texels()
-        } as usize;
-        let len = if self.bit(30) {
-            // A codebook, then one index for at least four texels.
-            2048 + 1 + texels.div_ceil(4)
-        } else {
-            // At most two bytes each. YUV reads one more pair of texels.
-            texels * 2 + 4
-        };
-        ((self.tcw & 0x1f_ffff) as usize * 8, len)
-    }
-
-    fn decode(self, at: u32, items: &mut Vec<Item>) {
-        let mut level = |lod, start, count| {
-            for first in (0..count).step_by(ITEM as usize) {
-                items.push([self.size, self.tcw, self.stride, lod, first, at + start]);
-            }
-        };
-        if self.mipped() {
-            for lod in 0..=self.width().ilog2() {
-                let side = self.width() >> lod;
-                level(lod, before(side), side * side);
-            }
-        } else {
-            level(0, 0, self.area());
-        }
-    }
-}
-
-/// Texels ahead of the mip level with this many to a side.
-fn before(side: u32) -> u32 {
-    3 + (side * side - 1) / 3
-}
 
 struct Entry {
     at: u32,

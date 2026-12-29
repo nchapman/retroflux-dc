@@ -3,9 +3,12 @@ use crate::{
     Dreamcast,
     pvr::{Drawer, Gpu, Loan},
 };
-use retroflux_dc_vulkan::{Picture, Screen, VkContext, VkFrame};
+use retroflux_dc_gpu::{
+    Context, GlesContext, GlesFrame, GlesScreen, Picture, VkContext, VkFrame, VkScreen,
+};
 use retroflux_sdk::{
-    CoreError, FrameContext, GraphicsError, PixelFormat, Renderer, Renderers, VkRequirements,
+    CoreError, FrameContext, GlesRequirements, GlesVersion, GraphicsError, PixelFormat, Renderer,
+    Renderers, VkRequirements,
 };
 use std::{
     ops::{Deref, DerefMut},
@@ -15,29 +18,39 @@ use std::{
 };
 
 pub(super) const DISPLAY: Renderers<Picture> = Renderers::new()
-    .with::<VkContext, Display>()
+    .with::<VkContext, Display<VkScreen>>()
+    .with::<GlesContext, Display<GlesScreen>>()
     .or_pixels(PixelFormat::Xrgb8888);
 
 /// All that is on the host's device.
-pub(super) struct Display {
+pub(super) struct Display<S> {
     drawer: Drawer,
-    screen: Screen,
+    screen: S,
 }
 
-impl Renderer<VkContext, Picture> for Display {
-    const REQUIREMENTS: VkRequirements = VkRequirements::GRAPHICS_COMPUTE;
-
-    fn create(context: &VkContext) -> Result<Self, GraphicsError> {
+impl<S> Display<S> {
+    fn new(
+        context: Context<'_>,
+        screen: impl FnOnce() -> Result<S, GraphicsError>,
+    ) -> Result<Self, GraphicsError> {
         let mut drawer = Drawer::default();
         // Find out now, while some hosts can still ask for pixels instead.
         drawer.prepare(context)?;
-        match Screen::new(context) {
+        match screen() {
             Ok(screen) => Ok(Self { drawer, screen }),
             Err(e) => {
                 let _ = drawer.release(context);
                 Err(e)
             }
         }
+    }
+}
+
+impl Renderer<VkContext, Picture> for Display<VkScreen> {
+    const REQUIREMENTS: VkRequirements = VkRequirements::GRAPHICS_COMPUTE;
+
+    fn create(context: &VkContext) -> Result<Self, GraphicsError> {
+        Self::new(Context::Vulkan(context), || VkScreen::new(context))
     }
 
     fn render(&mut self, frame: VkFrame<'_>, picture: &Picture) -> Result<(), GraphicsError> {
@@ -46,7 +59,24 @@ impl Renderer<VkContext, Picture> for Display {
 
     fn destroy(mut self, context: &VkContext) {
         // If it is stuck, that is for the host to deal with.
-        let _ = self.drawer.release(context);
+        let _ = self.drawer.release(Context::Vulkan(context));
+        self.screen.destroy(context);
+    }
+}
+
+impl Renderer<GlesContext, Picture> for Display<GlesScreen> {
+    const REQUIREMENTS: GlesRequirements = GlesRequirements::new(GlesVersion::Es31);
+
+    fn create(context: &GlesContext) -> Result<Self, GraphicsError> {
+        Self::new(Context::Gles(context), || GlesScreen::new(context))
+    }
+
+    fn render(&mut self, frame: GlesFrame<'_>, picture: &Picture) -> Result<(), GraphicsError> {
+        self.screen.draw(&frame, picture)
+    }
+
+    fn destroy(mut self, context: &GlesContext) {
+        let _ = self.drawer.release(Context::Gles(context));
         self.screen.destroy(context);
     }
 }
@@ -128,10 +158,17 @@ impl Lender {
         frame: &mut FrameContext<'_>,
     ) -> Result<(), CoreError> {
         let outcome = frame.with_renderer(&DISPLAY, |mut access| {
-            let (display, context) = access
-                .get::<VkContext, Display>()
-                .ok_or("the host has another device than it said")?;
-            self.lend(guest, |loan| loan.serve(&mut display.drawer, context))
+            let (drawer, context) =
+                if let Some((display, context)) = access.get::<VkContext, Display<VkScreen>>() {
+                    (&mut display.drawer, Context::Vulkan(context))
+                } else if let Some((display, context)) =
+                    access.get::<GlesContext, Display<GlesScreen>>()
+                {
+                    (&mut display.drawer, Context::Gles(context))
+                } else {
+                    return Err("the host has another device than it said".into());
+                };
+            self.lend(guest, |loan| loan.serve(drawer, context))
         })?;
         match outcome {
             Ok(result) => result.map(|_| ()).map_err(Into::into),
@@ -192,7 +229,7 @@ mod tests {
         guest.reset();
         // Nor does that keep it from running again, or the thread from ending.
         let ticks = guest.ticks();
-        let own = retroflux_dc_vulkan::Own::open().unwrap();
+        let own = retroflux_dc_gpu::Own::open().unwrap();
         let mut drawer = Drawer::default();
         let outcome = lender.lend(&mut guest, |loan| loan.serve(&mut drawer, own.context()));
         assert!(outcome.unwrap().unwrap().is_ok());

@@ -1,0 +1,175 @@
+//! Every driver call that the Dreamcast core makes, so that the core itself
+//! needs no unsafe code. A [`Painter`] draws on a device that a host lends
+//! through the Retroflux SDK, or on one of the core's [`Own`]. The device is
+//! Vulkan's where there is one, and otherwise that of OpenGL ES 3.1.
+//!
+//! It draws one [`Frame`] at a time and waits for it, because the guest can
+//! read the result. That also means that nothing but the picture a host is
+//! still showing is ever in use when a buffer is written.
+#![allow(
+    unsafe_code,
+    reason = "graphics drivers have no safe interface, and this crate exists to confine them"
+)]
+
+mod gles;
+mod painter;
+mod shaders;
+mod texture;
+mod vulkan;
+
+pub use gles::Screen as GlesScreen;
+pub use painter::{Api, Context, Own, Painter};
+pub use retroflux_graphics::{
+    gles::{GlesContext, GlesFrame},
+    vulkan::{VkContext, VkFrame},
+};
+pub use texture::{ITEM, Item, Texture};
+pub use vulkan::Screen as VkScreen;
+
+use retroflux_sdk::GraphicsError;
+use std::{ops::Range, sync::Arc};
+
+type Result<T> = std::result::Result<T, GraphicsError>;
+
+/// Set to accept a driver that draws on the CPU, as in CI. It is far too slow
+/// to play on.
+const SOFTWARE_GPU: &str = "RETROFLUX_DC_SOFTWARE_GPU";
+
+/// Bytes of video memory.
+pub const RAM: usize = 8 << 20;
+/// Bytes of a [`Frame`]'s vertex: position, two texture coordinates, two base
+/// and offset colors, material.
+pub const VERTEX: usize = 48;
+
+/// The state that forces a new draw. Everything else travels by material.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct State {
+    /// The top byte of the TSP word: source factor, destination factor, then
+    /// whether to read from and write to the secondary buffer.
+    pub blend: u8,
+    /// The guest's comparison, where greater is nearer.
+    pub depth: u8,
+    /// Whether drawing replaces the depth.
+    pub write: bool,
+    /// The shader can drop pixels that pass the depth test.
+    pub rejects: bool,
+    /// Shadow volumes can reach it.
+    pub shadowed: bool,
+    /// It has a second set of parameters inside of a volume.
+    pub two_volume: bool,
+    /// Whether the volumes drawn after it can shadow it, if any are.
+    pub mark: Option<bool>,
+}
+
+impl State {
+    /// Whether it draws to the secondary buffer.
+    #[must_use]
+    pub fn writes_secondary(self) -> bool {
+        self.blend & 1 != 0
+    }
+    /// Whether its color comes from the secondary buffer.
+    #[must_use]
+    pub fn reads_secondary(self) -> bool {
+        self.blend & 2 != 0
+    }
+    /// Each triangle must see what the one before it wrote.
+    #[must_use]
+    pub fn feeds_itself(self) -> bool {
+        self.writes_secondary() && self.reads_secondary()
+    }
+}
+
+/// What to do next, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// Everything is infinitely far away again.
+    ClearDepth,
+    /// Draw these vertices as separate triangles.
+    Draw(State, Range<u32>),
+    /// Have these triangles find out what is inside of their volume. Only a
+    /// painter that [`casts`](Painter::casts) does.
+    Cast(Cast, Range<u32>),
+    /// Darken what is marked and in shadow, with vertices that cover it all.
+    Darken(Range<u32>),
+}
+
+/// What the triangles of a volume do to the pixels that they pass in front of,
+/// or to all that they cover.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cast {
+    /// Those in front turn inside to outside and back.
+    Toggle,
+    /// Those in front are inside.
+    Set,
+    /// The volume ends. What is inside is in shadow.
+    Include,
+    /// The volume ends. What is inside is not in shadow.
+    Exclude,
+}
+
+/// All that one render needs besides video memory. The layouts are those of
+/// the shaders next to this file, which check every index they use.
+#[derive(Clone, Copy)]
+pub struct Frame<'a> {
+    /// Width and height in pixels.
+    pub size: [u32; 2],
+    /// `Globals`.
+    pub globals: &'a [u8],
+    /// Fog table, then palette.
+    pub tables: &'a [u8],
+    /// [`VERTEX`] bytes each.
+    pub vertices: &'a [u8],
+    /// `Material` each.
+    pub materials: &'a [u8],
+    /// `Volume` each.
+    pub volumes: &'a [u8],
+    /// Which volumes reach which tile.
+    pub bins: &'a [u8],
+    /// The textures to decode first, an `Item` each.
+    pub items: &'a [Item],
+    /// Whether every texture has been decoded, or is about to be.
+    pub decoded: bool,
+    /// What to draw.
+    pub steps: &'a [Step],
+}
+
+/// A finished picture, for whoever shows it.
+#[derive(Clone, Default)]
+pub struct Picture {
+    /// In pixels.
+    pub width: u32,
+    /// In pixels.
+    pub height: u32,
+    /// Rows of 0xffRRGGBB words, top first, without gaps.
+    pub pixels: Arc<Vec<u32>>,
+}
+
+/// Bytes of a frame's `globals` and `tables`.
+const GLOBALS: usize = 96;
+const TABLES: usize = (128 + 1024) * 4;
+/// Every GPU can decode this many items at once.
+const MAX_ITEMS: usize = 65535;
+
+impl Frame<'_> {
+    /// The painters index by these.
+    fn check(&self) {
+        assert!(!self.size.contains(&0));
+        assert_eq!(self.globals.len(), GLOBALS);
+        assert_eq!(self.tables.len(), TABLES);
+        assert!(self.items.len() <= MAX_ITEMS);
+        for step in self.steps {
+            if let Step::Draw(_, range) | Step::Cast(_, range) | Step::Darken(range) = step {
+                let end = range.end as usize * VERTEX;
+                assert!(range.start <= range.end && end <= self.vertices.len());
+            }
+        }
+    }
+
+    /// Whether anything draws to the secondary buffer, or reads it.
+    fn uses_secondary(&self) -> bool {
+        self.steps.iter().any(|step| match step {
+            Step::Draw(state, _) => state.writes_secondary() || state.reads_secondary(),
+            _ => false,
+        })
+    }
+}

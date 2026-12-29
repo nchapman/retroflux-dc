@@ -1,8 +1,11 @@
 //! Draws one scene at a time and reads it back.
-use crate::{
-    Frame, RAM, Result, State, Step, VERTEX,
+use super::{
     memory::{Access, Buffer, Image, kinds, whole},
     shaders,
+};
+use crate::{
+    Frame, GLOBALS, RAM, Result, State, Step, TABLES, VERTEX,
+    shaders::{DECODE, DRAW, constants},
 };
 use naga::ShaderStage;
 use retroflux_graphics::vulkan::{
@@ -20,11 +23,6 @@ const COLOR: vk::Format = vk::Format::B8G8R8A8_UNORM;
 pub(crate) const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 /// How long to wait for the GPU before calling it stuck.
 const PATIENT: Duration = Duration::from_secs(10);
-/// Bytes of a frame's `globals` and `tables`.
-const GLOBALS: usize = 96;
-const TABLES: usize = (128 + 1024) * 4;
-/// Every GPU can decode this many items at once.
-const MAX_ITEMS: usize = 65535;
 
 /// What it draws to, all of one size. The first is the picture, and the second
 /// a buffer that a scene can blend with.
@@ -59,7 +57,7 @@ pub struct Painter {
     /// By whether to clear the color, then the depth.
     passes: [[vk::RenderPass; 2]; 2],
     vertex: vk::ShaderModule,
-    fragments: HashMap<[bool; 5], vk::ShaderModule>,
+    fragments: HashMap<[u32; 5], vk::ShaderModule>,
     /// By fixed state and whether every texture is decoded in advance.
     pipelines: HashMap<(State, bool), vk::Pipeline>,
     commands: vk::CommandPool,
@@ -216,7 +214,7 @@ impl Painter {
                 *pass = create_pass(device, color == 1, depth == 1)?;
             }
         }
-        let vertex = shaders::DRAW.compile(ShaderStage::Vertex, "vertex", &[])?;
+        let vertex = shaders::compile(&DRAW, ShaderStage::Vertex, "vertex", &[])?;
         self.vertex = shaders::module(device, &vertex)?;
         self.create_decoder(device)?;
         let pool = vk::CommandPoolCreateInfo::default()
@@ -303,7 +301,7 @@ impl Painter {
     }
 
     fn create_decoder(&mut self, device: &Device) -> Result<()> {
-        let code = shaders::DECODE.compile(ShaderStage::Compute, "decode", &[])?;
+        let code = shaders::compile(&DECODE, ShaderStage::Compute, "decode", &[])?;
         let module = shaders::module(device, &code)?;
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(shaders::stage(module, vk::ShaderStageFlags::COMPUTE))
@@ -346,10 +344,7 @@ impl Painter {
     }
 
     fn start(&mut self, context: &VkContext, frame: &Frame<'_>) -> Result<()> {
-        assert!(!frame.size.contains(&0));
-        assert_eq!(frame.globals.len(), GLOBALS);
-        assert_eq!(frame.tables.len(), TABLES);
-        assert!(frame.items.len() <= MAX_ITEMS);
+        frame.check();
         let device = self.device(context);
         let commands = self.drawing.begin(device)?;
         self.globals.write(0, frame.globals);
@@ -374,9 +369,7 @@ impl Painter {
             self.bind(device);
         }
         for step in frame.steps {
-            if let Step::Draw(state, range) = step {
-                let end = range.end as usize * VERTEX;
-                assert!(range.start <= range.end && end <= frame.vertices.len());
+            if let Step::Draw(state, _) = step {
                 self.prepare(device, *state, frame.decoded)?;
             }
         }
@@ -395,16 +388,17 @@ impl Painter {
         self.drawing.finish(self.device(context))
     }
 
-    /// The rows of the last picture, top first, as 0xAARRGGBB words.
+    /// Put the rows of the last picture in `out`, top first, as 0xAARRGGBB
+    /// words.
     ///
     /// # Panics
     /// While drawing.
-    #[must_use]
-    pub fn picture(&self) -> &[u32] {
+    pub fn read(&self, out: &mut Vec<u32>) {
         assert!(!self.drawing.pending, "the picture is not finished");
         let [width, height] = self.target.size;
         let bytes = width as usize * height as usize * 4;
-        bytemuck::cast_slice(&self.picture.bytes()[..bytes])
+        out.clear();
+        out.extend_from_slice(bytemuck::cast_slice(&self.picture.bytes()[..bytes]));
     }
 
     /// Give the device a little to do, so that it does not power down.
@@ -593,11 +587,11 @@ impl Painter {
         if self.pipelines.contains_key(&(state, decoded)) {
             return Ok(());
         }
-        let constants = shaders::constants(state, decoded);
-        let fragment = match self.fragments.entry(constants.map(|(_, on)| on)) {
+        let fixed = constants(state, decoded);
+        let fragment = match self.fragments.entry(fixed.map(|(_, on)| on)) {
             Entry::Occupied(module) => *module.get(),
             Entry::Vacant(place) => {
-                let code = shaders::DRAW.compile(ShaderStage::Fragment, "fragment", &constants)?;
+                let code = shaders::compile(&DRAW, ShaderStage::Fragment, "fragment", &fixed)?;
                 *place.insert(shaders::module(device, &code)?)
             }
         };
@@ -686,11 +680,7 @@ impl Painter {
         let unread = (vk::ImageLayout::UNDEFINED, Moment::START);
         transition(device, commands, target.copy.handle, unread, SAMPLED);
         // Buffers start out black and infinitely far away.
-        let secondary = frame.steps.iter().any(|step| match step {
-            Step::Draw(state, _) => state.writes_secondary() || state.reads_secondary(),
-            Step::ClearDepth => false,
-        });
-        if secondary {
+        if frame.uses_secondary() {
             self.begin_pass(device, commands, 1, [true; 2]);
             // SAFETY: that pass is open.
             unsafe { device.cmd_end_render_pass(commands) };
@@ -699,6 +689,10 @@ impl Painter {
         let mut clear_depth = true;
         let mut steps = frame.steps.iter().peekable();
         while let Some(step) = steps.peek() {
+            debug_assert!(
+                !matches!(step, Step::Cast(..) | Step::Darken(_)),
+                "the scene asks `casts` first"
+            );
             let Step::Draw(first, _) = step else {
                 clear_depth = true;
                 steps.next();
@@ -718,7 +712,7 @@ impl Painter {
                 Step::Draw(s, _) => {
                     usize::from(s.writes_secondary()) == into && s.reads_secondary() == from
                 }
-                Step::ClearDepth => false,
+                _ => false,
             }) {
                 let pipeline = self.pipelines[&(*state, frame.decoded)];
                 let count = range.end - range.start;

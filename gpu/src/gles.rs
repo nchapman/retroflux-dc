@@ -1,0 +1,24 @@
+//! Drawing with OpenGL ES 3.1.
+mod own;
+mod painter;
+mod present;
+mod shaders;
+mod textures;
+
+pub(crate) use own::Own;
+pub(crate) use painter::Painter;
+pub use present::Screen;
+
+use crate::Result;
+use retroflux_graphics::gles::glow::{self, HasContext};
+
+/// What went wrong since the last call, if anything did.
+fn check(gl: &glow::Context) -> Result<()> {
+    // SAFETY: the context is current.
+    match unsafe { gl.get_error() } {
+        glow::NO_ERROR => Ok(()),
+        glow::OUT_OF_MEMORY => Err("the GPU is out of memory".into()),
+        glow::CONTEXT_LOST => Err("the GPU was lost".into()),
+        error => Err(format!("OpenGL ES error {error:#x}").into()),
+    }
+}
