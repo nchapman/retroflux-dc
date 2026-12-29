@@ -1,7 +1,7 @@
 # Recompiler plan
 
 Translate SH-4 code to host code with the SDK's
-[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/fe9f8cdded678e80d80805c0876a764c3e29cb2a/crates/retroflux-recompiler/README.md),
+[retroflux-recompiler](https://github.com/nchapman/retroflux/blob/e2672eebf1f6de9f8e42c247cba932524b676145/crates/retroflux-recompiler/README.md),
 which already runs PSX. **Goal: less CPU time than pinned Flycast in every
 measured game on the reference handheld board, and full speed there.** The
 interpreter stays: it defines what is right, runs what the recompiler declines

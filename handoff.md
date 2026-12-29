@@ -59,7 +59,7 @@ The goal is 60 fps in play on a board that has only OpenGL ES. Pictures per seco
 | Virtua Tennis | 42.2 | 20.8 | 50 | 23 |
 | Power Stone | 34.6 | 38.2 | 36 | 34 |
 
-Dynamite Cop is left out: its saved state was taken while the game was paused, so it needs a new one. These need the toolkit's EGL fences ([retroflux#51](https://github.com/nchapman/retroflux/pull/51)), which `Cargo.toml` pins.
+Dynamite Cop is left out: its saved state was taken while the game was paused, so it needs a new one. These need the toolkit's EGL fences, from [retroflux#51](https://github.com/nchapman/retroflux/pull/51).
 
 Open, in order:
 
