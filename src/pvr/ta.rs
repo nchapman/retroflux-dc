@@ -2,11 +2,14 @@
 //! belongs to the first global parameter, not to each subsequent packet.
 //!
 //! What arrives is only kept, and followed far enough to know when a list
-//! ends. Whoever draws it makes the geometry, on another thread. Flycast
+//! ends. The geometry is made on other threads: from most of it while the rest
+//! arrives, and from what is left by whoever draws it. Flycast
 //! 6c97987, core/hw/pvr/ta.cpp and ta_ctx.cpp, divides the work there too.
 use super::{Pvr, Words, narrow};
+use ahead::{Ahead, Helper, Raw};
 use std::collections::BTreeMap;
 
+mod ahead;
 mod state;
 
 type Packet = [u32; 16];
@@ -115,7 +118,9 @@ pub(super) struct Pass {
     pub keep_z: bool,
     pub shared: bool,
     /// What has arrived since `triangles` were made. It counts in `bytes`.
-    raw: Vec<[u8; 32]>,
+    raw: Raw,
+    /// How much of that is parsed already.
+    ahead: Ahead,
     /// The parser as it was before that, once it has gone on to something else.
     parser: Option<Box<Parser>>,
     /// The stream was still open when the render started, so the TA wants the
@@ -133,6 +138,7 @@ pub(super) struct Ta {
     tracker: Tracker,
     /// The parser went along with a render, and nothing has reset it since.
     lending: bool,
+    helper: Helper,
 }
 /// As much of a parser as decides how long packets are and when lists end.
 #[derive(Clone, Copy, Default)]
@@ -216,12 +222,21 @@ impl Pass {
     }
 
     fn parse_with(&mut self, parser: &mut Parser) {
-        let raw = std::mem::take(&mut self.raw);
+        let mut raw = std::mem::take(&mut self.raw);
         // It counts them again.
         self.bytes -= 32 * raw.len();
-        parser.feed(raw.as_flattened(), self);
+        let mut done = 0;
+        if let Some((chunks, made)) = self.ahead.take() {
+            let pass;
+            (*parser, pass) = *made;
+            (self.bytes, self.triangles) = (pass.bytes, pass.triangles);
+            done = chunks;
+        }
+        for bursts in raw.after(done) {
+            parser.feed(bursts.as_flattened(), self);
+        }
+        raw.clear();
         self.raw = raw;
-        self.raw.clear();
     }
 
     /// Start over, with the same memory.
@@ -233,7 +248,7 @@ impl Pass {
     }
 
     pub fn into_buffers(self) -> Buffers {
-        (self.triangles, self.raw)
+        (self.triangles, self.raw.into_buffer())
     }
 }
 /// The parser as a pass leaves it.
@@ -277,15 +292,20 @@ impl Ta {
             let irq = self.tracker.follow(burst.word(0));
             debug_assert_eq!(irq, 0, "it ends a list");
         }
-        ctx.raw.extend_from_slice(bursts);
+        ctx.raw.extend(bursts);
         ctx.bytes += bytes;
+        if ctx.raw.is_plenty() {
+            ctx.hand_over(&self.parser, &mut self.helper);
+        }
         true
     }
 
     #[cfg(test)]
-    pub fn kept(&self) -> &[[u8; 32]] {
+    pub fn kept(&self) -> Vec<[u8; 32]> {
         let current = self.current.and_then(|k| self.contexts.get(&k));
-        current.map_or(&[], |pass| &pass.raw)
+        current.map_or_else(Vec::new, |pass| {
+            pass.raw.after(0).flatten().copied().collect()
+        })
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> u32 {
@@ -308,6 +328,9 @@ impl Ta {
                 ctx.bytes += 32;
                 rest = after;
             }
+            if ctx.raw.is_plenty() {
+                ctx.hand_over(&self.parser, &mut self.helper);
+            }
         }
         if !rest.is_empty() {
             ctx.parse_with(&mut self.parser);
@@ -315,6 +338,11 @@ impl Ta {
             self.tracker = Tracker::of(&self.parser);
         }
         irq
+    }
+
+    /// Leave nothing running. What is made already stays.
+    pub fn rest(&mut self) {
+        self.helper.rest();
     }
 
     /// Take the parser back from a pass that was drawn.
@@ -656,7 +684,7 @@ impl Pvr {
             && pass.raw.is_empty()
             && let Some(buffers) = self.queue.take_buffers()
         {
-            (pass.triangles, pass.raw) = buffers;
+            (pass.triangles, pass.raw) = (buffers.0, Raw::with_buffer(buffers.1));
         }
         pass.rewound = pass.bytes != 0;
         let (region, size) = self.regions(vram);
@@ -863,6 +891,60 @@ mod tests {
             assert_eq!(late.contexts[&0].triangles.len(), 0);
             assert!(saved(&early) == saved(&late), "{seed}");
         }
+    }
+
+    #[test]
+    fn a_head_start_changes_nothing() {
+        for seed in 1..60 {
+            let bytes = stream(seed);
+            let (first, rest) = bytes.split_at(bytes.len() / 64 * 32);
+            let mut plain = open();
+            plain.feed(&bytes);
+            // Copies have none, whenever they are made.
+            let mut ahead = open();
+            ahead.feed(first);
+            let mut copy = ahead.clone();
+            for ta in [&mut ahead, &mut copy] {
+                for bursts in rest.chunks(32 * 9) {
+                    ta.feed(bursts);
+                }
+            }
+            for ta in [&plain, &ahead, &copy] {
+                assert!(ta.contexts[&0].triangles.is_empty());
+            }
+            assert!(ahead.contexts[&0].ahead.is_begun());
+            for ta in [&mut plain, &mut ahead, &mut copy] {
+                ta.parse();
+            }
+            assert!(plain.contexts[&0].triangles.len() > 5);
+            assert!(saved(&plain) == saved(&ahead), "{seed}");
+            assert!(saved(&plain) == saved(&copy), "{seed}");
+        }
+    }
+
+    /// The guest may go back and forth between lists before it draws any.
+    #[test]
+    fn head_starts_of_several_passes_do_not_mix() {
+        let (first, second) = (stream(1), stream(2));
+        let alone = |bytes: &[u8]| {
+            let mut ta = open();
+            ta.feed(bytes);
+            ta.parse();
+            saved(&ta)
+        };
+        let expected = [alone(&first), alone(&second)];
+        let (mut a, mut b) = (open(), open());
+        for (one, other) in first.chunks(32 * 10).zip(second.chunks(32 * 10)) {
+            a.feed(one);
+            b.feed(other);
+        }
+        // The later one first, while the other is still under way.
+        b.parse();
+        let dropped = a.clone();
+        drop(b.clone());
+        a.parse();
+        drop(dropped);
+        assert!([saved(&a), saved(&b)] == expected);
     }
 
     #[test]

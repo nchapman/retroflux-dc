@@ -44,6 +44,7 @@ spans! {
     RenderGpu => "render.gpu",
     RenderCopy => "render.copy_back",
     RenderPack => "render.pack",
+    Lists => "lists.parse",
     Sound => "sound.run",
     Disc => "disc.decode",
 }

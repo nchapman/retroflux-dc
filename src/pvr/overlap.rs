@@ -193,6 +193,7 @@ impl Pvr {
 
     pub(crate) fn end_field(&mut self, vram: &mut Vram) {
         self.queue.enabled = false;
+        self.ta.rest();
         self.land(vram);
         self.finish_render();
         self.queue.rest();

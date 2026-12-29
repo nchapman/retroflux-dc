@@ -141,6 +141,7 @@ impl Field for Pass {
             shared,
             triangles,
             raw: _, // Parsed by then.
+            ahead: _,
             parser: _,
             lent: _,
         } = self;

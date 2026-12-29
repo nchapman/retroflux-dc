@@ -1,13 +1,14 @@
 # Threads and when state is valid
 
-The thread that calls the core runs the SH-4, timers, DMA and display list
-parsing. Three workers help it. The guest, saved states, video and audio are the
+The thread that calls the core runs the SH-4, timers and DMA, and follows
+display lists as far as to know where they end. Four workers help it. The guest, saved states, video and audio are the
 same whatever the host's scheduling, and every worker is at rest when a public
 call returns, even after a fault or a panic.
 
 | Worker | Works on | Host thread meets it at |
 | --- | --- | --- |
 | `dc-render`, `src/pvr/overlap.rs` | A latched copy of registers, passes and changed VRAM | `Pvr::land`, `land_at`, `finish_render` |
+| `dc-lists`, `src/pvr/ta/ahead.rs` | Copies of what has arrived of a display list | Never: `dc-render` takes what it made |
 | `dc-sound`, `src/sound/deferred.rs` | The sound state itself, ahead of the clock | `Deferred::settle`, `irq` |
 | `dc-disc`, `src/gdrom/media.rs` | Compressed hunks of an unchanging image | `Cache::load` |
 
@@ -23,7 +24,7 @@ call returns, even after a fault or a panic.
 | Timers and device clocks | At a deadline. Between them the SH-4 runs ahead; see `src/board/ahead.rs`. | Accesses that need the clock end the run first. |
 
 Never branch on whether a worker has finished unless both ways give the guest
-the same result. `Board::begin_field` starts all three and `Board::end_field`
+the same result. `Board::begin_field` starts them and `Board::end_field`
 stops them; a new worker belongs there too.
 
 ## Failures

@@ -217,7 +217,7 @@ impl Subject for Subjected {
         let code = self.board.ram()[window(CODE)].to_vec();
         let data = self.board.ram()[window(DATA)].to_vec();
         let vram = self.board.vram()[..0x4000].to_vec();
-        let list = self.board.kept().to_vec();
+        let list = self.board.kept();
         let raised = self.board.read32(0xa05f_6900).unwrap();
         let [low, high] =
             [QUEUE, QUEUE | 0x80_0000].map(|at| self.board.ram()[window(at)].to_vec());

@@ -110,7 +110,7 @@ impl Board {
         &self.vram
     }
     #[cfg(test)]
-    pub(crate) fn kept(&self) -> &[[u8; 32]] {
+    pub(crate) fn kept(&self) -> Vec<[u8; 32]> {
         self.pvr.kept()
     }
 

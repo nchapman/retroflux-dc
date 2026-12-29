@@ -375,7 +375,7 @@ impl Pvr {
 
     /// What the TA has for the current list, as it arrived.
     #[cfg(test)]
-    pub(crate) fn kept(&self) -> &[[u8; 32]] {
+    pub(crate) fn kept(&self) -> Vec<[u8; 32]> {
         self.ta.kept()
     }
 
