@@ -152,10 +152,17 @@ impl Parts {
         })
     }
 
-    /// The bytes that one comes from, as a start and a length.
+    /// The bytes that one comes from, as a start and a length. They overlap if
+    /// rows are longer than the stride.
     fn extent(self, part: u32) -> (usize, usize) {
-        let len = self.texels as usize * bits(self.texture) / 8;
-        (self.texture.base() + part as usize * len, len)
+        let bytes = |texels: u32| texels as usize * bits(self.texture) / 8;
+        let beyond = if self.texture.planar() {
+            self.texture.size(0)[0].saturating_sub(self.texture.stride())
+        } else {
+            0
+        };
+        let start = self.texture.base() + part as usize * bytes(self.texels);
+        (start, bytes(self.texels + beyond))
     }
 
     fn area(self, part: u32) -> Area {
@@ -810,6 +817,34 @@ mod tests {
                 pixels(gl, name, texture.size(0))
             });
             assert!(old_pixels == new_pixels, "{texture:?}");
+            old.destroy(gl);
+            new.destroy(gl);
+        }
+    }
+
+    #[test]
+    fn rows_longer_than_the_stride_are_decoded_again_where_they_overlap() {
+        let own = Own::open().unwrap();
+        let gl = own.context().gl();
+        // 1024 texels in rows that begin 640 apart.
+        let (tsp, tcw, stride) = (7 << 3 | 6, 1 << 27 | STRIDED, 640);
+        let size = Texture::new(tsp, tcw, stride as usize).size(0);
+        for page in 0..16 {
+            let mut old = Textures::default();
+            old.begin(gl, palette());
+            old.find(gl, tsp, tcw, stride).unwrap();
+            let mut new = Textures::default();
+            for textures in [&mut old, &mut new] {
+                textures.write(page * PAGE, &[0x5a; PAGE]);
+                textures.begin(gl, palette());
+            }
+            let entry = old.entries.values().next().unwrap();
+            assert!(matches!(entry.stale, Stale::Parts(_)), "page {page}");
+            let [old_pixels, new_pixels] = [&mut old, &mut new].map(|textures| {
+                let name = textures.find(gl, tsp, tcw, stride).unwrap();
+                pixels(gl, name, size)
+            });
+            assert!(old_pixels == new_pixels, "page {page}");
             old.destroy(gl);
             new.destroy(gl);
         }

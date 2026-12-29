@@ -824,6 +824,63 @@ fn opengl_es_decodes_what_vulkan_does() {
     });
 }
 
+/// Textures whose colors are looked up and filtered while drawing, over every
+/// edge and with two palettes in one scene.
+#[cfg(target_os = "linux")]
+#[test]
+fn opengl_es_filters_palettes_as_vulkan_does() {
+    use retroflux_dc_gpu::Api;
+    let mut p = Pvr::default();
+    let mut vram = noisy_vram();
+    regs(
+        &mut p,
+        &mut vram,
+        &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16), (0x108, 3)],
+    );
+    for entry in 0..1024u32 {
+        p.write(
+            0x1000 + entry * 4,
+            entry.wrapping_mul(0x9e37_79b9),
+            &mut vram,
+        );
+    }
+    let mut machines = [Api::Vulkan, Api::Gles].map(|api| {
+        let mut p = p.clone();
+        p.set_gpu(Gpu::spawn_with(Some(api)).unwrap());
+        (p, vram.clone())
+    });
+    for format in [5, 6] {
+        for size in [0, 1 << 3, 1] {
+            // Clamp and mirror each axis, or neither.
+            for edges in 0..16 {
+                let tsp = 1 << 13 | edges << 15 | size;
+                let texel = [size >> 3, size & 7].map(|n| 1. / (8u32 << n) as f32);
+                // From well before the texture to well after it.
+                let step = texel.map(|n| n * 0.37);
+                let uv = texel.map(|n| n * -1.45);
+                let banks = [17, 38].map(|bank| format << 27 | bank << 21 | 0x1000);
+                let mut both = banks.map(|tcw| textured_corner(tsp, tcw, uv, step));
+                // The second covers less.
+                (both[1].v[1].x, both[1].v[2].y) = (32., 32.);
+                for v in &mut both[1].v {
+                    v.z = 2.;
+                }
+                let [vulkan, gles] = machines.each_mut().map(|(p, vram)| {
+                    let mut pass = ta::Pass::default();
+                    pass.triangles = both.to_vec().into();
+                    p.draw_now(vram, &[pass]).pixels.into_vec()
+                });
+                for (i, (a, b)) in vulkan.iter().zip(&gles).enumerate() {
+                    assert!(
+                        alike(*a, *b, 2),
+                        "{a:08x} {b:08x} format {format} size {size:o} edges {edges:04b} at {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_scene_of_very_many_textures_is_drawn() {
     let (mut p, _) = setup();
