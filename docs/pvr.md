@@ -1,15 +1,16 @@
 # Dreamcast PowerVR2 (CLX2)
 
 `src/pvr.rs` owns the register file, beam, render deadline and YUV converter.
-`src/pvr/gpu.rs` draws every render on the host GPU through Vulkan and reads the
-picture back, because the guest can use it as a texture. There is no software
-renderer: the first frame fails with an error when there is no usable GPU.
+`src/pvr/gpu.rs` draws every render on the host GPU, through Vulkan or OpenGL ES.
+The guest can read the picture or use it as a texture, so it can always be
+fetched. There is no software renderer: the first frame fails with an error when
+there is no usable GPU.
 This is not a claim of gameplay parity, and there is no game-specific path.
 
 ## Whose device
 
-The core says that it can draw on a Vulkan device or hand over XRGB8888 pixels,
-and the host picks one for as long as a disc is loaded.
+The core says that it can draw on a Vulkan or OpenGL ES 3.1 device or hand over
+XRGB8888 pixels, and the host picks one for as long as a disc is loaded.
 
 - **The host lends its device.** Only the host's thread may use that, and only
   during a frame. So `frontend/display.rs` runs the machine for that frame on a
@@ -17,7 +18,9 @@ and the host picks one for as long as a disc is loaded.
   back before the frame ends. The finished picture is drawn over the host's
   frame, or black if there is none yet.
 - **The host takes pixels.** A thread of ours, `dc-render`, opens a device that
-  every machine in the process shares, and closes it after the last one. A
+  every machine in the process shares, and closes it after the last one. It tries
+  Vulkan, then OpenGL ES; `RETROFLUX_DC_GPU` set to `vulkan` or `gles` tries only
+  that. A
   driver that draws on the CPU does not count unless
   `RETROFLUX_DC_SOFTWARE_GPU` is set, as in CI. On macOS this needs MoltenVK.
 
@@ -25,11 +28,36 @@ and the host picks one for as long as a disc is loaded.
 the device. If a device of ours is lost it is opened again and the render
 repeated. If the host's is lost the frame fails, and the host decides.
 
-All driver calls are in the `vulkan/` crate, because `ash` is unsafe to call.
-The core itself denies unsafe code. Shaders are WGSL, which naga checks and
-turns into SPIR-V when they are first needed. `mise run test:vulkan` repeats the
-drawing tests under the Khronos validation layer, and fails if that finds an
-error or does not load. Run it after changing that crate.
+All driver calls are in the `gpu/` crate, because they are unsafe. Shaders are
+WGSL, which naga checks and turns into SPIR-V or GLSL ES when they are first
+needed. After changing that crate, run both:
+
+- `mise run test:vulkan` repeats the drawing tests under the Khronos validation
+  layer, and fails if that finds an error or does not load.
+- `mise run test:gles` repeats them with OpenGL ES, on Linux.
+
+## OpenGL ES
+
+This is for small boards, whose GPUs have few cores and whose drivers may have no
+Vulkan. It takes the same `Frame`, but does the work where such a GPU is good at
+it. The driver has to have `GL_EXT_clip_control`.
+
+- **Textures** are decoded on the CPU and are real textures, filtered by the GPU.
+  It has its own weights and level selection, so a filtered pixel may differ a
+  little from Vulkan's. In ten games up to 0.6% of pixels differed by more than
+  24 levels from all of their neighbours there, all at edges and in distant
+  textures.
+- **Programs** are made for what a draw needs, not one for everything. A new one
+  takes the driver a few milliseconds the first time.
+- **Shadow volumes** use the stencil buffer where the scene allows.
+- **Pictures stay on the GPU.** A pass writes the rows to a buffer that stays
+  mapped (`GL_EXT_buffer_storage`), and the screen is drawn from there. Memory
+  that the GPU shares can be uncached for the CPU: a Mali-G31 board takes 11 ms to
+  copy one picture out of it. So scaling, packing and cropping are left as
+  `Later` and `Pixels` for whoever looks first. That may be another thread, after
+  waiting for the picture's fence. A picture outlives its device: `destroy` saves
+  those that something still refers to. Without the extension every picture is
+  copied at once.
 
 ## Board contract
 
@@ -112,7 +140,7 @@ background comes from PARAM_BASE and the ISP tag, not the video border color.
 
 During `run_field`, one display render can overlap SH-4 execution. STARTRENDER
 latches registers, the parsed passes and the VRAM pages that changed since the
-last render. The thread with the device draws, reads back and packs the picture; only the
+last render. The thread with the device draws and packs the picture; only the
 stepping thread may swap it or write live VRAM. Once the guest's render time is
 up the machine waits for the picture only when something touches the picture's
 memory, starts another render, changes the display address, or ends the field.
@@ -128,12 +156,12 @@ about three draws per frame. It applies culling and minimum-Z sorting, keeps
 opaque and punch-through before translucent geometry, and draws a two-volume
 polygon once per side when the sides blend differently.
 
-`vulkan/src/pvr.wgsl` shades. Depth is reciprocal W scaled by a power of two in a
+`gpu/src/pvr.wgsl` shades for Vulkan and `gpu/src/gles/draw.wgsl` for OpenGL ES. Depth is reciprocal W scaled by a power of two in a
 32-bit float buffer. Colors and texture coordinates are multiplied by it and
 divided per pixel. Filtering is trilinear
 with up to two taps along the longer axis, as the reference recordings use.
 
-`vulkan/src/decode.wgsl` turns a texture into one word per texel the first time a
+For Vulkan, `gpu/src/decode.wgsl` turns a texture into one word per texel the first time a
 scene uses it, whether it is VQ, twiddled, planar, strided, paletted, YUV422 or
 mipmapped. The words keep the guest's precision, and paletted ones hold the
 index, so palette writes cost nothing. `gpu/textures.rs` decodes a texture again
@@ -141,7 +169,7 @@ when any page under it has been uploaded since. When a scene has more textures
 than fit, `pvr.wgsl` reads all of them from VRAM through the same
 `texture.wgsl`, with the same result.
 
-Shadow volumes are tested per fragment against a list of volume triangles for
+With Vulkan, shadow volumes are tested per fragment against a list of volume triangles for
 each 32×32 tile. A volume closes with the last triangle of a header whose
 instruction is inside or outside; faces of one that never closes count for
 nothing.
@@ -196,7 +224,7 @@ The comparison exposed packed RGB888 row alignment and RGB555/565 low-bit
 expansion differences. The tests also exercise render timing, cloned and
 restored mid-transfer state, geometry, clipping, depth, modifiers, sorting,
 scaling, palette/stride/mips and RTT followed by textured draw and scanout.
-They draw on the GPU, so they need an adapter; Mesa's lavapipe is enough.
+They draw on the GPU, so they need an adapter; Mesa's software drivers are enough.
 
 ## Remaining limits
 

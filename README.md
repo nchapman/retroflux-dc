@@ -3,7 +3,7 @@
 A Sega Dreamcast emulator core in Rust, ported from
 [Flycast](https://github.com/flyinghead/flycast) for Retroflux and libretro.
 It recompiles SH-4 code, or interprets it where that is not possible, interprets
-the ARM7, draws on the GPU with Vulkan and starts discs without BIOS files.
+the ARM7, draws on the GPU with Vulkan or OpenGL ES 3.1 and starts discs without BIOS files.
 
 Work in progress: it runs commercial games, but no frozen acceptance suite
 confirms that it matches Flycast yet. See the [handoff](handoff.md) for speed
@@ -12,12 +12,12 @@ and known differences, the [port plan](PLAN.md) for scope and the
 
 `src/system.rs` owns the machine, `src/lib.rs` adapts it to the
 [Retroflux SDK](https://github.com/nchapman/retroflux/blob/c23d975564aaa5f24d4db1fd04fb2b0b430bc747/CORE_SDK.md),
-`libretro/` exports the same implementation, and `vulkan/` holds all driver
-calls and thus all unsafe code of the machine. The checks need no ROM or
-reference core, but drawing needs a Vulkan driver.
+`libretro/` exports the same implementation, and `gpu/` holds all driver calls.
+The checks need no ROM or reference core, but drawing needs a Vulkan driver, or
+one for OpenGL ES 3.1 on Linux.
 
 Install mise and a C compiler/linker. On Linux also install `pkg-config`,
-`libasound2-dev`, `libudev-dev` and a Vulkan driver such as
+`libasound2-dev`, `libudev-dev` and graphics drivers such as
 `mesa-vulkan-drivers`. macOS has no Vulkan of its own: `brew install
 molten-vk`. Review `mise.toml`, then run:
 

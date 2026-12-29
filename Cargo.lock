@@ -776,6 +776,7 @@ dependencies = [
  "retroflux-core",
  "retroflux-graphics",
  "retroflux-libretro-sys",
+ "retroflux-video",
  "sevenz-rust2",
  "thiserror",
  "zip",

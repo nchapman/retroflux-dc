@@ -38,9 +38,9 @@ Known differences from Flycast in the diagnostic recordings:
 
 ### The GPU
 
-All drawing is Vulkan, on the device that a Retroflux host lends or on one of the core's own. See "Whose device" in `docs/pvr.md`. On macOS that needs MoltenVK or a Vulkan loader, such as from `brew install molten-vk`. All `unsafe` code is in the `vulkan/` crate; the core itself still denies it.
+Drawing is Vulkan, or OpenGL ES 3.1 where there is no Vulkan, on the device that a Retroflux host lends or on one of the core's own. See "Whose device" and "OpenGL ES" in `docs/pvr.md`. macOS has only Vulkan, and needs MoltenVK or a Vulkan loader for it, such as from `brew install molten-vk`. All driver calls are in the `gpu/` crate.
 
-Moving there from wgpu changed the time per frame by less than the noise. It also changed some pixels by one level out of 255 in Mars Matrix and Soulcalibur, from how the shaders are compiled, so older digests of those do not match. Run `mise run test:vulkan` after changing anything in `vulkan/`.
+Moving there from wgpu changed the time per frame by less than the noise. It also changed some pixels by one level out of 255 in Mars Matrix and Soulcalibur, from how the shaders are compiled, so older digests of those do not match. Run `mise run test:vulkan` and, on Linux, `mise run test:gles` after changing anything in `gpu/`.
 
 ### Caches are not emulated
 

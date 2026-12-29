@@ -164,10 +164,9 @@ Each ends with the checks above and a time on the board.
 
 ## Checking
 
-- Compare correctness and drawing on the Mac, with Vulkan. The board is for CPU
-  time only: its GPU has no supported Vulkan driver, and this core draws with
-  nothing else. **Playing on such a board needs a GLES renderer**, which is not
-  part of this plan.
+- Compare correctness and drawing on the Mac, with Vulkan. The board is for time
+  only. Its GPU has no supported Vulkan driver, so it draws with
+  [OpenGL ES](pvr.md#opengl-es).
 - Time against Flycast alternately, on the same windows, at least three rounds.
 - Count instructions to explain a result, never as the result.
 - Digests can differ between ARM and x86-64 in one rare rounding case, described

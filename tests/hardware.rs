@@ -1,4 +1,5 @@
-//! A host that lends its Vulkan device sees what one that takes pixels does.
+//! A host that lends its device sees what one that takes pixels does. Either
+//! way that is Vulkan's, or OpenGL ES's if `RETROFLUX_DC_GPU` is `gles`.
 use native_retroflux_dc::{Core, REVERSE};
 use retroflux_audio::AudioRecorder;
 use retroflux_core::{AvInfo, AvSink, VideoSink};
@@ -16,7 +17,15 @@ mod tile;
 type Lent = OffscreenVideo<FrameRecorder>;
 type Host<V, A = LatestAv> = TestHost<Core, V, AudioRecorder, A>;
 
+fn uses_gles() -> bool {
+    std::env::var("RETROFLUX_DC_GPU").is_ok_and(|kind| kind == "gles")
+}
+
 fn lent() -> Lent {
+    #[cfg(target_os = "linux")]
+    if uses_gles() {
+        return OffscreenVideo::with_api(FrameRecorder::default(), HardwareApi::OffscreenGles);
+    }
     OffscreenVideo::with_api(FrameRecorder::default(), HardwareApi::Vulkan)
 }
 
@@ -37,7 +46,12 @@ fn shown(video: &FrameRecorder) -> (u32, u32, Vec<u32>) {
 }
 
 fn assert_same<A: AvSink>(pixels: &mut Host<FrameRecorder, A>, device: &mut Host<Lent, A>) {
-    assert!(matches!(device.video.backend(), Some(Api::Vulkan(_))));
+    let same_kind = match device.video.backend() {
+        Some(Api::Gles(_)) => uses_gles(),
+        Some(Api::Vulkan(_)) => !uses_gles(),
+        _ => false,
+    };
+    assert!(same_kind);
     assert!(shown(&pixels.video) == shown(device.video.inner()));
     assert!(pixels.audio.samples() == device.audio.samples());
     assert!(pixels.session().system_ram() == device.session().system_ram());

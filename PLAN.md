@@ -72,8 +72,8 @@ Implement behavior in Rust, not a transcription of upstream code.
 
 The [Linux frontend](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/architecture.md#hardware-transfer-and-effects)
 can host hardware cores. Dreamcast now [draws on the GPU](docs/pvr.md), on the
-host's Vulkan device if it lends one, and reads each picture back into guest
-memory. Its software renderer is gone. Steps 1 and 2 describe what that has to keep proving:
+host's Vulkan or OpenGL ES device if it lends one, and each picture reaches
+guest memory once something needs it there. Its software renderer is gone. Steps 1 and 2 describe what that has to keep proving:
 
 1. Render an original textured triangle and an asymmetric color pattern
    offscreen. Read back the same frame for the SDK, Lab and libretro; test

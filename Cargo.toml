@@ -53,7 +53,7 @@ retroflux-dc-gpu.workspace = true
 [dev-dependencies]
 retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
 retroflux-compare = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747" }
-retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747", features = ["vulkan"] }
+retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747", features = ["gles", "vulkan"] }
 retroflux-audio = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747", default-features = false }
 retroflux-video = { git = "https://github.com/nchapman/retroflux.git", rev = "c23d975564aaa5f24d4db1fd04fb2b0b430bc747", default-features = false }
 tempfile = "3"
