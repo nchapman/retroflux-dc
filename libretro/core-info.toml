@@ -2,5 +2,6 @@ id = "retroflux_dc"
 expected_name = "retroflux-dc"
 display_name = "Sega Dreamcast (retroflux-dc)"
 systemname = "Sega Dreamcast"
+license = "GPL-2.0-only"
 supports_no_game = true
 savestate = true

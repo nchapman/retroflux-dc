@@ -5,13 +5,19 @@ A Sega Dreamcast emulator core in Rust, ported from
 It recompiles SH-4 code, or interprets it where that is not possible, interprets
 the ARM7, draws on the GPU with Vulkan or OpenGL ES 3.1 and starts discs without BIOS files.
 
+[Download the v0.1.0 technical preview](https://github.com/nchapman/retroflux-dc/releases/tag/v0.1.0).
+Verify the ZIP against `SHA256SUMS`. Extract the library and its `.info` file
+for your libretro frontend, then open your own Dreamcast CHD. The Android
+library is not an APK. For complete source and offline build instructions,
+use the matching `source-vendored.tar.gz` archive. Keep the GPL and notices.
+
 Work in progress: it runs commercial games, but no frozen acceptance suite
 confirms that it matches Flycast yet. See the [handoff](handoff.md) for speed
 and known differences, the [port plan](PLAN.md) for scope and the
 [roadmap](ROADMAP.md) for what comes next.
 
 `src/system.rs` owns the machine, `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/f915a925e1116ab32f582f3c9c6f746bf845243a/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/1f078270a3d43083b900229e40a10fb12e00f94d/CORE_SDK.md),
 `libretro/` exports the same implementation, and `gpu/` holds all driver calls.
 The checks need no ROM or reference core, but drawing needs a Vulkan driver, or
 one for OpenGL ES 3.1 on Linux.
