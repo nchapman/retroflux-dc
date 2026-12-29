@@ -17,6 +17,9 @@ XRGB8888 pixels, and the host picks one for as long as a disc is loaded.
   thread of its own, `dc-sh4`, while the host's thread draws. The machine is
   back before the frame ends. The finished picture is drawn over the host's
   frame, or black if there is none yet.
+  If the host's driver draws on the CPU but there is a GPU that we can open
+  ourselves, that draws, and the host's device only shows the picture. A host
+  built for desktop OpenGL does this on boards whose GPU has only OpenGL ES.
 - **The host takes pixels.** A thread of ours, `dc-render`, opens a device that
   every machine in the process shares, and closes it after the last one. It tries
   Vulkan, then OpenGL ES; `RETROFLUX_DC_GPU` set to `vulkan` or `gles` tries only

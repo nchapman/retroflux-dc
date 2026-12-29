@@ -1,9 +1,10 @@
 //! One interface to either kind of device.
 use crate::{
-    Frame, GlesContext, Pixels, Result, VkContext,
+    Frame, GlesContext, Pixels, Result, SOFTWARE_GPU, VkContext,
     gles::{Own as GlesOwn, Painter as GlesPainter},
     vulkan::{Own as VkOwn, Painter as VkPainter},
 };
+use retroflux_graphics::Acceleration;
 
 /// Set to `gles` or `vulkan` to try nothing else.
 const KIND: &str = "RETROFLUX_DC_GPU";
@@ -24,6 +25,18 @@ pub enum Context<'a> {
     Vulkan(&'a VkContext),
     /// OpenGL ES 3.1, current on this thread.
     Gles(&'a GlesContext),
+}
+
+impl Context<'_> {
+    /// Whether the driver draws on the CPU, and nobody asked for that.
+    #[must_use]
+    pub fn is_too_slow(self) -> bool {
+        let acceleration = match self {
+            Self::Vulkan(context) => context.acceleration(),
+            Self::Gles(context) => context.acceleration(),
+        };
+        acceleration == Acceleration::Software && std::env::var_os(SOFTWARE_GPU).is_none()
+    }
 }
 
 /// A device of the core's own, for one thread and for hosts that only take

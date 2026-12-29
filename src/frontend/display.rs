@@ -24,8 +24,39 @@ pub(super) const DISPLAY: Renderers<Picture> = Renderers::new()
 
 /// All that is on the host's device.
 pub(super) struct Display<S> {
-    drawer: Drawer,
+    maker: Maker,
     screen: S,
+}
+
+/// What draws the guest's pictures.
+enum Maker {
+    /// The host's device.
+    Lent(Box<Drawer>),
+    /// One of ours. The host's only shows them.
+    Own(Gpu),
+}
+
+impl Maker {
+    /// `slow` is a device that draws on the CPU. Hosts can have one next to a
+    /// GPU that they have no other driver for.
+    fn choose(slow: bool, open: impl FnOnce() -> Result<Gpu, String>) -> Self {
+        let own = slow.then(open).and_then(Result::ok);
+        own.map_or_else(|| Self::Lent(Box::default()), Self::Own)
+    }
+
+    fn prepare(&mut self, context: Context<'_>) -> Result<(), GraphicsError> {
+        match self {
+            Self::Lent(drawer) => drawer.prepare(context).map(|_| ()),
+            Self::Own(_) => Ok(()),
+        }
+    }
+
+    fn release(&mut self, context: Context<'_>) {
+        if let Self::Lent(drawer) = self {
+            // If it is stuck, that is for the host to deal with.
+            let _ = drawer.release(context);
+        }
+    }
 }
 
 impl<S> Display<S> {
@@ -33,13 +64,13 @@ impl<S> Display<S> {
         context: Context<'_>,
         screen: impl FnOnce() -> Result<S, GraphicsError>,
     ) -> Result<Self, GraphicsError> {
-        let mut drawer = Drawer::default();
+        let mut maker = Maker::choose(context.is_too_slow(), Gpu::open);
         // Find out now, while some hosts can still ask for pixels instead.
-        drawer.prepare(context)?;
+        maker.prepare(context)?;
         match screen() {
-            Ok(screen) => Ok(Self { drawer, screen }),
+            Ok(screen) => Ok(Self { maker, screen }),
             Err(e) => {
-                let _ = drawer.release(context);
+                maker.release(context);
                 Err(e)
             }
         }
@@ -58,8 +89,7 @@ impl Renderer<VkContext, Picture> for Display<VkScreen> {
     }
 
     fn destroy(mut self, context: &VkContext) {
-        // If it is stuck, that is for the host to deal with.
-        let _ = self.drawer.release(Context::Vulkan(context));
+        self.maker.release(Context::Vulkan(context));
         self.screen.destroy(context);
     }
 }
@@ -76,7 +106,7 @@ impl Renderer<GlesContext, Picture> for Display<GlesScreen> {
     }
 
     fn destroy(mut self, context: &GlesContext) {
-        let _ = self.drawer.release(Context::Gles(context));
+        self.maker.release(Context::Gles(context));
         self.screen.destroy(context);
     }
 }
@@ -151,24 +181,31 @@ impl Lender {
         })
     }
 
-    /// As `Dreamcast::run_field`, with every render on the host's device.
+    /// As `Dreamcast::run_field`, with every render on the host's device unless
+    /// that is too slow.
     pub fn run_field(
         &mut self,
         guest: &mut Guest,
         frame: &mut FrameContext<'_>,
     ) -> Result<(), CoreError> {
         let outcome = frame.with_renderer(&DISPLAY, |mut access| {
-            let (drawer, context) =
+            let (maker, context) =
                 if let Some((display, context)) = access.get::<VkContext, Display<VkScreen>>() {
-                    (&mut display.drawer, Context::Vulkan(context))
+                    (&mut display.maker, Context::Vulkan(context))
                 } else if let Some((display, context)) =
                     access.get::<GlesContext, Display<GlesScreen>>()
                 {
-                    (&mut display.drawer, Context::Gles(context))
+                    (&mut display.maker, Context::Gles(context))
                 } else {
                     return Err("the host has another device than it said".into());
                 };
-            self.lend(guest, |loan| loan.serve(drawer, context))
+            match maker {
+                Maker::Lent(drawer) => self.lend(guest, |loan| loan.serve(drawer, context)),
+                Maker::Own(gpu) => {
+                    guest.set_gpu(gpu.clone());
+                    Ok(catch_unwind(AssertUnwindSafe(|| guest.run_field())))
+                }
+            }
         })?;
         match outcome {
             Ok(result) => result.map(|_| ()).map_err(Into::into),
@@ -215,6 +252,16 @@ impl Drop for Lender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_slow_device_is_not_drawn_on_and_only_if_there_is_another() {
+        let choose = |slow, open: fn() -> Result<Gpu, String>| {
+            matches!(Maker::choose(slow, open), Maker::Own(_))
+        };
+        assert!(choose(true, Gpu::open));
+        assert!(!choose(false, || panic!("not needed")));
+        assert!(!choose(true, || Err("no GPU".into())));
+    }
 
     #[test]
     fn the_machine_comes_back_even_if_serving_it_panics() {
