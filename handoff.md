@@ -8,7 +8,7 @@ Read `AGENTS.md`, `PLAN.md` and `ROADMAP.md` first. Use pinned Flycast source fo
 
 ## Current state
 
-**Crazy Taxi 2 beats Flycast even with threaded rendering. Virtua Tennis and Mars Matrix are within a few percent of that during play; the other games are not.** Apple M4 Max, Rust 1.99.0, milliseconds per frame, medians of three alternating replays through one libretro host, all reading pictures back. "Play" is the later, played part of each recording, and driving in Crazy Taxi 2. Measured at `d14e56d`:
+**Crazy Taxi 2 beats Flycast even with threaded rendering. Virtua Tennis and Mars Matrix are within a few percent of that during play; the other games are not.** Apple M4 Max, Rust 1.99.0, milliseconds per frame, medians of three alternating replays through one libretro host, all reading pictures back. "Play" is the later, played part of each recording, and driving in Crazy Taxi 2. Measured at `2521f0f`:
 
 | Game | Flycast as recorded, full / play | Flycast threaded | Rust PGO export | vs as recorded | vs threaded |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -45,7 +45,7 @@ Moving there from wgpu changed the time per frame by less than the noise. It als
 
 ### On a handheld
 
-The goal is 60 fps in play on a board that has only OpenGL ES. Pictures per second at `56d1780`, one run each: 8 seconds in Retroflux with sound, and 600 frames in RetroArch without.
+The goal is 60 fps in play on a board that has only OpenGL ES. Pictures per second at `e974a0a`, one run each: 8 seconds in Retroflux with sound, and 600 frames in RetroArch without.
 
 | Game | Retroflux ours | Retroflux Flycast | RetroArch ours | RetroArch Flycast |
 | --- | ---: | ---: | ---: | ---: |
@@ -68,11 +68,11 @@ Open, in order:
 3. Gunbird 2 is slightly behind Flycast in Retroflux, with sound underruns.
 4. What limits Virtua Tennis is not known.
 
-At `de15c67`, still pictures of ten games in play, drawn on the board with OpenGL ES, match those drawn with Vulkan on a Mac except for thin lines at edges.
+At `ea38d6d`, still pictures of ten games in play, drawn on the board with OpenGL ES, match those drawn with Vulkan on a Mac except for thin lines at edges.
 
 ### GPU review
 
-Four reviews of the GPU pipeline at `95dfcc2` (Vulkan, OpenGL ES on Mali, PowerVR accuracy, threads and unsafe code) found nothing that had to be fixed before landing. They read the code. Only what is marked measured was run, on the board, over 270 frames of play from a saved state in a small test host, so do not compare those times with the table above.
+Four reviews of the GPU pipeline at `f4becc3` (Vulkan, OpenGL ES on Mali, PowerVR accuracy, threads and unsafe code) found nothing that had to be fixed before landing. They read the code. Only what is marked measured was run, on the board, over 270 frames of play from a saved state in a small test host, so do not compare those times with the table above.
 
 Power Stone, measured: each frame switches framebuffers 8 times and copies the whole secondary buffer 4 times (`Painter::enter` and `copy_secondary` in `gpu/src/gles/painter.rs`). Ignoring the buffer selection, which draws a wrong picture, took the mean from 24.2 to 14.3 ms, so 10 ms is the most there is to gain. Try one framebuffer with both colors attached, and choose with color masks per attachment. The copies are still needed then.
 
@@ -145,6 +145,6 @@ mise run profile -- --window "$SONIC_CHD" .retroflux/windows/sonic-val.bin "$SON
 
 - Local held-out windows under `.retroflux/windows/`: `route-95.bin`, `route-2501.bin`, `taxi-val.bin`, `sonic-val.bin`. The first three use Taxi. Compare `cases[0].digest` between two builds on one machine, and build `--example profile_replay` anew each time, since building the workspace alone leaves the old program in place. Train PGO on `taxi.bin` and `sonic.bin` plus the `dynamite-cop`, `soulcalibur`, `virtua-tennis` and `mars-matrix` windows, never on a held-out window, using the Rust toolchain's `llvm-profdata`, not an older system LLVM. `mise run build:pgo` does the training.
 - Full replay expected Rust digest on an Apple M4 Max, with `DC_CPU=interpreter`: `667465d6cbd6f529cfa58e3651c6aae15db9f57ea02bd814c15a0bfc33ff7b46`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `acd430a8…4c6b` when cache emulation was removed, `47758a70…0d37` when table fog and other drawing errors were fixed, and `602a8d24…79d4` before the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
-- Checked on ten discs at `de15c67`: `mise run follow` finds no difference between generated code and the interpreter, and `export_parity` finds none between the SDK and the export in video, audio, RAM, reset, states and battery saves.
+- Checked on ten discs at `ea38d6d`: `mise run follow` finds no difference between generated code and the interpreter, and `export_parity` finds none between the SDK and the export in video, audio, RAM, reset, states and battery saves.
 - Before landing code: run `mise run check`, full workspace tests, `mise run build:export`, `mise run test:parity`, benchmarks and review. Use separate Cargo target directories for worktrees.
 - **Flycast acceptance is separate and blocked.** `mise run lab -- --local retroflux.local.toml verify` returned `no project suites match this selection`. See `docs/gl-investigation.md` and `suites/gameplay/README.md`. Do not claim Flycast parity from Rust digest matches. Do not substitute scripted input or change the pinned reference to manufacture a pass.

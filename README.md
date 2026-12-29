@@ -11,7 +11,7 @@ and known differences, the [port plan](PLAN.md) for scope and the
 [roadmap](ROADMAP.md) for what comes next.
 
 `src/system.rs` owns the machine, `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/e2672eebf1f6de9f8e42c247cba932524b676145/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/f915a925e1116ab32f582f3c9c6f746bf845243a/CORE_SDK.md),
 `libretro/` exports the same implementation, and `gpu/` holds all driver calls.
 The checks need no ROM or reference core, but drawing needs a Vulkan driver, or
 one for OpenGL ES 3.1 on Linux.
