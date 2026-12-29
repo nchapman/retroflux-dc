@@ -51,7 +51,7 @@ fn display_swap_restores_unpacked_tile_picture_independently_of_vram() {
     let frame = q.image().unwrap();
     assert_eq!((frame.width, frame.height), (64, 32));
     assert_eq!(frame.pixels[0], 0xff123456);
-    assert_eq!(restore(&q).image().unwrap().pixels, frame.pixels);
+    assert_eq!(*restore(&q).image().unwrap().pixels, *frame.pixels);
 }
 
 #[test]

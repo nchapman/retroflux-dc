@@ -1,13 +1,14 @@
-//! Draws one scene at a time and reads it back.
+//! Draws one scene at a time and leaves it where the CPU can read it.
 use super::{
     check,
     own::function,
+    rows::{Fence, Pool, Rows, Slot},
     shaders,
     shaders::Places,
     textures::{Palette, Textures},
 };
 use crate::{
-    Cast, Frame, RAM, Result, State, Step, Texture, VERTEX,
+    Cast, Frame, Pixels, RAM, Result, State, Step, Texture, VERTEX,
     shaders::{ROWS, TEXTURED as TEXTURED_DRAW},
 };
 use retroflux_graphics::{
@@ -18,8 +19,9 @@ use retroflux_graphics::{
     },
 };
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     ops::Range,
+    sync::Arc,
 };
 
 const STORAGE: u32 = glow::SHADER_STORAGE_BUFFER;
@@ -58,6 +60,10 @@ const DEPTHS: u32 = glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT;
 const TEXTURED: u32 = 1 << 3;
 const MIPPED: u32 = 1 << 31;
 const BUMP: u32 = 4 << 27;
+
+/// How many pictures the device may be behind. Each adds to how late the player
+/// sees anything, but without any the CPU and the device take turns.
+const BEHIND: usize = 2;
 
 /// The words of a `Material` that matter here.
 type Material = [u32; 10];
@@ -246,8 +252,14 @@ pub(crate) struct Painter {
     vertices: Option<glow::Buffer>,
     uniforms: [Option<glow::Buffer>; 2],
     storage: [Option<glow::Buffer>; 2],
-    /// Where the driver puts the picture for the CPU, in rows.
+    /// Where the driver puts pictures for the CPU, in rows.
+    pool: Option<Pool>,
+    /// The only such place, if it does not let the CPU look at any time.
     rows: Option<glow::Buffer>,
+    /// The last picture, if it went to the pool.
+    drawn: Option<Arc<Rows>>,
+    /// Those that the device may not have finished.
+    behind: VecDeque<Arc<Fence>>,
     /// Puts it there.
     unroll: Option<glow::Program>,
     target: Target,
@@ -275,7 +287,10 @@ impl Painter {
             vertices: None,
             uniforms: [None; 2],
             storage: [None; 2],
+            pool: Pool::find(gl),
             rows: None,
+            drawn: None,
+            behind: VecDeque::new(),
             unroll: None,
             target: Target::default(),
             pending: false,
@@ -302,7 +317,9 @@ impl Painter {
             for buffer in self.storage.iter_mut().chain(&mut self.uniforms) {
                 *buffer = Some(gl.create_buffer()?);
             }
-            self.rows = Some(gl.create_buffer()?);
+            if self.pool.is_none() {
+                self.rows = Some(gl.create_buffer()?);
+            }
             self.vertices = Some(gl.create_buffer()?);
             self.inputs = Some(gl.create_vertex_array()?);
             gl.bind_vertex_array(self.inputs);
@@ -353,6 +370,13 @@ impl Painter {
         if self.target.size != frame.size {
             self.create_target(gl, frame.size)?;
         }
+        self.drawn = None;
+        while self.behind.len() >= BEHIND {
+            self.behind.pop_front().expect("not empty").wait();
+        }
+        let len = frame.size[0] as usize * frame.size[1] as usize;
+        let pool = self.pool.as_mut();
+        let slot = pool.map(|pool| pool.take(gl, len)).transpose()?;
         let palette = Palette {
             format: word(frame, PALETTE_FORMAT),
             colors: bytemuck::pod_collect_to_vec(&frame.tables[FOG_BYTES..]),
@@ -363,14 +387,22 @@ impl Painter {
         let actions = self.plan(gl, frame, word(frame, STRIDE))?;
         self.upload(gl, frame);
         self.record(gl, frame, &actions);
-        self.pending = true;
-        self.leave(gl);
+        self.leave(gl, slot.as_ref());
+        if let (Some(pool), Some(slot)) = (&mut self.pool, slot) {
+            let (rows, fence) = pool.fill(slot)?;
+            self.drawn = Some(rows);
+            self.behind.push_back(fence);
+        } else {
+            self.pending = true;
+        }
+        // SAFETY: the context is current.
+        unsafe { gl.flush() };
         check(gl)?;
         self.failed = false;
         Ok(())
     }
 
-    /// Wait until the picture is drawn.
+    /// Wait until the picture is drawn, if nobody can do that later.
     ///
     /// # Errors
     /// If the context is lost.
@@ -382,20 +414,22 @@ impl Painter {
         check(context.gl()).inspect_err(|_| self.failed = true)
     }
 
-    /// Put the rows of the last picture in `out`, top first, as 0xAARRGGBB
-    /// words.
+    /// The last picture.
     ///
     /// # Errors
     /// If the context is lost.
     ///
     /// # Panics
     /// While drawing.
-    pub fn read(&mut self, context: &GlesContext, out: &mut Vec<u32>) -> Result<()> {
+    pub fn read(&mut self, context: &GlesContext) -> Result<Pixels> {
         assert!(!self.pending, "the picture is not finished");
+        if let Some(rows) = self.drawn.take() {
+            return Ok(Pixels::on_device(rows));
+        }
         let gl = context.gl();
         let [width, height] = self.target.size.map(|n| n as usize);
         let bytes = width * height * 4;
-        out.resize(width * height, 0);
+        let mut out = vec![0; width * height];
         // SAFETY: the context is current. `leave_rows` put this many bytes in
         // the buffer, which stay mapped while they are copied.
         unsafe {
@@ -403,16 +437,17 @@ impl Painter {
             let from = gl.map_buffer_range(STORAGE, 0, bytes as i32, glow::MAP_READ_BIT);
             if !from.is_null() {
                 let from = std::slice::from_raw_parts(from, bytes);
-                bytemuck::cast_slice_mut(out).copy_from_slice(from);
+                bytemuck::cast_slice_mut(&mut out).copy_from_slice(from);
                 gl.unmap_buffer(STORAGE);
             }
             gl.bind_buffer(STORAGE, None);
         }
-        check(gl).inspect_err(|_| self.failed = true)
+        check(gl).inspect_err(|_| self.failed = true)?;
+        Ok(out.into())
     }
 
     /// Put the picture where the CPU can read it.
-    fn leave_rows(&self, gl: &glow::Context) {
+    fn leave_rows(&self, gl: &glow::Context, slot: Option<&Slot>) {
         let [width, height] = self.target.size;
         // SAFETY: the context is current. The buffer has room for every pixel,
         // and the shader stays within that.
@@ -421,13 +456,18 @@ impl Painter {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, self.target.colors[0]);
             gl.bind_sampler(0, None);
-            gl.bind_buffer_base(STORAGE, 0, self.rows);
+            let rows = slot.map(Slot::buffer).or(self.rows);
+            gl.bind_buffer_base(STORAGE, 0, rows);
             gl.dispatch_compute(width.div_ceil(16), height.div_ceil(16), 1);
-            gl.memory_barrier(glow::BUFFER_UPDATE_BARRIER_BIT);
+            gl.memory_barrier(
+                glow::BUFFER_UPDATE_BARRIER_BIT
+                    | glow::CLIENT_MAPPED_BUFFER_BARRIER_BIT
+                    | glow::SHADER_STORAGE_BARRIER_BIT,
+            );
         }
     }
 
-    /// Whether the device is known to have nothing left to do.
+    /// Whether nothing is left that `finish` would wait for.
     pub fn is_idle(&self) -> bool {
         !self.pending
     }
@@ -442,6 +482,9 @@ impl Painter {
         let gl = context.gl();
         self.target.release(gl);
         self.textures.destroy(gl);
+        if let Some(pool) = self.pool.take() {
+            pool.destroy(gl);
+        }
         // SAFETY: the context is current, and these are its own. It keeps what
         // it still draws with until that is done.
         unsafe {
@@ -512,9 +555,11 @@ impl Painter {
         }
         // SAFETY: the context is current.
         unsafe {
-            gl.bind_buffer(STORAGE, self.rows);
-            gl.buffer_data_size(STORAGE, width * height * 4, glow::STREAM_READ);
-            gl.bind_buffer(STORAGE, None);
+            if self.rows.is_some() {
+                gl.bind_buffer(STORAGE, self.rows);
+                gl.buffer_data_size(STORAGE, width * height * 4, glow::STREAM_READ);
+                gl.bind_buffer(STORAGE, None);
+            }
         }
         check(gl)?;
         // Set last, so that a failure is not taken for a usable target.
@@ -905,7 +950,7 @@ impl Painter {
 
     /// Leave a host's context the way that contexts start out, as far as this
     /// changed it.
-    fn leave(&self, gl: &glow::Context) {
+    fn leave(&self, gl: &glow::Context, slot: Option<&Slot>) {
         self.clip.set(false);
         // SAFETY: the context is current, and the picture is what is bound.
         unsafe {
@@ -913,7 +958,7 @@ impl Painter {
             // Nothing needs the depths any more, so tilers need not keep them.
             gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::DEPTH_STENCIL_ATTACHMENT]);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            self.leave_rows(gl);
+            self.leave_rows(gl, slot);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::STENCIL_TEST);
             gl.stencil_mask(u32::MAX);
@@ -939,7 +984,6 @@ impl Painter {
                 gl.bind_buffer_base(UNIFORM, block, None);
             }
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.flush();
         }
     }
 }

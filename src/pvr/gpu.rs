@@ -120,7 +120,8 @@ impl Drawer {
         painter.finish(context)?;
         drawing.end();
         let _span = span(Span::RenderCopy);
-        painter.read(context, &mut target.pixels)
+        target.pixels = painter.read(context)?;
+        Ok(())
     }
 }
 

@@ -287,7 +287,7 @@ impl Dreamcast {
         let picture = retroflux_dc_gpu::Picture {
             width: image.width as u32,
             height: image.height as u32,
-            pixels: std::sync::Arc::clone(&image.pixels),
+            pixels: image.pixels.clone(),
         };
         Some((picture, image.rate))
     }

@@ -5,7 +5,7 @@ use retroflux_graphics::{Acceleration, gles::GlesContext};
 use retroflux_sdk::{GlesRequirements, GlesVersion};
 use std::{ffi::c_void, sync::LazyLock};
 
-type Egl = egl::DynamicInstance<egl::EGL1_5>;
+pub(super) type Egl = egl::DynamicInstance<egl::EGL1_5>;
 
 /// Stays loaded, because contexts of a host may use it as well.
 static EGL: LazyLock<std::result::Result<Egl, String>> = LazyLock::new(|| {
@@ -16,9 +16,14 @@ static EGL: LazyLock<std::result::Result<Egl, String>> = LazyLock::new(|| {
     unsafe { Egl::load_required() }.map_err(|e| format!("EGL 1.5 is not installed: {e}"))
 });
 
+/// The platform's EGL.
+pub(super) fn egl() -> Result<&'static Egl> {
+    Ok(EGL.as_ref().map_err(|e| e.as_str())?)
+}
+
 /// What the driver has under this name, for any context. Null if nothing.
 pub(super) fn function(name: &str) -> *const c_void {
-    EGL.as_ref()
+    egl()
         .ok()
         .and_then(|egl| egl.get_proc_address(name))
         .map_or(std::ptr::null(), |f| f as *const c_void)
@@ -35,7 +40,7 @@ struct Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if let Ok(egl) = EGL.as_ref() {
+        if let Ok(egl) = egl() {
             // Nothing is left to do about a failure.
             let _ = egl.make_current(self.display, None, None, None);
             let _ = egl.destroy_context(self.display, self.context);
@@ -53,7 +58,7 @@ impl Own {
     /// # Errors
     /// Without a usable GPU.
     pub fn open() -> Result<Self> {
-        let egl = EGL.as_ref().map_err(|e| e.as_str())?;
+        let egl = egl()?;
         // SAFETY: the platform takes the default display, and no attributes.
         let display = unsafe {
             egl.get_platform_display(SURFACELESS, egl::DEFAULT_DISPLAY, &[egl::ATTRIB_NONE])

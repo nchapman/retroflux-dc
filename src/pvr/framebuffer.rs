@@ -1,7 +1,7 @@
 use super::{Pvr, Words, narrow};
 
 mod state;
-use std::sync::Arc;
+use retroflux_dc_gpu::{Later, Pixels, View};
 
 /// Native active picture, top row first, opaque 0xffRRGGBB.
 #[derive(Clone, Default)]
@@ -9,8 +9,7 @@ pub(crate) struct Scanout {
     pub(crate) rate: f64,
     pub(crate) width: usize,
     pub(crate) height: usize,
-    /// Shared with whoever shows it.
-    pub(crate) pixels: Arc<Vec<u32>>,
+    pub(crate) pixels: Pixels,
 }
 
 impl Pvr {
@@ -37,14 +36,12 @@ impl Pvr {
             312 => origin(0xf0, 0x2e),
             _ => 0,
         };
-        let border = 0xff000000 | self.read(0x40);
-        let pixels = Arc::make_mut(&mut frame.pixels);
-        shift(pixels, y * frame.width as i32, border);
-        if x != 0 {
-            for row in pixels.chunks_exact_mut(frame.width) {
-                shift(row, x, border);
-            }
-        }
+        frame.pixels = frame.pixels.show(View {
+            width: frame.width,
+            height: frame.height,
+            offset: [x, y],
+            border: 0xff000000 | self.read(0x40),
+        });
         Some(frame)
     }
 
@@ -77,16 +74,10 @@ impl Pvr {
         if ctrl & 2 != 0 {
             limit /= 2;
         }
-        let height = limit.min(target.height);
-        let pixels = target.pixels[..target.width * height]
-            .iter()
-            .map(|&p| p | 0xff000000)
-            .collect::<Vec<_>>()
-            .into();
         self.display.queued = self.position(Scanout {
             width: target.width,
-            height,
-            pixels,
+            height: limit.min(target.height),
+            pixels: target.pixels.clone(),
             rate: self.field_rate(),
         });
         self.swap_display(self.read(0x50));
@@ -183,46 +174,49 @@ impl Pvr {
     }
 }
 
-fn shift(pixels: &mut [u32], delta: i32, border: u32) {
-    let len = pixels.len();
-    let n = (delta.unsigned_abs() as usize).min(len);
-    if delta > 0 {
-        pixels.copy_within(..len - n, n);
-        pixels[..n].fill(border);
-    } else if delta < 0 {
-        pixels.copy_within(n.., 0);
-        pixels[len - n..].fill(border);
-    }
-}
-
 /// A picture in the format that the guest finds in memory, ready to go to the
-/// narrow bus. The render thread makes it, so that the CPU's only has to copy
-/// it, if it is ever needed there.
+/// narrow bus. The render thread makes it if the device has given it the pixels
+/// already, so that the CPU's only has to copy it. If not, whoever needs it does.
 pub(super) struct PackedCommit {
     /// Address on the narrow bus of the first row.
     start: usize,
     pitch: usize,
     row_words: usize,
-    words: Vec<[u8; 4]>,
+    words: Later<Vec<[u8; 4]>>,
+    /// How many words there are.
+    count: usize,
     /// Bytes from the start of the first row to the end of the last.
     len: usize,
 }
 
 impl PackedCommit {
     pub(super) fn new(start: usize, pitch: usize, row_words: usize, words: Vec<[u8; 4]>) -> Self {
-        let rows = words.len().checked_div(row_words).unwrap_or(0);
+        Self::later(start, pitch, row_words, words.len(), words.into())
+    }
+
+    /// With this many words.
+    fn later(
+        start: usize,
+        pitch: usize,
+        row_words: usize,
+        count: usize,
+        words: Later<Vec<[u8; 4]>>,
+    ) -> Self {
+        let rows = count.checked_div(row_words).unwrap_or(0);
         let len = rows.saturating_sub(1) * pitch + row_words * 4;
         Self {
             start: start & 0x7f_ffff,
             pitch,
             row_words,
             words,
+            count,
             len,
         }
     }
 
+    /// The allocation, if it has one.
     pub(super) fn into_buf(self) -> Vec<[u8; 4]> {
-        self.words
+        self.words.into_ready().unwrap_or_default()
     }
 
     /// Whether an address of the narrow bus is between its first and last word.
@@ -244,7 +238,7 @@ impl PackedCommit {
     /// Whether it leaves nothing to see of `other`.
     pub(super) fn covers(&self, other: &Self) -> bool {
         let layout = |p: &Self| (p.start, p.pitch, p.row_words);
-        layout(self) == layout(other) && self.words.len() >= other.words.len()
+        layout(self) == layout(other) && self.count >= other.count
     }
 
     /// Start and length of the range of the wide bus that it is in. That may
@@ -262,7 +256,7 @@ impl PackedCommit {
         let v64 = vram8.as_chunks_mut::<4>().0.as_chunks_mut::<2>().0;
         // Rows without gaps are as good as one long one.
         let row_words = if self.pitch == self.row_words * 4 {
-            self.words.len()
+            self.count
         } else {
             self.row_words
         };
@@ -411,7 +405,7 @@ fn mean(a: u32, b: u32) -> u32 {
 pub(super) struct Surface {
     pub width: usize,
     pub height: usize,
-    pub pixels: Vec<u32>,
+    pub pixels: Pixels,
     clip: [usize; 4],
     base: usize,
     stride: usize,
@@ -431,7 +425,7 @@ impl Surface {
         Self {
             width,
             height,
-            pixels: Vec::with_capacity(width * height),
+            pixels: Pixels::default(),
             clip: [
                 x & 2047,
                 y & 1023,
@@ -511,47 +505,58 @@ impl Surface {
             self.stride = width * [2, 2, 2, 2, 3, 4, 4, 0][(self.control & 7) as usize];
         }
         // By far the most common, for a television that shows every other line.
-        if half == 0 && divisor == 2048 {
-            self.halve_lines();
-        } else {
-            self.scale(half, height);
-        }
+        let (size, clip) = ([self.width, self.height], self.clip);
+        let pixels = std::mem::take(&mut self.pixels);
+        self.height = clip[3].next_multiple_of(32);
+        self.pixels = pixels.map(self.width * self.height, move |pixels| {
+            if half == 0 && divisor == 2048 {
+                Self::halve_lines(pixels, size[0], clip)
+            } else {
+                Self::scale(&pixels, size, clip, half, height)
+            }
+        });
     }
-    fn scale(&mut self, half: usize, height: usize) {
-        let rows = self.clip[3].next_multiple_of(32);
-        let mut scaled = vec![0; self.width * rows];
-        for y in self.clip[1]..self.clip[3] {
-            let sy = ((y as f32 + 0.5) * self.height as f32 / height as f32 - 0.5).max(0.);
+    /// Rows to the end of the clip, padded, from as many as `height` stands for.
+    fn scale(
+        pixels: &[u32],
+        [width, lines]: [usize; 2],
+        clip: [usize; 4],
+        half: usize,
+        height: usize,
+    ) -> Vec<u32> {
+        let rows = clip[3].next_multiple_of(32);
+        let mut scaled = vec![0; width * rows];
+        for y in clip[1]..clip[3] {
+            let sy = ((y as f32 + 0.5) * lines as f32 / height as f32 - 0.5).max(0.);
             let y0 = sy as usize;
-            let y1 = (y0 + 1).min(self.height - 1);
-            for x in self.clip[0]..self.clip[2] {
+            let y1 = (y0 + 1).min(lines - 1);
+            for x in clip[0]..clip[2] {
                 let row = |line: usize| {
-                    let index = line * self.width + (x << half);
-                    let a = self.pixels[index].to_le_bytes();
-                    let b = self.pixels[index + half].to_le_bytes();
+                    let index = line * width + (x << half);
+                    let a = pixels[index].to_le_bytes();
+                    let b = pixels[index + half].to_le_bytes();
                     std::array::from_fn::<_, 4, _>(|i| (a[i] as f32 + b[i] as f32) * 0.5)
                 };
                 let a = row(y0);
                 let b = row(y1);
-                scaled[y * self.width + x] = u32::from_le_bytes(std::array::from_fn(|i| {
+                scaled[y * width + x] = u32::from_le_bytes(std::array::from_fn(|i| {
                     (a[i] + (b[i] - a[i]) * sy.fract()).round() as u8
                 }));
             }
         }
-        self.height = rows;
-        self.pixels = scaled;
+        scaled
     }
     /// What `scale` does if every line is the mean of two. It comes no later
     /// than those, so it can replace what is there.
-    fn halve_lines(&mut self) {
-        let rows = self.clip[3].next_multiple_of(32);
-        let [left, top, right, bottom] = self.clip;
+    fn halve_lines(mut pixels: Vec<u32>, width: usize, clip: [usize; 4]) -> Vec<u32> {
+        let [left, top, right, bottom] = clip;
+        let rows = bottom.next_multiple_of(32);
         let columns = left.min(right)..right;
         for y in 0..rows {
-            let start = y * self.width;
+            let start = y * width;
             if (top..bottom).contains(&y) {
-                let (above, pair) = self.pixels.split_at_mut(2 * start);
-                let (first, second) = pair.split_at_mut(self.width);
+                let (above, pair) = pixels.split_at_mut(2 * start);
+                let (first, second) = pair.split_at_mut(width);
                 let second = &second[columns.clone()];
                 if y == 0 {
                     for (to, &b) in first[columns.clone()].iter_mut().zip(second) {
@@ -563,15 +568,15 @@ impl Surface {
                         *to = mean(a, b);
                     }
                 }
-                let line = &mut self.pixels[start..start + self.width];
+                let line = &mut pixels[start..start + width];
                 line[..columns.start].fill(0);
                 line[columns.end..].fill(0);
             } else {
-                self.pixels[start..start + self.width].fill(0);
+                pixels[start..start + width].fill(0);
             }
         }
-        self.height = rows;
-        self.pixels.truncate(rows * self.width);
+        pixels.truncate(rows * width);
+        pixels
     }
     pub(super) fn prepare_commit(
         &self,
@@ -607,12 +612,33 @@ impl Surface {
             _ => return (None, words),
         };
         let total_words = (bottom - top) * row_words;
-        words.resize(total_words, [0; 4]);
         let clip = [left, top, x_end, bottom];
+        let start = self.base + top * pitch + left * bpp;
+        if self.pixels.is_ready() {
+            words.resize(total_words, [0; 4]);
+            self.pack(clip, row_words, &mut words);
+            let packed = PackedCommit::new(start, pitch, row_words, words);
+            return (Some(packed), Vec::new());
+        }
+        let surface = self.clone();
+        let packing = Later::new(move || {
+            let mut words = vec![[0; 4]; total_words];
+            surface.pack(clip, row_words, &mut words);
+            words
+        });
+        let packed = PackedCommit::later(start, pitch, row_words, total_words, packing);
+        (Some(packed), words)
+    }
+
+    /// Fill rows of this many words with what `clip` has, in the guest's format.
+    fn pack(&self, clip: [usize; 4], row_words: usize, words: &mut [[u8; 4]]) {
+        let [left, top, x_end, bottom] = clip;
+        let pixels: &[u32] = &self.pixels;
+        let format = self.control & 7;
         let dither = self.control & 8 != 0;
         let high0 = self.control & 0x8000;
         let thresh3 = (self.control >> 16) & 255;
-        if bpp == 2 {
+        if format < 4 {
             // Alpha that only picks one bit is not dithered.
             const NONE: u32 = u32::BITS - 1;
             let shift = match format {
@@ -624,7 +650,7 @@ impl Surface {
             // One loop for each, so that none decides anything per pixel.
             macro_rules! pack {
                 ($f:expr) => {
-                    pack_pairs(&self.pixels, self.width, clip, &mut words, shift, $f)
+                    pack_pairs(pixels, self.width, clip, words, shift, $f)
                 };
             }
             match format {
@@ -633,9 +659,9 @@ impl Surface {
                 3 => pack!(|c| pack_16_nodither_1555_thresh(c, thresh3)),
                 _ => pack!(pack_16_nodither_4444),
             }
-        } else if bpp == 3 {
+        } else if format == 4 {
             for (dst_row, y) in words.chunks_exact_mut(row_words).zip(top..bottom) {
-                let src = &self.pixels[y * self.width + left..y * self.width + x_end];
+                let src = &pixels[y * self.width + left..y * self.width + x_end];
                 let (dst, _) = dst_row.as_flattened_mut().as_chunks_mut::<12>();
                 for (dst, &[a, b, c, d]) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                     let packed = [a, b, c, d]
@@ -649,29 +675,20 @@ impl Surface {
             let alpha_mask = (self.control << 16) & 0xff00_0000;
             if format == 5 {
                 for (dst_row, y) in words.chunks_exact_mut(row_words).zip(top..bottom) {
-                    let src = &self.pixels[y * self.width + left..y * self.width + x_end];
+                    let src = &pixels[y * self.width + left..y * self.width + x_end];
                     for (dst, &c) in dst_row.iter_mut().zip(src) {
                         *dst = ((c & 0xff_ffff) | alpha_mask).to_le_bytes();
                     }
                 }
             } else {
                 for (dst_row, y) in words.chunks_exact_mut(row_words).zip(top..bottom) {
-                    let src = &self.pixels[y * self.width + left..y * self.width + x_end];
+                    let src = &pixels[y * self.width + left..y * self.width + x_end];
                     for (dst, &c) in dst_row.iter_mut().zip(src) {
                         *dst = c.to_le_bytes();
                     }
                 }
             }
         }
-        (
-            Some(PackedCommit::new(
-                self.base + top * pitch + left * bpp,
-                pitch,
-                row_words,
-                words,
-            )),
-            Vec::new(),
-        )
     }
 
     #[allow(
@@ -695,6 +712,7 @@ impl Surface {
         if left >= x_end || top >= bottom {
             return;
         }
+        let pixels: &[u32] = &self.pixels;
         let dither = self.control & 8 != 0;
         if let Ok(vram8) = <&mut [u8; 0x80_0000]>::try_from(&mut *vram) {
             if bpp == 2 && (self.base & 1) == 0 && (pitch & 1) == 0 {
@@ -705,7 +723,7 @@ impl Surface {
                 if !dither {
                     let mut commit_rows = |f: &dyn Fn(u32) -> u16| {
                         for y in top..bottom {
-                            let src_row = &self.pixels[y * self.width..];
+                            let src_row = &pixels[y * self.width..];
                             let row_addr = self.base + y * pitch;
                             for (x, &c) in src_row[..x_end].iter().enumerate().skip(left) {
                                 let addr = row_addr + x * 2;
@@ -722,7 +740,7 @@ impl Surface {
                     }
                 } else {
                     for y in top..bottom {
-                        let src_row = &self.pixels[y * self.width..];
+                        let src_row = &pixels[y * self.width..];
                         let row_addr = self.base + y * pitch;
                         let brow = BAYER[y & 3];
                         for (x, &c) in src_row[..x_end].iter().enumerate().skip(left) {
@@ -746,7 +764,7 @@ impl Surface {
                     vram8.as_chunks_mut::<4>().0.try_into().unwrap();
                 let alpha_mask = (self.control << 16) & 0xff00_0000;
                 for y in top..bottom {
-                    let src_row = &self.pixels[y * self.width..];
+                    let src_row = &pixels[y * self.width..];
                     let row_addr = self.base + y * pitch;
                     for (x, &c) in src_row[..x_end].iter().enumerate().skip(left) {
                         let packed = if format == 5 {
@@ -765,7 +783,7 @@ impl Surface {
         for y in top..bottom {
             for x in left..x_end {
                 let address = self.base + y * pitch + x * bpp;
-                let c = self.pixels[y * self.width + x];
+                let c = pixels[y * self.width + x];
                 let bytes = pack(c, self.control, x, y).to_le_bytes();
                 for (i, &b) in bytes[..bpp].iter().enumerate() {
                     vram[if wide {
@@ -834,7 +852,7 @@ fn packed_commit_matches_scalar_commit_across_formats_clips_and_bank_boundary() 
                 let surface = Surface {
                     width,
                     height,
-                    pixels: pixels.clone(),
+                    pixels: pixels.clone().into(),
                     clip,
                     base,
                     stride: 0,
@@ -904,19 +922,10 @@ fn halving_the_lines_in_place_gives_what_the_scaler_does() {
     .take(90)
     .enumerate()
     {
-        let mut expected = Surface {
-            width,
-            height,
-            pixels: (0..width * height)
-                .map(|i| noise(i + seed * 5000))
-                .collect(),
-            clip,
-            ..Surface::default()
-        };
-        let mut actual = expected.clone();
-        expected.scale(0, height / 2);
-        actual.halve_lines();
-        assert_eq!(actual.height, expected.height, "{clip:?}");
-        assert!(actual.pixels == expected.pixels, "{clip:?}");
+        let pixels = (0..width * height).map(|i| noise(i + seed * 5000));
+        let pixels: Vec<_> = pixels.collect();
+        let expected = Surface::scale(&pixels, [width, height], clip, 0, height / 2);
+        let actual = Surface::halve_lines(pixels, width, clip);
+        assert!(actual == expected, "{clip:?}");
     }
 }

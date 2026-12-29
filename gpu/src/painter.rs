@@ -1,6 +1,6 @@
 //! One interface to either kind of device.
 use crate::{
-    Frame, GlesContext, Result, VkContext,
+    Frame, GlesContext, Pixels, Result, VkContext,
     gles::{Own as GlesOwn, Painter as GlesPainter},
     vulkan::{Own as VkOwn, Painter as VkPainter},
 };
@@ -141,7 +141,8 @@ impl Painter {
         either!(&mut self.0, context, |p, c| p.draw(c, frame))
     }
 
-    /// Wait until the picture is drawn. Call `read` next.
+    /// Wait until the picture is drawn, unless `read` can do without. Call that
+    /// next.
     ///
     /// # Errors
     /// If the device is lost or stuck.
@@ -149,21 +150,21 @@ impl Painter {
         either!(&mut self.0, context, |p, c| p.finish(c))
     }
 
-    /// Put the rows of the last picture in `out`, top first, as 0xAARRGGBB
-    /// words.
+    /// The last picture.
     ///
     /// # Errors
     /// If the device is lost.
     ///
     /// # Panics
     /// While drawing.
-    pub fn read(&mut self, context: Context<'_>, out: &mut Vec<u32>) -> Result<()> {
+    pub fn read(&mut self, context: Context<'_>) -> Result<Pixels> {
         match (&mut self.0, context) {
             (Kind::Vulkan(painter), Context::Vulkan(_)) => {
-                painter.read(out);
-                Ok(())
+                let mut out = Vec::new();
+                painter.read(&mut out);
+                Ok(out.into())
             }
-            (Kind::Gles(painter), Context::Gles(c)) => painter.read(c, out),
+            (Kind::Gles(painter), Context::Gles(c)) => painter.read(c),
             _ => panic!("another device"),
         }
     }
@@ -186,7 +187,7 @@ impl Painter {
     pub fn rest(&mut self, context: Context<'_>) -> Result<()> {
         match (&mut self.0, context) {
             (Kind::Vulkan(painter), Context::Vulkan(c)) => painter.rest(c),
-            // It only ever draws.
+            // The host can have its context back while that still draws.
             (Kind::Gles(painter), Context::Gles(c)) => painter.finish(c),
             _ => panic!("another device"),
         }

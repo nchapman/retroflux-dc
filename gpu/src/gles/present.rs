@@ -6,6 +6,9 @@ use retroflux_graphics::gles::{
     glow::{self, HasContext},
 };
 
+const STORAGE: u32 = glow::SHADER_STORAGE_BUFFER;
+const UNIFORM: u32 = glow::UNIFORM_BUFFER;
+
 /// Stretches pictures over a host's frames. Every method must be given the
 /// context it was created in. Dropping it leaks what it holds; `destroy` does
 /// not.
@@ -15,8 +18,8 @@ pub struct Screen {
     /// A vertex array without attributes.
     inputs: Option<glow::VertexArray>,
     sizes: Option<glow::Buffer>,
-    pixels: Option<glow::Texture>,
-    size: [u32; 2],
+    /// For pictures that are not on the device.
+    pixels: Option<glow::Buffer>,
 }
 
 impl Screen {
@@ -40,6 +43,7 @@ impl Screen {
         unsafe {
             self.inputs = Some(gl.create_vertex_array()?);
             self.sizes = Some(gl.create_buffer()?);
+            self.pixels = Some(gl.create_buffer()?);
         }
         check(gl)
     }
@@ -57,19 +61,25 @@ impl Screen {
         let gl = frame.gl();
         let source = [picture.width, picture.height];
         let shown: [u32; 2] = frame.extent().into();
+        let there = picture.pixels.shown().and_then(|(rows, view)| {
+            let place = [view.offset[0] as u32, view.offset[1] as u32, view.border];
+            Some((Some(rows.buffer()?), place))
+        });
         // SAFETY: the context is current, all of it was made to go together,
         // and the picture has as many pixels as it says.
         unsafe {
-            gl.active_texture(glow::TEXTURE0);
-            self.fill(gl, source, bytemuck::cast_slice(&picture.pixels))?;
-            gl.bind_buffer(glow::UNIFORM_BUFFER, self.sizes);
-            let sizes = [source, shown];
-            gl.buffer_data_u8_slice(
-                glow::UNIFORM_BUFFER,
-                bytemuck::bytes_of(&sizes),
-                glow::STREAM_DRAW,
-            );
-            gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, self.sizes);
+            let (pixels, [right, down, border]) = there.unwrap_or_else(|| {
+                gl.bind_buffer(STORAGE, self.pixels);
+                let bytes = bytemuck::cast_slice(&picture.pixels);
+                gl.buffer_data_u8_slice(STORAGE, bytes, glow::STREAM_DRAW);
+                (self.pixels, [0; 3])
+            });
+            gl.bind_buffer_base(STORAGE, 0, pixels);
+            gl.bind_buffer(UNIFORM, self.sizes);
+            let [[a, b], [c, d]] = [source, shown];
+            let sizes = [a, b, c, d, right, down, border, 0];
+            gl.buffer_data_u8_slice(UNIFORM, bytemuck::cast_slice(&sizes), glow::STREAM_DRAW);
+            gl.bind_buffer_base(UNIFORM, 0, self.sizes);
             gl.bind_framebuffer(glow::FRAMEBUFFER, frame.framebuffer());
             for off in [
                 glow::BLEND,
@@ -82,55 +92,22 @@ impl Screen {
             }
             gl.color_mask(true, true, true, true);
             gl.viewport(0, 0, shown[0] as i32, shown[1] as i32);
+            // Nothing of what was there matters, so tilers need not load it.
+            let color = if frame.framebuffer().is_some() {
+                glow::COLOR_ATTACHMENT0
+            } else {
+                glow::COLOR
+            };
+            gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[color]);
             gl.use_program(self.program);
             gl.bind_vertex_array(self.inputs);
-            gl.bind_sampler(0, None);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
             gl.use_program(None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, None);
+            gl.bind_buffer_base(STORAGE, 0, None);
+            gl.bind_buffer_base(UNIFORM, 0, None);
         }
         check(gl)
-    }
-
-    /// Bind the texture, and put the picture in it.
-    ///
-    /// # Safety
-    /// The context must be current, and `bytes` four times the pixels.
-    unsafe fn fill(&mut self, gl: &glow::Context, size: [u32; 2], bytes: &[u8]) -> Result<()> {
-        let [width, height] = size.map(|n| n as i32);
-        // SAFETY: as the caller promises. Nothing else has the texture.
-        unsafe {
-            if self.size != size {
-                if let Some(old) = self.pixels.take() {
-                    gl.delete_texture(old);
-                }
-                self.pixels = Some(gl.create_texture()?);
-                gl.bind_texture(glow::TEXTURE_2D, self.pixels);
-                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, width, height);
-                for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::NEAREST as i32);
-                }
-                self.size = size;
-            }
-            gl.bind_texture(glow::TEXTURE_2D, self.pixels);
-            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                width,
-                height,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(bytes)),
-            );
-        }
-        Ok(())
     }
 
     /// Give everything back to the context.
@@ -144,11 +121,8 @@ impl Screen {
             if let Some(inputs) = self.inputs {
                 gl.delete_vertex_array(inputs);
             }
-            if let Some(sizes) = self.sizes {
-                gl.delete_buffer(sizes);
-            }
-            if let Some(pixels) = self.pixels {
-                gl.delete_texture(pixels);
+            for buffer in [self.sizes, self.pixels].into_iter().flatten() {
+                gl.delete_buffer(buffer);
             }
         }
         let _ = check(gl);

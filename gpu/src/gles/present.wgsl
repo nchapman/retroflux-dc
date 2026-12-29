@@ -1,9 +1,10 @@
-// Show a picture whose rows are top first, in a frame whose rows are not.
+// Show a picture whose rows are 0x..RRGGBB words, top first, in a frame whose
+// rows are not. It may have been moved, which leaves a border.
 
-struct Sizes { source: vec2u, shown: vec2u }
+struct Sizes { source: vec2u, shown: vec2u, offset: vec2i, border: u32 }
 
 @group(0) @binding(0) var<uniform> sizes: Sizes;
-@group(0) @binding(1) var pixels: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> pixels: array<u32>;
 
 @vertex
 fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -14,6 +15,11 @@ fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
 @fragment
 fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let from_top = vec2u(u32(at.x), sizes.shown.y - 1u - u32(at.y));
-    let p = from_top * sizes.source / sizes.shown;
-    return vec4f(textureLoad(pixels, p, 0).zyx, 1.0);
+    // What is left of the picture or above it becomes a large number.
+    let p = vec2u(vec2i(from_top * sizes.source / sizes.shown) - sizes.offset);
+    var color = sizes.border;
+    if all(p < sizes.source) {
+        color = pixels[p.y * sizes.source.x + p.x];
+    }
+    return vec4f(unpack4x8unorm(color).zyx, 1.0);
 }

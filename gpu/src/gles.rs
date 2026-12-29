@@ -2,12 +2,14 @@
 mod own;
 mod painter;
 mod present;
+mod rows;
 mod shaders;
 mod textures;
 
 pub(crate) use own::Own;
 pub(crate) use painter::Painter;
 pub use present::Screen;
+pub(crate) use rows::Rows;
 
 use crate::Result;
 use retroflux_graphics::gles::glow::{self, HasContext};

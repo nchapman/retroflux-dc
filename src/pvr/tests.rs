@@ -362,9 +362,10 @@ fn flycast_trace() {
             ],
         );
         let mut frame = Surface::new(&p);
-        frame.pixels.resize(frame.width * frame.height, 0);
-        frame.pixels[..4].copy_from_slice(&colors[..4]);
-        frame.pixels[32..36].copy_from_slice(&colors[4..]);
+        let mut pixels = vec![0; frame.width * frame.height];
+        pixels[..4].copy_from_slice(&colors[..4]);
+        pixels[32..36].copy_from_slice(&colors[4..]);
+        frame.pixels = pixels.into();
         frame.commit(&mut v);
         let out = p.scanout(&v);
         writeln!(
@@ -601,7 +602,7 @@ fn every_byte_a_texture_reads_reaches_the_gpu() {
                     let mut pass = ta::Pass::default();
                     pass.triangles = triangles;
                     // A new mirror starts with nothing on the GPU.
-                    p.clone().draw_now(&mut vram, &[pass]).pixels
+                    p.clone().draw_now(&mut vram, &[pass]).pixels.into_vec()
                 };
                 let partial = draw(vec![t.clone()]);
                 let whole = draw([&everything[..], &[t]].concat());
@@ -670,7 +671,7 @@ fn filtered_argb8888_palette_colors_round_like_unpacked_bytes() {
         let t = textured_corner(1 << 13, 6 << 27 | 0x8000, [1. / 16.; 2], step);
         let mut pass = ta::Pass::default();
         pass.triangles = vec![t];
-        let picture = p.draw_now(&mut vram, &[pass]).pixels;
+        let picture = p.draw_now(&mut vram, &[pass]).pixels.into_vec();
         for (x, expected) in pixels {
             assert_eq!(picture[x] & 255, expected, "{entries:?} at {x}");
         }
@@ -728,7 +729,7 @@ fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
                     pass.triangles = vec![t.clone()];
                     let p = &mut machines[i];
                     p.write(0x108, (case + change / 2) % 4, &mut memories[i]);
-                    p.draw_now(&mut memories[i], &[pass]).pixels
+                    p.draw_now(&mut memories[i], &[pass]).pixels.into_vec()
                 });
                 assert!(
                     pictures[0] == pictures[1],
@@ -800,7 +801,7 @@ fn opengl_es_decodes_what_vulkan_does() {
                         let mut pass = ta::Pass::default();
                         pass.triangles = vec![t.clone()];
                         p.write(0x108, (case + change.min(1)) % 4, vram);
-                        p.draw_now(vram, &[pass]).pixels
+                        p.draw_now(vram, &[pass]).pixels.into_vec()
                     });
                     for (i, (a, b)) in vulkan.iter().zip(&gles).enumerate() {
                         // Drivers widen narrow channels in more than one way.
@@ -1389,7 +1390,7 @@ fn a_lost_gpu_is_replaced_without_changing_the_picture() {
         t.m.tcw[0] = 1 << 27;
         let mut pass = ta::Pass::default();
         pass.triangles = vec![t];
-        p.draw_now(&mut vram, &[pass]).pixels
+        p.draw_now(&mut vram, &[pass]).pixels.into_vec()
     };
     let before = render(&mut p);
     assert_ne!(before[0] & 0xff_ffff, 0);

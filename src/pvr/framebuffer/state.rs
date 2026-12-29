@@ -1,15 +1,19 @@
 use super::Surface;
 use crate::pvr::state::{load_vec, save_vec};
 use crate::snapshot::{Field, invalid};
+use retroflux_dc_gpu::Pixels;
 use retroflux_state::{Reader, Result, Writer};
+
+fn load_pixels(pixels: &mut Pixels, count: usize, r: &mut Reader<'_>) -> Result<()> {
+    let mut words = Vec::new();
+    load_vec(&mut words, count..=count, r)?;
+    *pixels = words.into();
+    Ok(())
+}
 
 impl Field for super::Scanout {
     fn size(&self) -> usize {
-        self.width.size()
-            + self.height.size()
-            + self.rate.size()
-            + 4
-            + u32::slice_size(&self.pixels)
+        self.width.size() + self.height.size() + self.rate.size() + 4 + self.pixels.len() * 4
     }
 
     fn save(&self, w: &mut Writer<'_>) -> Result<()> {
@@ -31,7 +35,7 @@ impl Field for super::Scanout {
             return Err(invalid("displayed framebuffer"));
         }
         let count = self.width * self.height;
-        load_vec(std::sync::Arc::make_mut(&mut self.pixels), count..=count, r)
+        load_pixels(&mut self.pixels, count, r)
     }
 }
 
@@ -44,7 +48,7 @@ impl Field for Surface {
             + self.stride.size()
             + self.control.size()
             + 4
-            + u32::slice_size(&self.pixels)
+            + self.pixels.len() * 4
     }
 
     fn save(&self, w: &mut Writer<'_>) -> Result<()> {
@@ -91,6 +95,6 @@ impl Field for Surface {
             return Err(invalid("PVR render destination"));
         }
         let count = self.width * self.height;
-        load_vec(&mut self.pixels, count..=count, r)
+        load_pixels(&mut self.pixels, count, r)
     }
 }

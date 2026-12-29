@@ -14,7 +14,7 @@ use retroflux_sdk::{
     Video,
 };
 
-use std::{cell::Cell, sync::Arc};
+use std::cell::Cell;
 
 mod display;
 
@@ -421,10 +421,11 @@ impl Emulator for Core {
             Mode::Console(c) => c.step(frame)?,
             Mode::Fixture(m) => {
                 let pixels = m.step(frame.input(0, REVERSE) != 0);
+                let pixels = pixels.as_flattened().iter().map(|&p| widen(p));
                 let picture = Picture {
                     width: WIDTH as u32,
                     height: HEIGHT as u32,
-                    pixels: Arc::new(pixels.as_flattened().iter().map(|&p| widen(p)).collect()),
+                    pixels: pixels.collect::<Vec<_>>().into(),
                 };
                 present(frame, &picture, self.av_info().geometry)?;
                 let samples: [_; 800] = std::array::from_fn(|i| {

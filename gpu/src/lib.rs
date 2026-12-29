@@ -3,9 +3,10 @@
 //! through the Retroflux SDK, or on one of the core's [`Own`]. The device is
 //! Vulkan's where there is one, and otherwise that of OpenGL ES 3.1.
 //!
-//! It draws one [`Frame`] at a time and waits for it, because the guest can
-//! read the result. That also means that nothing but the picture a host is
-//! still showing is ever in use when a buffer is written.
+//! It draws one [`Frame`] at a time. The guest can read the result, but hardly
+//! ever does, so OpenGL ES leaves it on the device until something looks at
+//! the [`Pixels`]. Vulkan waits for every picture and copies it, so nothing but
+//! the one that a host is still showing is in use when a buffer is written.
 #![allow(
     unsafe_code,
     reason = "graphics drivers have no safe interface, and this crate exists to confine them"
@@ -13,12 +14,14 @@
 
 mod gles;
 mod painter;
+mod pixels;
 mod shaders;
 mod texture;
 mod vulkan;
 
 pub use gles::Screen as GlesScreen;
 pub use painter::{Api, Context, Own, Painter};
+pub use pixels::{Later, Pixels, View};
 pub use retroflux_graphics::{
     gles::{GlesContext, GlesFrame},
     vulkan::{VkContext, VkFrame},
@@ -27,7 +30,7 @@ pub use texture::{ITEM, Item, Texture};
 pub use vulkan::Screen as VkScreen;
 
 use retroflux_sdk::GraphicsError;
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 type Result<T> = std::result::Result<T, GraphicsError>;
 
@@ -141,7 +144,7 @@ pub struct Picture {
     /// In pixels.
     pub height: u32,
     /// Rows of 0xffRRGGBB words, top first, without gaps.
-    pub pixels: Arc<Vec<u32>>,
+    pub pixels: Pixels,
 }
 
 /// Bytes of a frame's `globals` and `tables`.
