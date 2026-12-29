@@ -332,9 +332,9 @@ pub(crate) struct Painter {
     clip: Clip,
     /// The GPU can sample twice along the longer axis of a footprint.
     anisotropic: bool,
-    /// With where the members of `Here` go, unless it does without them.
     /// What all `programs` begin with.
     vertex: Option<glow::Shader>,
+    /// With where the members of `Here` go, unless it does without them.
     programs: HashMap<Look, (glow::Program, Vec<Option<glow::UniformLocation>>)>,
     samplers: HashMap<Sampling, glow::Sampler>,
     textures: Textures,

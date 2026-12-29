@@ -57,6 +57,8 @@ impl Drop for Fence {
 /// A buffer that stays mapped.
 struct Region {
     buffer: glow::Buffer,
+    /// What `buffer` means something in, to compare only.
+    context: usize,
     at: *const u32,
     len: usize,
 }
@@ -66,6 +68,12 @@ struct Region {
 unsafe impl Send for Region {}
 // SAFETY: as above.
 unsafe impl Sync for Region {}
+
+/// The context that is current on this thread.
+fn current() -> Option<usize> {
+    let context = own::egl().ok()?.get_current_context()?;
+    Some(context.as_ptr() as usize)
+}
 
 enum Place {
     /// On the device, once the fence says so.
@@ -106,11 +114,12 @@ impl Rows {
         }
     }
 
-    /// What to show them from, in the context that drew them. It keeps what it
-    /// has until the device is done with all that was asked of it until then.
+    /// What to show them from, if the current context is the one that drew
+    /// them. It keeps what it has until the device is done with all that was
+    /// asked of it until then.
     pub fn buffer(&self) -> Option<glow::Buffer> {
         match &*self.place() {
-            Place::Mapped(region, _) => Some(region.buffer),
+            Place::Mapped(region, _) if current() == Some(region.context) => Some(region.buffer),
             _ => None,
         }
     }
@@ -176,6 +185,7 @@ impl Pool {
     fn create(&self, gl: &glow::Context, len: usize) -> Result<Region> {
         let flags = glow::MAP_READ_BIT | glow::MAP_PERSISTENT_BIT | glow::MAP_COHERENT_BIT;
         let bytes = i32::try_from(len * 4)?;
+        let context = current().ok_or("no context is current")?;
         // SAFETY: the context is current and has the extension.
         unsafe {
             let buffer = gl.create_buffer()?;
@@ -190,6 +200,7 @@ impl Pool {
             }
             Ok(Region {
                 buffer,
+                context,
                 at: at.cast(),
                 len,
             })
@@ -295,6 +306,27 @@ mod tests {
         drop(picture(gl, &mut pool, 32, 1));
         assert_eq!(pool.regions.len(), 1);
         pool.destroy(gl);
+    }
+
+    #[test]
+    fn only_the_context_that_drew_a_picture_shows_it_from_its_buffer() {
+        let ours = own::Own::open().unwrap();
+        let mut pool = Pool::find(ours.context().gl()).unwrap();
+        let picture = picture(ours.context().gl(), &mut pool, 64, 7);
+        let shown = picture.show(crate::View {
+            width: 8,
+            height: 8,
+            offset: [0, 0],
+            border: 0,
+        });
+        let has_buffer = || shown.shown().unwrap().0.buffer().is_some();
+        assert!(has_buffer());
+        // This is current from here on, and numbers its buffers from 1 as well.
+        let other = own::Own::open().unwrap();
+        assert!(!has_buffer());
+        assert_eq!(shown[0] & 0xff_ffff, 0x07_0707);
+        drop(other);
+        drop(pool);
     }
 
     #[test]
