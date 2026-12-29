@@ -52,6 +52,11 @@ it. The driver has to have `GL_EXT_clip_control`.
   textures. ARGB1555 and ARGB4444 are uploaded as RGBA8888: OpenGL ES orders
   their bits differently, and panfrost takes 2.3 ms to convert a 256x256
   texture, against 0.5 ms for the larger one that needs no conversion.
+  A texture without mip levels is decoded again only where its memory changed,
+  one page's worth at a time. If it has a palette, the GPU gets the palette
+  numbers and looks up the colors itself, as Flycast does: Mars Matrix writes to
+  a 1024x1024 sheet in every field and draws it with seven palettes, and decoding
+  it for each took 90 ms.
 - **Programs** are made for what a draw needs, not one for everything. A new one
   takes the driver a few milliseconds the first time.
 - **Draws** cost the driver 12 µs each on a 1.4 GHz Cortex-A53, so

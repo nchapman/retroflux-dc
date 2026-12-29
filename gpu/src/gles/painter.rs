@@ -7,7 +7,7 @@ use super::{
     shaders,
     shaders::Places,
     take_over,
-    textures::{Palette, Textures},
+    textures::{Palette, Textures, first_color, numbered},
 };
 use crate::{
     Cast, Frame, Pixels, RAM, Result, Run, State, Step, Texture, VERTEX,
@@ -32,7 +32,7 @@ const UNIFORM: u32 = glow::UNIFORM_BUFFER;
 
 /// Blocks for uniforms.
 const GLOBALS: u32 = 0;
-const FOG: u32 = 1;
+const TABLES: u32 = 1;
 /// Blocks for storage.
 const VOLUMES: u32 = 0;
 const BINS: u32 = 1;
@@ -42,7 +42,7 @@ const TEXTURES: [u32; 2] = [1, 2];
 
 const PLACES: Places = &[
     ((0, 0), GLOBALS as u8),
-    ((0, 1), FOG as u8),
+    ((0, 1), TABLES as u8),
     ((0, 3), VOLUMES as u8),
     ((0, 4), BINS as u8),
     ((1, 0), ACCUMULATION as u8),
@@ -60,6 +60,8 @@ const STRIDE: usize = 92;
 /// The planes that say what is nearest.
 const DEPTHS: u32 = glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT;
 
+/// The bits of the TSP word that have a texture filtered.
+const SMOOTH: u32 = 0x6000;
 const TEXTURED: u32 = 1 << 3;
 const MIPPED: u32 = 1 << 31;
 const BUMP: u32 = 4 << 27;
@@ -131,6 +133,8 @@ struct Look {
     pcw: u32,
     /// TSP and TCW of each set of parameters.
     words: [[u32; 2]; 2],
+    /// `NUMBERS0` and `NUMBERS1`.
+    numbers: [u32; 2],
 }
 
 impl Look {
@@ -166,6 +170,13 @@ impl Look {
             }
             fixed
         };
+        let numbers = |tsp: u32, tcw: u32| {
+            if textured && numbered(Texture::new(tsp, tcw, 0)) {
+                1 + u32::from(tsp & SMOOTH != 0)
+            } else {
+                0
+            }
+        };
         let clip = if state.rejects { 3 << 16 } else { 0 };
         Self {
             rejects: state.rejects,
@@ -182,10 +193,18 @@ impl Look {
                     [0; 2]
                 },
             ],
+            numbers: [
+                numbers(tsp0, tcw0),
+                if state.two_volume {
+                    numbers(tsp1, tcw1)
+                } else {
+                    0
+                },
+            ],
         }
     }
 
-    fn constants(self) -> [(&'static str, u32); 10] {
+    fn constants(self) -> [(&'static str, u32); 12] {
         let [[tsp0, tcw0], [tsp1, tcw1]] = self.words;
         [
             ("REJECTS", self.rejects.into()),
@@ -198,6 +217,8 @@ impl Look {
             ("TCW0", tcw0),
             ("TSP1", tsp1),
             ("TCW1", tcw1),
+            ("NUMBERS0", self.numbers[0]),
+            ("NUMBERS1", self.numbers[1]),
         ]
     }
 }
@@ -218,7 +239,7 @@ struct Draw {
     look: Look,
     textures: [Option<(glow::Texture, glow::Sampler)>; 2],
     /// `Here`.
-    here: [u32; 3],
+    here: [u32; 5],
     range: Range<u32>,
     place: Rect,
 }
@@ -745,6 +766,7 @@ impl Painter {
         let look = Look::new(state, material);
         self.have(gl, look)?;
         let mut textures = [None; 2];
+        let mut palettes = [0; 2];
         if look.pcw & TEXTURED != 0 {
             for side in 0..1 + usize::from(look.two_volume) {
                 let [tsp, tcw] = [material[1 + side * 2], material[2 + side * 2]];
@@ -753,8 +775,15 @@ impl Painter {
                     && Texture::new(tsp, tcw, 0).mipped();
                 textures[side] = Some((
                     self.textures.find(gl, tsp, tcw, stride)?,
-                    self.sampler(gl, tsp, mipped)?,
+                    if look.numbers[side] != 0 {
+                        self.sampler(gl, tsp & !SMOOTH, false)?
+                    } else {
+                        self.sampler(gl, tsp, mipped)?
+                    },
                 ));
+                if look.numbers[side] != 0 {
+                    palettes[side] = first_color(tcw);
+                }
             }
         }
         let [_, _, _, _, _, clip, bins, flags, ..] = *material;
@@ -770,6 +799,8 @@ impl Painter {
                 } else {
                     0
                 },
+                palettes[0],
+                palettes[1],
             ],
             range,
             place: Rect::around(run.bounds),
@@ -777,7 +808,7 @@ impl Painter {
     }
 
     fn sampler(&mut self, gl: &glow::Context, tsp: u32, mipped: bool) -> Result<glow::Sampler> {
-        let smooth = tsp & 0x6000 != 0;
+        let smooth = tsp & SMOOTH != 0;
         let sampling = Sampling {
             edges: tsp & 0x7_8000,
             smooth,
@@ -834,7 +865,9 @@ impl Painter {
             } else {
                 self.upload_moved(gl, frame.vertices)?;
             }
-            for (block, bytes) in [(GLOBALS, frame.globals), (FOG, &frame.tables[..FOG_BYTES])] {
+            let mut tables = frame.tables[..FOG_BYTES].to_vec();
+            tables.extend_from_slice(bytemuck::cast_slice(&self.textures.colors()));
+            for (block, bytes) in [(GLOBALS, frame.globals), (TABLES, &tables[..])] {
                 fill(UNIFORM, self.uniforms[block as usize], bytes);
                 gl.bind_buffer_base(UNIFORM, block, self.uniforms[block as usize]);
             }

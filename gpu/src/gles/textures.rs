@@ -1,6 +1,7 @@
 //! Textures that the device can filter, decoded on this side of it. Each is
 //! decoded when a scene first uses it, and again once the memory or the palette
-//! that it came from has changed.
+//! that it came from has changed. If only some memory has, only what comes from
+//! there: games keep many small pictures in one large texture.
 use super::check;
 use crate::{RAM, Result, Texture};
 use retroflux_graphics::gles::glow::{self, HasContext};
@@ -21,6 +22,8 @@ enum Color {
     Rgb565,
     Argb4444,
     Argb8888,
+    /// A place in the palette.
+    Number,
 }
 
 impl Color {
@@ -35,11 +38,12 @@ impl Color {
     fn format(self) -> (u32, u32, u32) {
         match self {
             Self::Rgb565 => (glow::RGB565, glow::RGB, glow::UNSIGNED_SHORT_5_6_5),
+            Self::Number => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
             _ => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
         }
     }
 
-    /// The bytes red, green, blue and alpha of a color that is not RGB565.
+    /// The bytes red, green, blue and alpha of a color.
     #[inline(always)]
     fn expand(self, color: u32) -> u32 {
         match self {
@@ -50,6 +54,10 @@ impl Color {
             Self::Argb4444 => {
                 let part = |at: u32| color >> at & 15;
                 (part(12) << 24 | part(0) << 16 | part(4) << 8 | part(8)) * 17
+            }
+            Self::Rgb565 => {
+                let part = |at: u32, most: u32| ((color >> at & most) * 255 + most / 2) / most;
+                0xff00_0000 | part(0, 31) << 16 | part(5, 63) << 8 | part(11, 31)
             }
             _ => bytes_of(color),
         }
@@ -68,7 +76,24 @@ pub(super) struct Palette {
     pub colors: Vec<u32>,
 }
 
-/// A texture, and which palette it has if it needs one.
+/// Whether the device gets the palette numbers of a texture, and the colors as
+/// it draws. Games draw one large sheet with many palettes, and change those.
+/// It cannot choose between mip levels that way.
+pub(super) fn numbered(texture: Texture) -> bool {
+    texture.paletted() && !texture.mipped()
+}
+
+/// Where the palette of a paletted texture begins.
+pub(super) fn first_color(tcw: u32) -> u32 {
+    let first = (tcw >> 21 & 0x3f) * BANK as u32;
+    if tcw >> 27 & 7 == 5 {
+        first
+    } else {
+        first & 0x300
+    }
+}
+
+/// A texture, and which palette it has if its colors depend on that.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key(Texture, Option<u32>);
 
@@ -76,9 +101,115 @@ struct Entry {
     texture: glow::Texture,
     color: Color,
     texels: usize,
-    current: bool,
+    stale: Stale,
     /// The last scene that used it.
     used: u64,
+}
+
+/// What of a texture is no longer as in memory.
+#[derive(Clone, PartialEq, Debug)]
+enum Stale {
+    Nothing,
+    /// These of its `Parts`, in order.
+    Parts(Vec<u32>),
+    Everything,
+}
+
+/// How a texture of one level divides into rectangles, each of which comes from
+/// a page's worth of memory of its own.
+#[derive(Clone, Copy)]
+struct Parts {
+    texture: Texture,
+    /// Texels from one to the next.
+    texels: u32,
+    count: u32,
+}
+
+/// Where in a level, as column, row, width and height.
+type Area = [u32; 4];
+
+impl Parts {
+    /// None if there would be only one, or if memory is not in such an order.
+    fn of(texture: Texture) -> Option<Self> {
+        if texture.compressed() || texture.mipped() {
+            return None;
+        }
+        let [width, height] = texture.size(0);
+        let page = (PAGE * 8 / bits(texture)) as u32;
+        let (texels, count) = if texture.planar() {
+            let stride = texture.stride();
+            let rows = (page / stride).max(1);
+            (rows * stride, height.div_ceil(rows))
+        } else {
+            (page, width * height / page)
+        };
+        // Twiddled squares follow each other, so a part has to fit in one.
+        let fits = texture.planar() || page <= width.min(height).pow(2);
+        (fits && count > 1).then_some(Self {
+            texture,
+            texels,
+            count,
+        })
+    }
+
+    /// The bytes that one comes from, as a start and a length.
+    fn extent(self, part: u32) -> (usize, usize) {
+        let len = self.texels as usize * bits(self.texture) / 8;
+        (self.texture.base() + part as usize * len, len)
+    }
+
+    fn area(self, part: u32) -> Area {
+        let [width, height] = self.texture.size(0);
+        if self.texture.planar() {
+            let rows = self.texels / self.texture.stride();
+            let top = part * rows;
+            return [0, top, width, rows.min(height - top)];
+        }
+        let side = width.min(height);
+        let first = part * self.texels;
+        let [square, place] = [first / side.pow(2), first % side.pow(2)];
+        let [x, y] = [gather(place >> 1), gather(place)];
+        let bits = self.texels.ilog2();
+        let [w, h] = [1 << (bits / 2), 1 << bits.div_ceil(2)];
+        if width > height {
+            [square * side + x, y, w, h]
+        } else {
+            [x, square * side + y, w, h]
+        }
+    }
+}
+
+/// Bits to a texel, if it is not compressed.
+fn bits(texture: Texture) -> usize {
+    match texture.format() {
+        5 => 4,
+        6 => 8,
+        _ => 16,
+    }
+}
+
+impl Stale {
+    /// Memory of this texture was written, in these pages.
+    fn write(&mut self, texture: Texture, written: &[u64]) {
+        let more = if let Some(parts) = Parts::of(texture) {
+            let old = match self {
+                Self::Nothing => &[][..],
+                Self::Parts(old) => old,
+                Self::Everything => return,
+            };
+            let all: Vec<u32> = (0..parts.count)
+                .filter(|part| {
+                    let (start, len) = parts.extent(*part);
+                    old.binary_search(part).is_ok() || touches(written, start, len)
+                })
+                .collect();
+            // Many small uploads take longer than a large one.
+            (all.len() <= parts.count as usize / 2).then_some(all)
+        } else {
+            None
+        };
+        *self = more.map_or(Self::Everything, Self::Parts);
+    }
 }
 
 pub(super) struct Textures {
@@ -119,6 +250,13 @@ impl Textures {
         }
     }
 
+    /// All of the palette, as the bytes red, green, blue and alpha.
+    pub fn colors(&self) -> Vec<u32> {
+        let format = Color::of_palette(self.palette.format);
+        let colors = self.palette.colors.iter();
+        colors.map(|&color| format.expand(color)).collect()
+    }
+
     /// Begin a scene that has this palette.
     pub fn begin(&mut self, gl: &glow::Context, palette: Palette) {
         // A host has its own ways to upload. These are the defaults.
@@ -152,7 +290,11 @@ impl Textures {
                     5 => 1 << bank,
                     _ => 0xffff << (bank & 0x30),
                 });
-                entry.current &= !touches(&written, start, len) && banks & colors == 0;
+                if banks & colors != 0 {
+                    entry.stale = Stale::Everything;
+                } else if touches(&written, start, len) {
+                    entry.stale.write(*texture, &written);
+                }
             }
         }
         if self.texels > CAPACITY || self.entries.len() > MOST {
@@ -179,18 +321,18 @@ impl Textures {
         stride: u32,
     ) -> Result<glow::Texture> {
         let texture = Texture::new(tsp, tcw, stride as usize);
-        let bank = texture.paletted().then_some(tcw >> 21 & 0x3f);
+        let bank = (texture.paletted() && !numbered(texture)).then_some(tcw >> 21 & 0x3f);
         let key = Key(texture, bank);
         let color = color_of(texture, self.palette.format);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.used = self.scene;
-            if entry.current {
+            if entry.stale == Stale::Nothing {
                 return Ok(entry.texture);
             }
             if entry.color == color {
-                entry.current = true;
+                let stale = std::mem::replace(&mut entry.stale, Stale::Nothing);
                 let name = entry.texture;
-                self.fill(gl, key, color, name);
+                self.fill(gl, key, name, &stale);
                 return Ok(name);
             }
             // SAFETY: the context is current, and nobody else has it.
@@ -214,41 +356,54 @@ impl Textures {
             texture: name,
             color,
             texels,
-            current: true,
+            stale: Stale::Nothing,
             used: self.scene,
         };
         self.entries.insert(key, entry);
         check(gl)?;
-        self.fill(gl, key, color, name);
+        self.fill(gl, key, name, &Stale::Everything);
         Ok(name)
     }
 
-    /// Decode every level.
-    fn fill(&mut self, gl: &glow::Context, key: Key, color: Color, name: glow::Texture) {
-        let Key(texture, bank) = key;
-        let (_, format, kind) = color.format();
+    /// Decode what is stale.
+    fn fill(&mut self, gl: &glow::Context, key: Key, name: glow::Texture, stale: &Stale) {
         // SAFETY: the context is current.
         unsafe { gl.bind_texture(glow::TEXTURE_2D, Some(name)) };
-        for level in 0..texture.levels() {
-            let bytes = self
-                .decoder
-                .level(&self.ram, &self.palette, texture, bank, level);
-            let [width, height] = texture.size(level).map(|n| n as i32);
-            // SAFETY: as above. A level has as many texels as `size` says, and
-            // `begin` had rows start at multiples of four bytes, as these do.
-            unsafe {
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    level as i32,
-                    0,
-                    0,
-                    width,
-                    height,
-                    format,
-                    kind,
-                    glow::PixelUnpackData::Slice(Some(bytes)),
-                );
+        let texture = key.0;
+        if let (Stale::Parts(stale), Some(parts)) = (stale, Parts::of(texture)) {
+            for &part in stale {
+                self.upload(gl, key, 0, parts.area(part));
             }
+        } else {
+            for level in 0..texture.levels() {
+                let [width, height] = texture.size(level);
+                self.upload(gl, key, level, [0, 0, width, height]);
+            }
+        }
+    }
+
+    /// Decode this much of the bound texture.
+    fn upload(&mut self, gl: &glow::Context, Key(texture, bank): Key, level: u32, area: Area) {
+        let (_, format, kind) = color_of(texture, self.palette.format).format();
+        let bytes = self
+            .decoder
+            .level(&self.ram, &self.palette, texture, bank, level, area);
+        let [x, y, width, height] = area.map(|n| n as i32);
+        // SAFETY: the context is current. There are as many texels as `area`
+        // says, and `begin` had rows start at multiples of four bytes, as these
+        // do.
+        unsafe {
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                level as i32,
+                x,
+                y,
+                width,
+                height,
+                format,
+                kind,
+                glow::PixelUnpackData::Slice(Some(bytes)),
+            );
         }
     }
 
@@ -269,6 +424,9 @@ fn touches(written: &[u64], start: usize, len: usize) -> bool {
 
 /// How a decoded texture holds its colors.
 fn color_of(texture: Texture, palette: u32) -> Color {
+    if numbered(texture) {
+        return Color::Number;
+    }
     match texture.format() {
         1 => Color::Rgb565,
         // Bump maps have four bits for each number, like colors do.
@@ -296,6 +454,7 @@ struct Places {
 /// Decoded texels, in whichever has their size.
 #[derive(Default)]
 struct Output {
+    bytes: Vec<u8>,
     halves: Vec<u16>,
     words: Vec<u32>,
 }
@@ -306,6 +465,15 @@ fn spread(n: u32) -> u32 {
     let n = (n | n << 4) & 0x0f0f_0f0f;
     let n = (n | n << 2) & 0x3333_3333;
     (n | n << 1) & 0x5555_5555
+}
+
+/// Take every other bit, from the lowest. The reverse of `spread`.
+fn gather(n: u32) -> u32 {
+    let n = n & 0x5555_5555;
+    let n = (n | n >> 1) & 0x3333_3333;
+    let n = (n | n >> 2) & 0x0f0f_0f0f;
+    let n = (n | n >> 4) & 0x00ff_00ff;
+    (n | n >> 8) & 0x0000_ffff
 }
 
 #[inline(always)]
@@ -327,13 +495,13 @@ impl Decoder {
         texture: Texture,
         bank: Option<u32>,
         level: u32,
+        area: Area,
     ) -> &[u8] {
-        let [width, height] = texture.size(level);
         // Texels ahead of this level.
         let start = texture.start(level) as usize;
         let base = texture.base();
         let format = texture.format();
-        self.places.set(texture, [width, height]);
+        self.places.set(texture, texture.size(level), area);
         // The one-texel mip level of a YUV texture is RGB565, unless that is
         // in a codebook.
         let last = start == 3;
@@ -362,16 +530,16 @@ impl Decoder {
         } else {
             self.out.decode(&source, |i| (base, i + start));
         }
-        if color_of(texture, palette.format) == Color::Rgb565 {
-            bytemuck::cast_slice(&self.out.halves)
-        } else {
-            bytemuck::cast_slice(&self.out.words)
+        match color_of(texture, palette.format) {
+            Color::Number => &self.out.bytes,
+            Color::Rgb565 => bytemuck::cast_slice(&self.out.halves),
+            _ => bytemuck::cast_slice(&self.out.words),
         }
     }
 }
 
 impl Places {
-    /// Decode a level, given what to make of the texel at each position.
+    /// Decode an area, given what to make of the texel at each position.
     #[inline(always)]
     fn fill<T: Copy + Default>(&self, out: &mut Vec<T>, texel: impl Fn(usize) -> T) {
         let width = self.columns.len();
@@ -383,28 +551,28 @@ impl Places {
         }
     }
 
-    /// Tell where each column and row is.
-    fn set(&mut self, texture: Texture, [width, height]: [u32; 2]) {
+    /// Tell where each column and row of an area of a level is.
+    fn set(&mut self, texture: Texture, [width, height]: [u32; 2], [x, y, w, h]: Area) {
         self.columns.clear();
         self.rows.clear();
         if texture.planar() {
             let stride = texture.stride().max(1);
-            self.columns.extend(0..width);
-            self.rows.extend((0..height).map(|y| y * stride));
+            self.columns.extend(x..x + w);
+            self.rows.extend((y..y + h).map(|y| y * stride));
         } else {
             // Squares of the shorter side follow each other along the longer.
             let side = width.min(height);
             let mask = side - 1;
             let place = |n: u32| (n & !mask) * side;
             self.columns
-                .extend((0..width).map(|x| place(x) | spread(x & mask) << 1));
+                .extend((x..x + w).map(|x| place(x) | spread(x & mask) << 1));
             self.rows
-                .extend((0..height).map(|y| place(y) | spread(y & mask)));
+                .extend((y..y + h).map(|y| place(y) | spread(y & mask)));
         }
     }
 }
 
-/// Where the texels of one level come from.
+/// Where the texels of one area come from.
 struct Source<'a> {
     ram: &'a [u8; RAM],
     palette: &'a Palette,
@@ -430,16 +598,9 @@ impl Output {
             half(ram, base / 2 + i)
         };
         match source.texture.format() {
-            3 if source.plain => places.fill(&mut self.words, |i| {
-                let c = u32::from(stored(i));
-                let [r, g, b] = [c >> 11, c >> 5 & 63, c & 31];
-                let [r, g, b] = [
-                    (r * 255 + 15) / 31,
-                    (g * 255 + 31) / 63,
-                    (b * 255 + 15) / 31,
-                ];
-                0xff00_0000 | b << 16 | g << 8 | r
-            }),
+            3 if source.plain => {
+                places.fill(&mut self.words, |i| Color::Rgb565.expand(stored(i).into()))
+            }
             3 => {
                 let pair = if source.texture.planar() { 1 } else { 2 };
                 places.fill(&mut self.words, |i| {
@@ -450,9 +611,6 @@ impl Output {
                 });
             }
             format @ (5 | 6) => {
-                let bank = source.bank.unwrap_or(0) as usize * BANK;
-                let first = if format == 5 { bank } else { bank & 0x300 };
-                let colors: &[u32] = &palette.colors[first..];
                 let number = |i| {
                     let (base, i) = find(i);
                     if format == 5 {
@@ -461,6 +619,12 @@ impl Output {
                         byte(ram, base + i)
                     }
                 };
+                let Some(bank) = source.bank else {
+                    return places.fill(&mut self.bytes, number);
+                };
+                let bank = bank as usize * BANK;
+                let first = if format == 5 { bank } else { bank & 0x300 };
+                let colors: &[u32] = &palette.colors[first..];
                 // As many as there are numbers, so that none needs a check.
                 let table: [u32; 256] =
                     std::array::from_fn(|n| colors.get(n).copied().unwrap_or(0));
@@ -563,6 +727,107 @@ mod tests {
         textures.destroy(gl);
         check(gl).unwrap();
         pixels
+    }
+
+    const TWIDDLED: u32 = 0;
+    const PLANAR: u32 = 1 << 26;
+    const STRIDED: u32 = 3 << 25;
+
+    fn palette() -> Palette {
+        Palette {
+            format: 3,
+            colors: (0..1024u32).map(|n| n.wrapping_mul(0x9e37_79b9)).collect(),
+        }
+    }
+
+    /// The pixels of the first level.
+    fn pixels(gl: &glow::Context, texture: glow::Texture, [w, h]: [u32; 2]) -> Vec<u8> {
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        // SAFETY: the context is current, and the pixels have room for a level.
+        unsafe {
+            let framebuffer = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+            gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+            gl.delete_framebuffer(framebuffer);
+        }
+        check(gl).unwrap();
+        pixels
+    }
+
+    #[test]
+    fn a_texture_of_which_some_memory_changed_is_as_if_decoded_anew() {
+        let own = Own::open().unwrap();
+        let gl = own.context().gl();
+        // Not at the start of a page, so that parts share pages.
+        let base = 0x12_3458_usize;
+        let stride = 544;
+        for (format, layout, [u, v]) in (0..=6u32)
+            .filter(|format| *format != 4)
+            .flat_map(|format| [TWIDDLED, PLANAR, STRIDED].map(|layout| (format, layout)))
+            .filter(|&(format, layout)| format < 5 || layout == TWIDDLED)
+            .flat_map(|(format, layout)| [[6, 6], [6, 4], [4, 6]].map(|s| (format, layout, s)))
+        {
+            let tsp = u << 3 | v;
+            let tcw = format << 27 | layout | base as u32 / 8;
+            let texture = Texture::new(tsp, tcw, stride as usize);
+            let mut old = Textures::default();
+            let mut new = Textures::default();
+            let noise: Vec<u8> = (0..RAM as u32)
+                .map(|n| (n.wrapping_mul(n) >> 7) as u8)
+                .collect();
+            old.write(0, &noise);
+            new.write(0, &noise);
+            old.begin(gl, palette());
+            old.find(gl, tsp, tcw, stride).unwrap();
+            // Two writes with a scene in between that does not use it.
+            let (start, len) = texture.extent();
+            for at in [start + 5, start + len - 9] {
+                for textures in [&mut old, &mut new] {
+                    textures.write(at, &[0x5a; 9]);
+                }
+                old.begin(gl, palette());
+            }
+            let entry = old.entries.values().next().unwrap();
+            assert!(matches!(entry.stale, Stale::Parts(_)), "{texture:?}");
+            new.begin(gl, palette());
+            let [old_pixels, new_pixels] = [&mut old, &mut new].map(|textures| {
+                let name = textures.find(gl, tsp, tcw, stride).unwrap();
+                pixels(gl, name, texture.size(0))
+            });
+            assert!(old_pixels == new_pixels, "{texture:?}");
+            old.destroy(gl);
+            new.destroy(gl);
+        }
+    }
+
+    #[test]
+    fn a_page_of_a_sheet_is_a_small_part_of_it() {
+        // 1024x1024 with four bits to a texel, at the start of a page.
+        let sheet = Texture::new(0o77, 5 << 27, 0);
+        let mut written = [0; RAM / PAGE / 64];
+        written[0] = 1 << 5;
+        let mut stale = Stale::Nothing;
+        stale.write(sheet, &written);
+        assert_eq!(stale, Stale::Parts(vec![5]));
+        assert_eq!(Parts::of(sheet).unwrap().area(5), [192, 0, 64, 128]);
+        written.fill(!0);
+        stale.write(sheet, &written);
+        assert_eq!(stale, Stale::Everything);
     }
 
     #[test]

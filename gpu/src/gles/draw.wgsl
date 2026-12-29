@@ -12,23 +12,43 @@ override TSP0: u32 = 0;
 override TCW0: u32 = 0;
 override TSP1: u32 = 0;
 override TCW1: u32 = 0;
+// Whether a texture has palette numbers: 1, or 2 if its colors are filtered.
+override NUMBERS0: u32 = 0;
+override NUMBERS1: u32 = 0;
 
 // What can differ between draws with one program.
 struct Here {
     clip: u32,
     bins: u32,
     side: u32, // of a shadow, if only one is drawn
+    // Where the palette of each texture begins, if it has numbers.
+    palette0: u32,
+    palette1: u32,
 }
 var<immediate> here: Here;
-// Four entries to a vector.
-@group(0) @binding(1) var<uniform> fog_table: array<vec4u, 32>;
+// The fog table, then the palette as bytes of red, green, blue and alpha. Four
+// entries to a vector.
+@group(0) @binding(1) var<uniform> tables: array<vec4u, 288>;
 @group(1) @binding(0) var accumulation: texture_2d<f32>;
 @group(1) @binding(1) var texture0: texture_2d<f32>;
 @group(1) @binding(2) var texture1: texture_2d<f32>;
 @group(1) @binding(3) var sampler0: sampler;
 @group(1) @binding(4) var sampler1: sampler;
 
-fn fog_pair(i: u32) -> u32 { return fog_table[i >> 2u][i & 3u]; }
+fn fog_pair(i: u32) -> u32 { return tables[i >> 2u][i & 3u]; }
+
+// The color of a palette number that was sampled.
+fn color(palette: u32, number: f32) -> vec4f {
+    let i = (palette + u32(number * 255.0 + 0.5)) & 1023u;
+    return unpack4x8unorm(tables[32u + (i >> 2u)][i & 3u]);
+}
+
+// The colors of the four texels that were gathered, by how far between them.
+fn filtered(palette: u32, numbers: vec4f, part: vec2f) -> vec4f {
+    let above = mix(color(palette, numbers.w), color(palette, numbers.z), part.x);
+    let below = mix(color(palette, numbers.x), color(palette, numbers.y), part.x);
+    return mix(above, below, part.y);
+}
 
 fn bias(tsp: u32) -> f32 {
     switch tsp >> 8u & 15u {
@@ -46,8 +66,29 @@ fn fragment(in: Varying) -> @location(0) vec4f {
     var t = vec4f();
     var t1 = vec4f();
     if (PCW & 8u) != 0u {
-        t = textureSampleBias(texture0, sampler0, in.uv.xy * w, bias(TSP0));
-        if TWO_VOLUME { t1 = textureSampleBias(texture1, sampler1, in.uv.zw * w, bias(TSP1)); }
+        let uv = in.uv * w;
+        // Gather at the corner that the four texels share, where no rounding
+        // can pick others.
+        if NUMBERS0 == 2u {
+            let size = vec2f(textureDimensions(texture0));
+            let at = uv.xy * size + 0.5;
+            t = filtered(here.palette0, textureGather(0, texture0, sampler0, floor(at) / size), fract(at));
+        } else if NUMBERS0 == 1u {
+            t = color(here.palette0, textureSampleLevel(texture0, sampler0, uv.xy, 0.0).r);
+        } else {
+            t = textureSampleBias(texture0, sampler0, uv.xy, bias(TSP0));
+        }
+        if TWO_VOLUME {
+            if NUMBERS1 == 2u {
+                let size = vec2f(textureDimensions(texture1));
+                let at = uv.zw * size + 0.5;
+                t1 = filtered(here.palette1, textureGather(0, texture1, sampler1, floor(at) / size), fract(at));
+            } else if NUMBERS1 == 1u {
+                t1 = color(here.palette1, textureSampleLevel(texture1, sampler1, uv.zw, 0.0).r);
+            } else {
+                t1 = textureSampleBias(texture1, sampler1, uv.zw, bias(TSP1));
+            }
+        }
     }
     if REJECTS {
         if clipped(PCW, here.clip, in.pos.xy) { discard; }
