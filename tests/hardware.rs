@@ -96,14 +96,14 @@ fn a_lent_device_gives_the_same_frames_sound_and_state() {
 }
 
 #[test]
-fn a_lent_device_shows_black_until_there_is_a_picture() {
+fn neither_host_is_shown_anything_until_there_is_a_picture() {
     let disc = chd::display_disc(false);
-    let mut host = load(&disc, lent(), LatestAv::default());
-    host.run_frames(2).unwrap();
-    assert_eq!(host.video.inner().presentations(), 2);
-    let (width, height, colors) = shown(host.video.inner());
-    assert_eq!((width, height), (640, 480));
-    assert!(colors.iter().all(|&c| c == 0));
+    let mut pixels = load(&disc, FrameRecorder::default(), LatestAv::default());
+    let mut device = load(&disc, lent(), LatestAv::default());
+    pixels.run_frames(2).unwrap();
+    device.run_frames(2).unwrap();
+    assert_eq!(pixels.video.presentations(), 0);
+    assert_eq!(device.video.inner().presentations(), 0);
 }
 
 #[test]

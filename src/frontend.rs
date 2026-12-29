@@ -199,11 +199,8 @@ impl Console {
         #[cfg(feature = "profile")]
         crate::profile::console_frame((self.dc.ticks() - start) as u32, self.audio.len());
         let Some((picture, rate)) = self.dc.picture() else {
-            // Hosts that lend a device expect something in every frame.
-            return match frame.output() {
-                Output::Pixels => Ok(()),
-                Output::Hardware => frame.render(&DISPLAY, &black(self.av.geometry)),
-            };
+            // Nor does Flycast show anything before the first picture.
+            return Ok(());
         };
         let mut mode = self.av;
         if rate < 100. {
@@ -226,14 +223,6 @@ impl Console {
 fn widen(pixel: u16) -> u32 {
     let [r, g, b] = [pixel >> 11, pixel >> 5 & 63, pixel & 31].map(u32::from);
     (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | b << 3 | b >> 2
-}
-
-fn black(size: Geometry) -> Picture {
-    Picture {
-        width: size.width,
-        height: size.height,
-        pixels: vec![0xff00_0000; size.width as usize * size.height as usize].into(),
-    }
 }
 
 /// Show a picture, stretched to the size that the host expects.

@@ -16,7 +16,7 @@ XRGB8888 pixels, and the host picks one for as long as a disc is loaded.
   during a frame. So `frontend/display.rs` runs the machine for that frame on a
   thread of its own, `dc-sh4`, while the host's thread draws. The machine is
   back before the frame ends. The finished picture is drawn over the host's
-  frame, or black if there is none yet.
+  frame. Until there is one, neither kind of host is shown anything, as in Flycast.
   If the host's driver draws on the CPU but there is a GPU that we can open
   ourselves, that draws, and the host's device only shows the picture. A host
   built for desktop OpenGL does this on boards whose GPU has only OpenGL ES.
