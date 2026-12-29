@@ -285,12 +285,13 @@ fn spread(n: u32) -> u32 {
     (n | n << 1) & 0x5555_5555
 }
 
-fn half(ram: &[u8], n: usize) -> u16 {
-    let at = (n * 2) & (RAM - 1);
-    u16::from_le_bytes([ram[at], ram[at + 1]])
+#[inline(always)]
+fn half(ram: &[u8; RAM], n: usize) -> u16 {
+    u16::from_le_bytes(ram.as_chunks::<2>().0[n & (RAM / 2 - 1)])
 }
 
-fn byte(ram: &[u8], n: usize) -> u8 {
+#[inline(always)]
+fn byte(ram: &[u8; RAM], n: usize) -> u8 {
     ram[n & (RAM - 1)]
 }
 
@@ -310,34 +311,33 @@ impl Decoder {
         let base = texture.base();
         let format = texture.format();
         self.places.set(texture, [width, height]);
-        let Places { columns, rows } = &self.places;
-        let positions = rows
-            .iter()
-            .flat_map(|row| columns.iter().map(move |column| (row + column) as usize));
-        // Positions of texels, given their order.
+        // The one-texel mip level of a YUV texture is RGB565, unless that is
+        // in a codebook.
+        let last = start == 3;
+        let source = Source {
+            ram: ram[..].try_into().expect("all of video memory"),
+            palette,
+            texture,
+            bank,
+            places: &self.places,
+            plain: last && !texture.compressed(),
+        };
         if texture.compressed() {
             let per_word = match format {
                 5 => 16,
                 6 => 8,
                 _ => 4,
             };
-            let first = if start == 3 && format == 3 {
-                1
-            } else {
-                start / 4
-            };
+            let first = if last && format == 3 { 1 } else { start / 4 };
             let codes = base + 2048 + first;
-            let last = start == 3;
-            let texels = positions.map(move |i| {
-                let word = base + 8 * usize::from(byte(ram, codes + i / per_word));
+            self.out.decode(&source, |i| {
+                let word = base + 8 * usize::from(byte(source.ram, codes + i / per_word));
                 (word, if last { 3 } else { i % per_word })
             });
-            self.out.colors(ram, palette, texture, bank, false, texels);
+        } else if format == 3 && start == 0 && base.is_multiple_of(8) {
+            self.out.pairs(&source);
         } else {
-            let texels = positions.map(move |i| (base, i + start));
-            // The one-texel mip level of a YUV texture is RGB565.
-            let plain = start == 3 && format == 3;
-            self.out.colors(ram, palette, texture, bank, plain, texels);
+            self.out.decode(&source, |i| (base, i + start));
         }
         if color_of(texture, palette.format) == Color::Argb8888 {
             bytemuck::cast_slice(&self.out.words)
@@ -348,6 +348,18 @@ impl Decoder {
 }
 
 impl Places {
+    /// Decode a level, given what to make of the texel at each position.
+    #[inline(always)]
+    fn fill<T: Copy + Default>(&self, out: &mut Vec<T>, texel: impl Fn(usize) -> T) {
+        let width = self.columns.len();
+        out.resize(width * self.rows.len(), T::default());
+        for (row, out) in self.rows.iter().zip(out.chunks_exact_mut(width)) {
+            for (column, out) in self.columns.iter().zip(out) {
+                *out = texel((row + column) as usize);
+            }
+        }
+    }
+
     /// Tell where each column and row is.
     fn set(&mut self, texture: Texture, [width, height]: [u32; 2]) {
         self.columns.clear();
@@ -369,71 +381,115 @@ impl Places {
     }
 }
 
+/// Where the texels of one level come from.
+struct Source<'a> {
+    ram: &'a [u8; RAM],
+    palette: &'a Palette,
+    texture: Texture,
+    bank: Option<u32>,
+    places: &'a Places,
+    /// RGB565, although the texture is YUV.
+    plain: bool,
+}
+
 impl Output {
-    /// Decode texels, each a byte address and how many texels to go from there.
-    fn colors(
-        &mut self,
-        ram: &[u8],
-        palette: &Palette,
-        texture: Texture,
-        bank: Option<u32>,
-        plain: bool,
-        texels: impl Iterator<Item = (usize, usize)>,
-    ) {
-        // What the loops index, whose length lets them do without checks.
-        let ram = &ram[..RAM];
-        self.halves.clear();
-        self.words.clear();
-        match texture.format() {
-            3 if plain => {
-                self.words.extend(texels.map(|(base, i)| {
-                    let c = u32::from(half(ram, base / 2 + i));
-                    let [r, g, b] = [c >> 11, c >> 5 & 63, c & 31];
-                    let [r, g, b] = [
-                        (r * 255 + 15) / 31,
-                        (g * 255 + 31) / 63,
-                        (b * 255 + 15) / 31,
-                    ];
-                    0xff00_0000 | b << 16 | g << 8 | r
-                }));
-            }
+    /// Decode each texel, given how to find it from its position: a byte
+    /// address, and how many texels to go from there.
+    fn decode(&mut self, source: &Source<'_>, find: impl Fn(usize) -> (usize, usize) + Copy) {
+        let &Source {
+            ram,
+            palette,
+            places,
+            ..
+        } = source;
+        let stored = |i| {
+            let (base, i) = find(i);
+            half(ram, base / 2 + i)
+        };
+        match source.texture.format() {
+            3 if source.plain => places.fill(&mut self.words, |i| {
+                let c = u32::from(stored(i));
+                let [r, g, b] = [c >> 11, c >> 5 & 63, c & 31];
+                let [r, g, b] = [
+                    (r * 255 + 15) / 31,
+                    (g * 255 + 31) / 63,
+                    (b * 255 + 15) / 31,
+                ];
+                0xff00_0000 | b << 16 | g << 8 | r
+            }),
             3 => {
-                let pair = if texture.planar() { 1 } else { 2 };
-                self.words.extend(texels.map(|(base, i)| {
+                let pair = if source.texture.planar() { 1 } else { 2 };
+                places.fill(&mut self.words, |i| {
+                    let (base, i) = find(i);
                     let at = base / 2 + i;
-                    let y = i32::from(half(ram, at) >> 8);
-                    let u = i32::from(half(ram, at & !pair) & 255) - 128;
-                    let v = i32::from(half(ram, at | pair) & 255) - 128;
-                    let [r, g, b] = [y + v * 11 / 8, y - (11 * u + 22 * v) / 32, y + 110 * u / 64]
-                        .map(|n| n.clamp(0, 255) as u32);
-                    0xff00_0000 | b << 16 | g << 8 | r
-                }));
+                    let [u, v] = [at & !pair, at | pair].map(|at| half(ram, at) & 255);
+                    chroma(u, v).with(half(ram, at) >> 8)
+                });
             }
             format @ (5 | 6) => {
-                let bank = bank.unwrap_or(0) as usize * BANK;
+                let bank = source.bank.unwrap_or(0) as usize * BANK;
                 let first = if format == 5 { bank } else { bank & 0x300 };
-                let colors = &palette.colors[first..];
-                let index = |(base, i): (usize, usize)| {
+                let colors: &[u32] = &palette.colors[first..];
+                let number = |i| {
+                    let (base, i) = find(i);
                     if format == 5 {
-                        usize::from(byte(ram, base + i / 2) >> ((i & 1) * 4) & 15)
+                        byte(ram, base + i / 2) >> ((i & 1) * 4) & 15
                     } else {
-                        usize::from(byte(ram, base + i))
+                        byte(ram, base + i)
                     }
                 };
+                // As many as there are numbers, so that none needs a check.
+                let table: [u32; 256] =
+                    std::array::from_fn(|n| colors.get(n).copied().unwrap_or(0));
                 match Color::of_palette(palette.format) {
-                    Color::Argb8888 => self
-                        .words
-                        .extend(texels.map(|texel| bytes_of(colors[index(texel)]))),
-                    color => self
-                        .halves
-                        .extend(texels.map(|texel| color.arrange(colors[index(texel)] as u16))),
+                    Color::Argb8888 => {
+                        let table = table.map(bytes_of);
+                        places.fill(&mut self.words, |i| table[usize::from(number(i))]);
+                    }
+                    color => {
+                        let table = table.map(|c| color.arrange(c as u16));
+                        places.fill(&mut self.halves, |i| table[usize::from(number(i))]);
+                    }
                 }
             }
-            _ => {
-                let color = color_of(texture, 0);
-                self.halves
-                    .extend(texels.map(|(base, i)| color.arrange(half(ram, base / 2 + i))));
+            // One loop for each way to arrange them.
+            1 => places.fill(&mut self.halves, stored),
+            2 | 4 => places.fill(&mut self.halves, |i| Color::Argb4444.arrange(stored(i))),
+            _ => places.fill(&mut self.halves, |i| Color::Argb1555.arrange(stored(i))),
+        }
+    }
+
+    /// Decode YUV, two texels at a time, where they share their chroma with
+    /// the one beside them.
+    fn pairs(&mut self, source: &Source<'_>) {
+        let ram = source.ram;
+        let base = source.texture.base() / 2;
+        let Places { columns, rows } = source.places;
+        self.words.resize(columns.len() * rows.len(), 0);
+        for (row, out) in rows.iter().zip(self.words.chunks_exact_mut(columns.len())) {
+            let columns = columns.as_chunks::<2>().0;
+            for (at, out) in columns.iter().zip(out.as_chunks_mut::<2>().0) {
+                let [left, right] = at.map(|column| half(ram, base + (row + column) as usize));
+                let chroma = chroma(left & 255, right & 255);
+                *out = [left, right].map(|luma| chroma.with(luma >> 8));
             }
         }
+    }
+}
+
+/// What two texels have in common, added to the luma of each.
+struct Chroma([i32; 3]);
+
+#[inline(always)]
+fn chroma(u: u16, v: u16) -> Chroma {
+    let [u, v] = [u, v].map(|n| i32::from(n) - 128);
+    Chroma([v * 11 / 8, -((11 * u + 22 * v) / 32), 110 * u / 64])
+}
+
+impl Chroma {
+    #[inline(always)]
+    fn with(&self, luma: u16) -> u32 {
+        let [r, g, b] = self.0.map(|n| (i32::from(luma) + n).clamp(0, 255) as u32);
+        0xff00_0000 | b << 16 | g << 8 | r
     }
 }

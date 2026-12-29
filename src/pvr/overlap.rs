@@ -358,7 +358,10 @@ impl Pvr {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{gpu::NUDGE, ta::Triangle};
+    use super::super::{
+        gpu::NUDGE,
+        ta::{Color, Triangle},
+    };
     use super::*;
     use crate::snapshot::Field;
     use retroflux_state::{Reader, Writer};
@@ -411,7 +414,7 @@ mod tests {
         t.m.tsp[0] = 1 << 29;
         for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (128., 0.), (0., 128.)]) {
             (v.x, v.y, v.z) = (x, y, 1.);
-            v.attr[0].color = [0., f32::from(u8::from(green)), 0., 1.];
+            v.attr[0].color = Color([0, if green { 255 } else { 0 }, 0, 255]);
         }
         pass.triangles = vec![t];
         pass

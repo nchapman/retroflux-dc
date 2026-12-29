@@ -962,7 +962,7 @@ fn varying_depth_modulation_uses_tile_planes_at_half_byte_boundaries() {
         v.y = y;
         v.z = z;
         v.attr[0].uv = [0.75 / 8., 0.5 / 8.];
-        v.attr[0].color = [254. / 255.; 4];
+        v.attr[0].color = ta::Color([254; 4]);
     }
     let mut pass = ta::Pass::default();
     pass.triangles.push(t);
@@ -1293,7 +1293,8 @@ fn flat(list: u32, tsp: u32, gray: f32, side: f32) -> ta::Triangle {
     for (v, (x, y)) in t.v.iter_mut().zip([(0., 0.), (side, 0.), (0., side)]) {
         (v.x, v.y, v.z) = (x, y, 1.);
         for attr in &mut v.attr {
-            attr.color = [gray, gray, gray, 1.];
+            let gray = (gray * 255. + 0.5) as u8;
+            attr.color = ta::Color([gray, gray, gray, 255]);
         }
     }
     t
@@ -1358,7 +1359,7 @@ fn a_two_volume_polygon_blends_each_side_its_own_way() {
     receiver.m.pcw = 0xc0;
     receiver.m.tsp[1] = ONE_ONE;
     for v in &mut receiver.v {
-        v.attr[1].color = [16. / 255.; 4];
+        v.attr[1].color = ta::Color([16; 4]);
     }
     // The volume ends inside a tile, and its box covers more than it does.
     let surface = draw_later(&mut sized([2, 2]), vec![ground, receiver, face(40.)]);

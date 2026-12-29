@@ -1,4 +1,6 @@
-use super::{Attr, BTreeMap, Material, Parser, Pass, Ta, Tracker, Triangle, Vertex};
+use super::{
+    Attr, BTreeMap, Color, Material, Parser, Pass, Ta, Tracker, Triangle, U8_TO_F32, Vertex,
+};
 use crate::pvr::state::{load_vec, save_vec};
 use crate::snapshot::{Field, invalid, record};
 use retroflux_state::{Reader, Result, Writer};
@@ -9,9 +11,7 @@ fn valid_clip([x, y, u, v]: [u32; 4]) -> bool {
 }
 
 // Coordinates and UVs are raw guest floats, including possible NaN payloads.
-// Colors, unlike coordinates, have already been saturated by the parser.
-record!(Attr { uv, color, offset }
-    check |a| a.color.iter().chain(&a.offset).all(|v| (0.0..=1.0).contains(v)) => invalid("TA color"));
+record!(Attr { uv, color, offset });
 record!(Vertex { x, y, z, attr });
 record!(Material { pcw, isp, tsp, tcw, list, clip }
     check |m| m.list <= 4 && matches!(m.pcw >> 29, 4 | 5) && valid_clip(m.clip) => invalid("TA material"));
@@ -20,6 +20,27 @@ record!(Triangle {
     v,
     continues_strip
 });
+
+/// States hold fractions.
+impl Field for Color {
+    fn size(&self) -> usize {
+        [0f32; 4].size()
+    }
+
+    fn save(&self, w: &mut Writer<'_>) -> Result<()> {
+        self.0.map(|n| U8_TO_F32[usize::from(n)]).save(w)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        let mut channels = [0f32; 4];
+        channels.load(r)?;
+        if !channels.iter().all(|v| (0.0..=1.0).contains(v)) {
+            return Err(invalid("TA color"));
+        }
+        self.0 = channels.map(|n| (n * 255. + 0.5) as u8);
+        Ok(())
+    }
+}
 
 /// States hold geometry, whether or not it has been made.
 impl Field for Ta {

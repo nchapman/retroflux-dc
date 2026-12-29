@@ -10,7 +10,18 @@ use std::collections::BTreeMap;
 mod state;
 
 type Packet = [u32; 16];
-pub(super) type Color = [f32; 4]; // red, green, blue, alpha
+/// Red, green, blue, alpha. The guest may give fractions, but only their bytes
+/// ever count.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(super) struct Color(pub [u8; 4]);
+
+impl From<u32> for Color {
+    fn from(argb: u32) -> Self {
+        let [a, r, g, b] = argb.to_be_bytes();
+        Self([r, g, b, a])
+    }
+}
+
 const U8_TO_F32: [f32; 256] = {
     let mut lut = [0.0f32; 256];
     let mut i = 0;
@@ -21,7 +32,8 @@ const U8_TO_F32: [f32; 256] = {
     lut
 };
 
-pub(super) fn unpack(c: u32) -> Color {
+/// Red, green, blue, alpha.
+pub(super) fn unpack(c: u32) -> [f32; 4] {
     let [a, r, g, b] = c.to_be_bytes();
     [
         U8_TO_F32[r as usize],
@@ -30,23 +42,22 @@ pub(super) fn unpack(c: u32) -> Color {
         U8_TO_F32[a as usize],
     ]
 }
-fn saturate(bits: u32) -> u32 {
+fn saturate(bits: u32) -> u8 {
     let f = f32::from_bits(bits & 0xffff0000);
     if f.is_nan() {
         255
     } else {
-        (f.clamp(0., 1.) * 255.) as u32
+        (f.clamp(0., 1.) * 255.) as u8
     }
 }
 fn float_color(w: &[u32]) -> Color {
-    [w[1], w[2], w[3], w[0]].map(|f| U8_TO_F32[saturate(f) as usize])
+    Color([w[1], w[2], w[3], w[0]].map(saturate))
 }
 fn intensity(mut c: Color, level: u32) -> Color {
     // The two saturated bytes multiply with an eight-bit shift, not /255.
-    let k = saturate(level);
-    for x in &mut c[..3] {
-        let byte = (*x * 255.).round() as u32;
-        *x = U8_TO_F32[((byte * k) >> 8).min(255) as usize];
+    let k = u32::from(saturate(level));
+    for x in &mut c.0[..3] {
+        *x = ((u32::from(*x) * k) >> 8) as u8;
     }
     c
 }
@@ -445,8 +456,8 @@ impl Parser {
                 if pcw >> 29 == 5 {
                     m.isp ^= 1 << 27;
                     self.face[0] = Attr {
-                        color: unpack(w[4]),
-                        offset: unpack(w[5]),
+                        color: Color::from(w[4]),
+                        offset: Color::from(w[5]),
                         ..Attr::default()
                     };
                 } else if list & 1 == 0 && pcw & 48 == 32 {
@@ -516,8 +527,8 @@ impl Parser {
             }
             match (m.pcw >> 4) & 3 {
                 0 => {
-                    attr.color = unpack(w[6]);
-                    attr.offset = unpack(w[7]);
+                    attr.color = Color::from(w[6]);
+                    attr.offset = Color::from(w[7]);
                 }
                 1 => {
                     attr.color = float_color(&w[if tex { 8 } else { 4 }..]);
@@ -545,8 +556,8 @@ impl Parser {
             let index = if !tex { 4 + i } else { start + 2 };
             match (m.pcw >> 4) & 3 {
                 0 => {
-                    attr.color = unpack(w[index]);
-                    attr.offset = unpack(w[index + 1]);
+                    attr.color = Color::from(w[index]);
+                    attr.offset = Color::from(w[index + 1]);
                 }
                 1 => {
                     attr.color = float_color(&w[if tex { 8 } else { 4 }..]);
@@ -749,8 +760,8 @@ impl Pvr {
                     [f32::from_bits(read(k - 2)), f32::from_bits(read(k - 1))]
                 };
             }
-            v.attr[0].color = unpack(read(k));
-            v.attr[0].offset = unpack(read(k + 1));
+            v.attr[0].color = Color::from(read(k));
+            v.attr[0].offset = Color::from(read(k + 1));
             v
         });
         if pcw & 8 == 0 {

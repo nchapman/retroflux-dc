@@ -54,6 +54,8 @@ pub(super) struct Scene {
     /// Every page of VRAM that they can touch.
     pub pages: Pages,
     order: Vec<(f32, u32)>,
+    /// Which triangles of a pass each list has.
+    lists: [Vec<u32>; 5],
     /// Triangles belong to the first pass of the render.
     first_pass: bool,
     /// Volumes shadow this pass's opaque triangles after all of those.
@@ -73,6 +75,14 @@ pub(super) struct View {
     /// The painter can draw volumes, so that not every pixel must look for
     /// those that reach it.
     pub casts: bool,
+}
+
+/// What a pass is made of.
+struct Kinds {
+    /// Whether volumes can shadow anything opaque, and anything translucent.
+    shadowed: [bool; 2],
+    /// See `Scene::deferred`.
+    deferred: bool,
 }
 
 impl Scene {
@@ -114,45 +124,81 @@ impl Scene {
     }
 
     fn pass(&mut self, view: View, background: &[Triangle], pass: &Pass) {
-        self.deferred = view.casts && self.can_defer(view, background, pass);
-        let translucent = |t: &Triangle| t.m.list == 2;
-        let shadowed = |t: &Triangle| translucent(t) && t.m.pcw & SHADOW != 0;
-        // Who looks for the opaque list's volumes from its own pixels.
-        let bins = if self.deferred && !(pass.shared && pass.triangles.iter().any(shadowed)) {
-            [NO_BINS, self.bin_volumes(view, 3, &pass.triangles)]
-        } else {
-            [1, 3].map(|list| self.bin_volumes(view, list, &pass.triangles))
-        };
+        let mut lists = std::mem::take(&mut self.lists);
+        let kinds = self.sort(view, background, pass, &mut lists);
+        self.deferred = kinds.deferred;
+        // Who looks for a volume from its own pixels.
+        let looks = [
+            kinds.shadowed[0] && !kinds.deferred || kinds.shadowed[1] && pass.shared,
+            kinds.shadowed[1] && !pass.shared,
+        ];
+        let bins = [0, 1].map(|n| {
+            if looks[n] {
+                self.bin_volumes(view, &pass.triangles, &lists[[1, 3][n]])
+            } else {
+                NO_BINS
+            }
+        });
         for t in background {
             self.triangle(view, pass, bins, t);
         }
         for list in [0, 4] {
-            for t in pass.triangles.iter().filter(|t| t.m.list == list) {
-                self.triangle(view, pass, bins, t);
+            for &i in &lists[list] {
+                self.triangle(view, pass, bins, &pass.triangles[i as usize]);
             }
         }
         if self.deferred {
-            self.cast_volumes(view, &pass.triangles);
+            self.cast_volumes(view, &pass.triangles, &lists[1]);
         }
-        if !pass.autosort {
-            for t in pass.triangles.iter().filter(|t| translucent(t)) {
-                self.triangle(view, pass, bins, t);
+        if pass.autosort {
+            let mut order = std::mem::take(&mut self.order);
+            order.clear();
+            order.extend(lists[2].iter().map(|&i| {
+                let v = &pass.triangles[i as usize].v;
+                (v.iter().map(|v| v.z).fold(f32::INFINITY, f32::min), i)
+            }));
+            order.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for &(_, i) in &order {
+                self.triangle(view, pass, bins, &pass.triangles[i as usize]);
             }
-            return;
+            self.order = order;
+        } else {
+            for &i in &lists[2] {
+                self.triangle(view, pass, bins, &pass.triangles[i as usize]);
+            }
         }
-        let mut order = std::mem::take(&mut self.order);
-        order.clear();
-        order.extend(
-            (0u32..)
-                .zip(&pass.triangles)
-                .filter(|(_, t)| translucent(t))
-                .map(|(i, t)| (t.v.iter().map(|v| v.z).fold(f32::INFINITY, f32::min), i)),
-        );
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for &(_, i) in &order {
-            self.triangle(view, pass, bins, &pass.triangles[i as usize]);
+        self.lists = lists;
+    }
+
+    /// Find what is in each list, all at once: a pass can be larger than the
+    /// CPU's caches.
+    fn sort(
+        &self,
+        view: View,
+        background: &[Triangle],
+        pass: &Pass,
+        lists: &mut [Vec<u32>; 5],
+    ) -> Kinds {
+        for list in lists.iter_mut() {
+            list.clear();
         }
-        self.order = order;
+        let mut shadowed = [false; 2];
+        let mut simple = view.casts;
+        for t in background {
+            shadowed[0] |= t.m.pcw & SHADOW != 0;
+            simple &= self.can_defer(view, pass, &t.m);
+        }
+        for (i, t) in (0..).zip(&pass.triangles) {
+            lists[t.m.list as usize].push(i);
+            if t.m.list & 1 == 0 {
+                shadowed[usize::from(t.m.list == 2)] |= t.m.pcw & SHADOW != 0;
+            }
+            simple = simple && self.can_defer(view, pass, &t.m);
+        }
+        Kinds {
+            shadowed,
+            deferred: simple && shadowed[0] && !lists[1].is_empty(),
+        }
     }
 
     fn triangle(&mut self, view: View, pass: &Pass, bins: [u32; 2], t: &Triangle) {
@@ -248,38 +294,30 @@ impl Scene {
     }
 
     /// Whether darkening the finished opaque part of a pass comes to the same
-    /// as having each pixel look for its shadow: the picture then shows what
-    /// the depth is of, and nothing that was mixed from several triangles.
-    fn can_defer(&self, view: View, background: &[Triangle], pass: &Pass) -> bool {
-        let mut volumes = false;
-        for t in background.iter().chain(&pass.triangles) {
-            let m = &t.m;
-            match m.list {
-                0 | 4 => {
-                    let (depth, write) = depth_state(m, pass.autosort);
-                    let blend = self.blend(m, Side::Both);
-                    // Alpha is one wherever an alpha test succeeds.
-                    let replaces = blend == REPLACE || m.list == 4 && blend == MIX;
-                    let shadowed = m.pcw & SHADOW != 0;
-                    let simple = write && m.pcw & TWO_VOLUME == 0;
-                    if depth != 0 && !(replaces && (simple || !shadowed)) {
-                        return false;
-                    }
-                }
-                1 if clips(m, view.size) => return false,
-                1 => volumes = true,
-                _ => {}
+    /// as having each pixel look for its shadow, as far as this goes: the
+    /// picture then shows what the depth is of, and nothing that was mixed from
+    /// several triangles.
+    fn can_defer(&self, view: View, pass: &Pass, m: &Material) -> bool {
+        match m.list {
+            0 | 4 => {
+                let (depth, write) = depth_state(m, pass.autosort);
+                let blend = self.blend(m, Side::Both);
+                // Alpha is one wherever an alpha test succeeds.
+                let replaces = blend == REPLACE || m.list == 4 && blend == MIX;
+                let simple = write && m.pcw & TWO_VOLUME == 0;
+                depth == 0 || replaces && (simple || m.pcw & SHADOW == 0)
             }
+            1 => !clips(m, view.size),
+            _ => true,
         }
-        volumes
     }
 
     /// Have the volumes of the opaque list shadow what has been drawn.
-    fn cast_volumes(&mut self, view: View, triangles: &[Triangle]) {
+    fn cast_volumes(&mut self, view: View, triangles: &[Triangle], list: &[u32]) {
         // Where the open volume starts, and its steps.
         let mut start = self.vertices.len() as u32;
         let mut open = self.steps.len();
-        let mut faces = triangles.iter().filter(|t| t.m.list == 1).peekable();
+        let mut faces = list.iter().map(|&i| &triangles[i as usize]).peekable();
         while let Some(t) = faces.next() {
             if drawn(&t.m, &t.v, 0.) {
                 if self.vertices.len() + 6 > MAX_VERTICES {
@@ -325,8 +363,8 @@ impl Scene {
 
     /// List the volume triangles over each tile, in submission order with the
     /// end of each group marked. Returns where the per-tile offsets start.
-    fn bin_volumes(&mut self, view: View, list: u32, triangles: &[Triangle]) -> u32 {
-        if !triangles.iter().any(|t| t.m.list == list) {
+    fn bin_volumes(&mut self, view: View, triangles: &[Triangle], list: &[u32]) -> u32 {
+        if list.is_empty() {
             return NO_BINS;
         }
         let [across, down] = view.size.map(|n| n / 32);
@@ -334,7 +372,7 @@ impl Scene {
         // Tiles the open group reaches. Others would only combine nothing.
         let mut open = vec![false; tiles.len()];
         let mut listed = self.bins.len() + tiles.len();
-        let mut faces = triangles.iter().filter(|t| t.m.list == list).peekable();
+        let mut faces = list.iter().map(|&i| &triangles[i as usize]).peekable();
         while let Some(t) = faces.next() {
             // Small faces still count: without one, its volume is open.
             if drawn(&t.m, &t.v, 0.)
@@ -434,7 +472,7 @@ fn drawn(m: &Material, v: &[Vertex; 3], cull: f32) -> bool {
 
 fn point(v: &Vertex, shade: &Vertex, material: u32) -> Point {
     let [first, second] = &v.attr;
-    let color = |c: Color| u32::from_le_bytes(c.map(|n| (n * 255. + 0.5) as u8));
+    let color = |c: Color| u32::from_le_bytes(c.0);
     [
         v.x.to_bits(),
         v.y.to_bits(),
