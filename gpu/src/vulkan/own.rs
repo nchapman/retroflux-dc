@@ -9,8 +9,11 @@ use std::{ffi::CStr, sync::LazyLock};
 
 /// Stays loaded, because some drivers do not survive being unloaded.
 static ENTRY: LazyLock<std::result::Result<Entry, String>> = LazyLock::new(|| {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(unused_mut, reason = "only macOS tries other names")
+    )]
     // SAFETY: this is the platform's Vulkan library, and is never unloaded.
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut entry = unsafe { Entry::load() };
     // On macOS that is optional, and Homebrew keeps it out of the usual paths.
     // MoltenVK alone will do: it has the same entry points.

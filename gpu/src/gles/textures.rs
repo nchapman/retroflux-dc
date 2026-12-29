@@ -790,7 +790,7 @@ mod tests {
             .flat_map(|(format, layout)| [[6, 6], [6, 4], [4, 6]].map(|s| (format, layout, s)))
         {
             let tsp = u << 3 | v;
-            let tcw = format << 27 | layout | base as u32 / 8;
+            let tcw = (format << 27) | layout | (base as u32 / 8);
             let texture = Texture::new(tsp, tcw, stride as usize);
             let mut old = Textures::default();
             let mut new = Textures::default();
