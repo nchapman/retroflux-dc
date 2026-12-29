@@ -137,13 +137,13 @@ Use Retroflux Lab first. With authorized local inputs and a **new** output direc
 ```sh
 mise run lab -- suite list
 mise run profile -- "$TAXI_CHD" "$TAXI_RFR" "$FULL_OUT"
-mise run profile -- --window "$TAXI_CHD" target/speed/taxi-val.bin "$TAXI_OUT"
-mise run profile -- --window "$SONIC_CHD" target/speed/sonic-val.bin "$SONIC_OUT"
+mise run profile -- --window "$TAXI_CHD" .retroflux/windows/taxi-val.bin "$TAXI_OUT"
+mise run profile -- --window "$SONIC_CHD" .retroflux/windows/sonic-val.bin "$SONIC_OUT"
 ```
 
 `tools/profile-replay.sh` times the normal release build, then collects counters in a separate `--features profile` build that **bypasses the threaded interpreter**. Use temporary non-profile instrumentation or main-thread-only samples for production dispatch questions. Do not mistake worker CPU samples for wall-clock stalls.
 
-- Local held-out windows under `target/speed/`: `route-95.bin`, `route-2501.bin`, `taxi-val.bin`, `sonic-val.bin`. The first three use Taxi. Compare `cases[0].digest` between two builds on one machine, and build `--example profile_replay` anew each time, since building the workspace alone leaves the old program in place; the older `*-pivot1.json` digests include software-drawn pictures. Train PGO on `taxi.bin` and `sonic.bin` plus the `dynamite-cop`, `soulcalibur`, `virtua-tennis` and `mars-matrix` windows, never on a held-out window, using the Rust toolchain's `llvm-profdata`, not an older system LLVM. Local helpers `target/paired/train.sh` and `target/paired-perf.sh` are scratch scripts; inspect before reuse and use fresh output names to avoid overwrites.
+- Local held-out windows under `.retroflux/windows/`: `route-95.bin`, `route-2501.bin`, `taxi-val.bin`, `sonic-val.bin`. The first three use Taxi. Compare `cases[0].digest` between two builds on one machine, and build `--example profile_replay` anew each time, since building the workspace alone leaves the old program in place. Train PGO on `taxi.bin` and `sonic.bin` plus the `dynamite-cop`, `soulcalibur`, `virtua-tennis` and `mars-matrix` windows, never on a held-out window, using the Rust toolchain's `llvm-profdata`, not an older system LLVM. `mise run build:pgo` does the training.
 - Full replay expected Rust digest on an Apple M4 Max, with `DC_CPU=interpreter`: `667465d6cbd6f529cfa58e3651c6aae15db9f57ea02bd814c15a0bfc33ff7b46`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `acd430a8…4c6b` when cache emulation was removed, `47758a70…0d37` when table fog and other drawing errors were fixed, and `602a8d24…79d4` before the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
 - Checked on ten discs at `de15c67`: `mise run follow` finds no difference between generated code and the interpreter, and `export_parity` finds none between the SDK and the export in video, audio, RAM, reset, states and battery saves.
 - Before landing code: run `mise run check`, full workspace tests, `mise run build:export`, `mise run test:parity`, benchmarks and review. Use separate Cargo target directories for worktrees.
