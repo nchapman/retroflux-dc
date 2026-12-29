@@ -103,6 +103,8 @@ struct Worker {
 #[derive(Clone, Default)]
 pub(super) struct Helper {
     worker: Option<Arc<Worker>>,
+    /// The host gave us none, so do not ask for every burst.
+    refused: bool,
     /// It may still have work of this machine's.
     busy: bool,
 }
@@ -122,8 +124,9 @@ impl Helper {
 
     /// The thread, unless the host gives us none.
     fn worker(&mut self) -> Option<Arc<Worker>> {
-        if self.worker.is_none() {
+        if self.worker.is_none() && !self.refused {
             self.worker = Worker::shared().ok();
+            self.refused = self.worker.is_none();
         }
         self.worker.clone()
     }
@@ -197,11 +200,15 @@ struct Claim {
     worker: Arc<Worker>,
     id: u64,
     chunks: usize,
+    /// The thread has nothing left of it.
+    taken: bool,
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.worker.send(Message::Forget(self.id));
+        if !self.taken {
+            self.worker.send(Message::Forget(self.id));
+        }
     }
 }
 
@@ -224,9 +231,10 @@ impl Ahead {
 
     /// What was made of the first so many chunks.
     pub fn take(&mut self) -> Option<(usize, Box<(Parser, Pass)>)> {
-        let claim = self.0.take()?;
+        let mut claim = self.0.take()?;
         let (to, made) = channel();
         claim.worker.send(Message::Take(claim.id, to));
+        claim.taken = true;
         // If the thread has failed, so will whoever parses it all again.
         Some((claim.chunks, made.recv().ok()?))
     }
@@ -257,6 +265,7 @@ impl Pass {
                 worker,
                 id,
                 chunks: 0,
+                taken: false,
             });
         }
         if let Some(claim) = &mut self.ahead.0 {
