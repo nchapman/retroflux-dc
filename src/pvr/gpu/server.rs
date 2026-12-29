@@ -346,9 +346,15 @@ impl Gpu {
         self.ask(|drawer| drawer.painter.as_ref().is_none_or(|p| p.is_idle()))
     }
 
-    /// What the device is driven with.
+    /// What the device is driven with. Another test may just have lost it.
     pub fn api(&self) -> Api {
-        self.ask(|drawer| drawer.painter.as_ref().unwrap().api())
+        let answer = self.start(|seat| {
+            if let Seat::Own(home) = seat {
+                home.open().unwrap();
+            }
+            seat.drawer().unwrap().0.painter.as_ref().unwrap().api()
+        });
+        answer.recv().unwrap().unwrap()
     }
 
     /// Whether the last render decoded a texture in advance.

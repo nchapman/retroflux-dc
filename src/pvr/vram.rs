@@ -656,6 +656,29 @@ mod tests {
         assert!(vram[..] == plain[..]);
     }
 
+    /// Many games have their textures begin right behind the last picture.
+    #[test]
+    fn what_begins_where_a_picture_ends_does_not_need_it() {
+        for bank in [0, 0x40_0000] {
+            let mut vram = Vram::default();
+            let mut mirror = Mirror::default();
+            // Two pages of the narrow bus, so four of the wide one.
+            vram.hold(picture(bank + 2 * PAGE, 128, 32, 64, 1));
+            mirror.update(&mut vram);
+            for (page, needs) in [(3, false), (4, true), (7, true), (8, false)] {
+                let mut mirror = Mirror {
+                    held: mirror.held.clone(),
+                    bytes: mirror.bytes.clone(),
+                    ..Mirror::default()
+                };
+                let mut read = Pages::default();
+                read.cover(page * PAGE, PAGE);
+                mirror.place(&read);
+                assert_eq!(mirror.held[0].1, needs, "{bank:x} {page}");
+            }
+        }
+    }
+
     #[test]
     fn a_picture_that_the_next_one_covers_never_goes_to_memory() {
         let mut vram = Vram::default();

@@ -875,7 +875,6 @@ fn packed_rgb565_reaches_blending_before_byte_conversion() {
 /// Whether the GPU filters textures in its own way, with weights of few bits.
 /// Otherwise the shader does it, exactly as the reference recordings have it.
 fn filters_itself(p: &mut Pvr) -> bool {
-    p.draw_now(&mut Vram::default(), &[ta::Pass::default()]);
     p.gpu().api() == retroflux_dc_gpu::Api::Gles
 }
 

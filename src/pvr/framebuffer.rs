@@ -244,8 +244,7 @@ impl PackedCommit {
     /// Start and length of the range of the wide bus that it is in. That may
     /// go past the end of memory, and then wraps.
     pub(super) fn extent(&self) -> (usize, usize) {
-        // Consecutive longwords of one bank are eight bytes apart.
-        ((self.start & 0x3f_fffc) * 2, self.len * 2 + 8)
+        on_wide_bus(self.start, self.len)
     }
 
     pub(super) fn apply(&self, vram: &mut [u8]) {
@@ -276,6 +275,13 @@ impl PackedCommit {
             }
         }
     }
+}
+
+/// The range of the wide bus that a range of the narrow bus is in. Consecutive
+/// longwords of one bank are eight bytes apart, with the other bank's between.
+fn on_wide_bus(start: usize, len: usize) -> (usize, usize) {
+    let longwords = (start % 4 + len).div_ceil(4);
+    ((start & 0x3f_fffc) * 2, longwords * 8)
 }
 
 const BAYER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -465,8 +471,7 @@ impl Surface {
         if self.base & 0x100_0000 != 0 {
             return (start & 0x7f_ffff, len);
         }
-        // Consecutive longwords of one bank are eight bytes apart.
-        ((start & 0x3f_fffc) * 2, len * 2 + 8)
+        on_wide_bus(start, len)
     }
     // The display scaler runs after tiling and before clipped writeback.
     // Render-to-texture bypasses it. Keep rows padded to the TA grid so
