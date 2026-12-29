@@ -14,7 +14,8 @@ const UNIFORM: u32 = glow::UNIFORM_BUFFER;
 /// not.
 #[derive(Default)]
 pub struct Screen {
-    program: Option<glow::Program>,
+    /// For frames of the picture's size, and of any other.
+    programs: [Option<glow::Program>; 2],
     /// A vertex array without attributes.
     inputs: Option<glow::VertexArray>,
     sizes: Option<glow::Buffer>,
@@ -38,7 +39,10 @@ impl Screen {
         take_over(gl)?;
         let shader = shader(include_str!("present.wgsl"));
         let places = &[((0, 0), 0), ((0, 1), 0)];
-        self.program = Some(shaders::program(gl, &shader, &[], places)?.0);
+        for (program, stretched) in self.programs.iter_mut().zip([0, 1]) {
+            let constants = [("STRETCHED", stretched)];
+            *program = Some(shaders::program(gl, &shader, &constants, places)?.0);
+        }
         // SAFETY: the context is current, and each object is recorded for
         // `destroy`.
         unsafe {
@@ -101,7 +105,7 @@ impl Screen {
                 glow::COLOR
             };
             gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[color]);
-            gl.use_program(self.program);
+            gl.use_program(self.programs[usize::from(source != shown)]);
             gl.bind_vertex_array(self.inputs);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
@@ -117,7 +121,7 @@ impl Screen {
         let gl = context.gl();
         // SAFETY: the context is current, and these are its own.
         unsafe {
-            if let Some(program) = self.program {
+            for program in self.programs.into_iter().flatten() {
                 gl.delete_program(program);
             }
             if let Some(inputs) = self.inputs {
