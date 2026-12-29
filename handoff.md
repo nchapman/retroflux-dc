@@ -63,12 +63,37 @@ Dynamite Cop is left out: its saved state was taken while the game was paused, s
 
 Open, in order:
 
-1. Power Stone loses to Flycast. The GPU limits it, and textures are not the cause.
+1. Power Stone loses to Flycast. The GPU limits it, and the cause is the secondary accumulation buffer: see the GPU review below.
 2. Retroflux is slower than RetroArch with this core. Sound is off in RetroArch, which may be part of it.
 3. Gunbird 2 is slightly behind Flycast in Retroflux, with sound underruns.
 4. What limits Virtua Tennis is not known.
 
 At `de15c67`, still pictures of ten games in play, drawn on the board with OpenGL ES, match those drawn with Vulkan on a Mac except for thin lines at edges.
+
+### GPU review
+
+Four reviews of the GPU pipeline at `95dfcc2` (Vulkan, OpenGL ES on Mali, PowerVR accuracy, threads and unsafe code) found nothing that had to be fixed before landing. They read the code. Only what is marked measured was run, on the board, over 270 frames of play from a saved state in a small test host, so do not compare those times with the table above.
+
+Power Stone, measured: each frame switches framebuffers 8 times and copies the whole secondary buffer 4 times (`Painter::enter` and `copy_secondary` in `gpu/src/gles/painter.rs`). Ignoring the buffer selection, which draws a wrong picture, took the mean from 24.2 to 14.3 ms, so 10 ms is the most there is to gain. Try one framebuffer with both colors attached, and choose with color masks per attachment. The copies are still needed then.
+
+Small fixes, not made yet:
+
+1. `create_pass` in `gpu/src/vulkan/painter.rs`: the external dependency's source access leaves out reads, so a pass that loads and writes what the last one read is not fully covered. Add `reads`. `test:vulkan` fails only on errors, so look for a write-after-read warning in its log.
+2. `Console` in `src/frontend.rs` drops `dc` before `lender`. If a panic in `end_field` left `awake` set, `Queue::drop` would wait for a thread that no longer serves. No way to get there is known. Declare `lender` first.
+3. `begin_field` in `src/pvr/overlap.rs` keeps the GPU awake after a wait, but `nudge` does nothing with OpenGL ES. The serving thread still wakes about every millisecond. Cost not measured.
+4. `Fence::wait` in `gpu/src/gles/rows.rs` ignores a timeout of 5 s, so whatever is in memory is taken for the picture. Mark it lost instead.
+
+To try for speed, none measured:
+
+- OpenGL ES: show a picture from its texture when it was drawn in the same frame, not from the rows copied to a buffer.
+- OpenGL ES: index triangles. Strips are sent as three whole vertices per triangle.
+- OpenGL ES: Flycast filters with `LINEAR_MIPMAP_NEAREST`; this uses trilinear with anisotropy 2.
+- OpenGL ES: shadows on translucent polygons are looked up per pixel. In play, Crazy Taxi 2 has about 80 such draws a frame.
+- Vulkan: keep a pipeline cache per device. Pipelines are made at first use, in the middle of a frame, and again for every new painter.
+
+Differences from Flycast, left alone unless a game shows them: modifier volumes with cull mode 2 or 3 cull the opposite faces (`drawn` in `src/pvr/gpu/scene.rs`), and a sprite header in a modifier volume list becomes a volume here, where Flycast drops it (`src/pvr/ta.rs`).
+
+Ruled out, measured: Power Stone's shadows, as that scene has none, and the scaling of finished pictures. Of nine games only Soulcalibur scales, and leaving it out changed neither time nor picture. Dynamite Cop was paused, so it is not covered.
 
 ### Caches are not emulated
 
