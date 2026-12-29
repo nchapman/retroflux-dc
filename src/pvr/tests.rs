@@ -1340,6 +1340,55 @@ fn sized(tiles: [u32; 2]) -> Pvr {
     p
 }
 
+/// Painters may draw what has the same texture together, but nobody can tell.
+#[test]
+fn what_is_drawn_last_stays_on_top_however_textures_alternate() {
+    let mut vram = Vram::default();
+    for (n, color) in [0xf800u16, 0x07e0, 0x001f, 0xffff].iter().enumerate() {
+        for texel in vram.written(n * 0x100, 0x80)[n * 0x100..][..0x80]
+            .as_chunks_mut::<2>()
+            .0
+        {
+            *texel = color.to_le_bytes();
+        }
+    }
+    let mut p = sized([2, 2]);
+    let mut colors = std::collections::BTreeSet::new();
+    for case in 0..20u32 {
+        let triangles: Vec<_> = (0..80u32)
+            .map(|n| {
+                let noise = (case * 80 + n + 1).wrapping_mul(0x9e37_79b9);
+                let mut t =
+                    textured_corner(0, (1 << 27) | ((noise >> 30) * 0x20), [0.; 2], [0.; 2]);
+                let side = (2 + case) as f32;
+                let [x, y] = [noise >> 8 & 63, noise >> 16 & 63].map(|at| at as f32);
+                for (v, (right, down)) in t.v.iter_mut().zip([(0., 0.), (side, 0.), (0., side)]) {
+                    (v.x, v.y) = (x + right, y + down);
+                }
+                t
+            })
+            .collect();
+        // Nothing can move from one pass to another.
+        let apart: Vec<_> = triangles
+            .iter()
+            .map(|t| {
+                let mut pass = ta::Pass::default();
+                pass.triangles.push(t.clone());
+                pass
+            })
+            .collect();
+        let mut together = ta::Pass::default();
+        together.triangles = triangles.into();
+        let expected = p.draw_now(&mut vram, &apart).pixels.to_vec();
+        assert!(
+            p.draw_now(&mut vram, &[together]).pixels[..] == expected,
+            "{case}"
+        );
+        colors.extend(expected);
+    }
+    assert!(colors.len() >= 4);
+}
+
 #[test]
 fn each_triangle_reads_what_the_last_one_left_in_the_secondary_buffer() {
     let doubled = ONE_ONE | FROM_SECONDARY | TO_SECONDARY;

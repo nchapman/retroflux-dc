@@ -1,4 +1,5 @@
 //! Drawing with OpenGL ES 3.1.
+mod order;
 mod own;
 mod painter;
 mod present;

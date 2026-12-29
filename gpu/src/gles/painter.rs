@@ -1,6 +1,7 @@
 //! Draws one scene at a time and leaves it where the CPU can read it.
 use super::{
     check,
+    order::{Order, Rect},
     own::function,
     rows::{Fence, Pool, Rows, Slot},
     shaders,
@@ -9,7 +10,7 @@ use super::{
     textures::{Palette, Textures},
 };
 use crate::{
-    Cast, Frame, Pixels, RAM, Result, State, Step, Texture, VERTEX,
+    Cast, Frame, Pixels, RAM, Result, Run, State, Step, Texture, VERTEX,
     shaders::{ROWS, TEXTURED as TEXTURED_DRAW},
 };
 use retroflux_graphics::{
@@ -21,6 +22,7 @@ use retroflux_graphics::{
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
+    iter,
     ops::Range,
     sync::Arc,
 };
@@ -210,6 +212,7 @@ struct Sampling {
 }
 
 /// Vertices that can be drawn at once.
+#[derive(Clone)]
 struct Draw {
     state: State,
     look: Look,
@@ -217,6 +220,90 @@ struct Draw {
     /// `Here`.
     here: [u32; 3],
     range: Range<u32>,
+    place: Rect,
+}
+
+impl Draw {
+    /// Whether only the vertices differ.
+    fn is_like(&self, other: &Self) -> bool {
+        self.textures == other.textures
+            && self.look == other.look
+            && self.state == other.state
+            && self.here == other.here
+    }
+}
+
+/// Vertices to put elsewhere, so that fewer draws do.
+#[derive(Default)]
+struct Moves {
+    /// Where all of them are now, in the order they should have. Empty if they
+    /// can stay.
+    from: Vec<Range<u32>>,
+    /// Those before this one are in `from`, if it has any.
+    done: u32,
+    places: Vec<Rect>,
+    order: Order,
+}
+
+impl Moves {
+    /// Join the draws that can be.
+    fn join(&mut self, actions: Vec<Action>, vertices: u32) -> Vec<Action> {
+        self.from.clear();
+        self.done = 0;
+        let mut out = Vec::with_capacity(actions.len());
+        let mut run: Vec<Draw> = Vec::new();
+        for action in actions {
+            match action {
+                Action::Draw(draw) if !draw.state.uses_secondary() => {
+                    if run
+                        .last()
+                        .is_some_and(|last| last.range.end != draw.range.start)
+                    {
+                        self.join_run(&mut run, &mut out);
+                    }
+                    run.push(draw);
+                }
+                other => {
+                    self.join_run(&mut run, &mut out);
+                    out.push(other);
+                }
+            }
+        }
+        self.join_run(&mut run, &mut out);
+        if !self.from.is_empty() {
+            self.from.push(self.done..vertices);
+        }
+        out
+    }
+
+    /// Join these, whose vertices come one after the other.
+    fn join_run(&mut self, run: &mut Vec<Draw>, out: &mut Vec<Action>) {
+        self.places.clear();
+        self.places.extend(run.iter().map(|draw| draw.place));
+        self.order
+            .arrange(&self.places, |a, b| run[a].is_like(&run[b]));
+        if self.order.groups().len() == run.len() {
+            out.extend(run.drain(..).map(Action::Draw));
+            return;
+        }
+        let mut at = run[0].range.start;
+        self.from.push(self.done..at);
+        for mut group in self.order.groups() {
+            let start = at;
+            let first = group.next().expect("not empty");
+            for draw in iter::once(first).chain(group) {
+                let range = run[draw].range.clone();
+                at += range.end - range.start;
+                self.from.push(range);
+            }
+            out.push(Action::Draw(Draw {
+                range: start..at,
+                ..run[first].clone()
+            }));
+        }
+        self.done = at;
+        run.clear();
+    }
 }
 
 enum Action {
@@ -249,6 +336,7 @@ pub(crate) struct Painter {
     programs: HashMap<Look, (glow::Program, Vec<Option<glow::UniformLocation>>)>,
     samplers: HashMap<Sampling, glow::Sampler>,
     textures: Textures,
+    moves: Moves,
     inputs: Option<glow::VertexArray>,
     vertices: Option<glow::Buffer>,
     uniforms: [Option<glow::Buffer>; 2],
@@ -284,6 +372,7 @@ impl Painter {
             programs: HashMap::new(),
             samplers: HashMap::new(),
             textures: Textures::default(),
+            moves: Moves::default(),
             inputs: None,
             vertices: None,
             uniforms: [None; 2],
@@ -386,7 +475,10 @@ impl Painter {
         unsafe { gl.active_texture(glow::TEXTURE0) };
         self.textures.begin(gl, palette);
         let actions = self.plan(gl, frame, word(frame, STRIDE))?;
-        self.upload(gl, frame);
+        let actions = self
+            .moves
+            .join(actions, (frame.vertices.len() / VERTEX) as u32);
+        self.upload(gl, frame)?;
         self.record(gl, frame, &actions);
         self.leave(gl, slot.as_ref());
         if let (Some(pool), Some(slot)) = (&mut self.pool, slot) {
@@ -597,25 +689,21 @@ impl Painter {
             let mut start = range.start;
             while start < range.end {
                 let which = vertices[start as usize][VERTEX / 4 - 1] as usize;
-                let next = frame.starts.get(which + 1);
-                let end = next.map_or(range.end, |&next| next.min(range.end));
+                let next = frame.runs.get(which + 1);
+                let end = next.map_or(range.end, |next| next.start.min(range.end));
                 assert!(start < end, "the materials are out of order");
-                let next = self.choose(gl, *state, &materials[which], stride)?;
+                let run = (&frame.runs[which], start..end);
+                let next = self.choose(gl, *state, &materials[which], stride, run)?;
                 match actions.last_mut() {
                     Some(Action::Draw(last))
                         if last.range.end == start
-                            && last.state == *state
                             && !state.feeds_itself()
-                            && last.look == next.look
-                            && last.textures == next.textures
-                            && last.here == next.here =>
+                            && last.is_like(&next) =>
                     {
                         last.range.end = end;
+                        last.place.cover(next.place);
                     }
-                    _ => actions.push(Action::Draw(Draw {
-                        range: start..end,
-                        ..next
-                    })),
+                    _ => actions.push(Action::Draw(next)),
                 }
                 start = end;
             }
@@ -638,6 +726,7 @@ impl Painter {
         state: State,
         material: &Material,
         stride: u32,
+        (run, range): (&Run, Range<u32>),
     ) -> Result<Draw> {
         let look = Look::new(state, material);
         self.have(gl, look)?;
@@ -668,7 +757,8 @@ impl Painter {
                     0
                 },
             ],
-            range: 0..0,
+            range,
+            place: Rect::around(run.bounds),
         })
     }
 
@@ -716,7 +806,7 @@ impl Painter {
         Ok(sampler)
     }
 
-    fn upload(&self, gl: &glow::Context, frame: &Frame<'_>) {
+    fn upload(&self, gl: &glow::Context, frame: &Frame<'_>) -> Result<()> {
         // SAFETY: the context is current. Nothing is empty, which some drivers
         // would not bind.
         unsafe {
@@ -725,7 +815,11 @@ impl Painter {
                 let bytes = if bytes.is_empty() { &[0; 64] } else { bytes };
                 gl.buffer_data_u8_slice(target, bytes, glow::STREAM_DRAW);
             };
-            fill(glow::ARRAY_BUFFER, self.vertices, frame.vertices);
+            if self.moves.from.is_empty() {
+                fill(glow::ARRAY_BUFFER, self.vertices, frame.vertices);
+            } else {
+                self.upload_moved(gl, frame.vertices)?;
+            }
             for (block, bytes) in [(GLOBALS, frame.globals), (FOG, &frame.tables[..FOG_BYTES])] {
                 fill(UNIFORM, self.uniforms[block as usize], bytes);
                 gl.bind_buffer_base(UNIFORM, block, self.uniforms[block as usize]);
@@ -735,6 +829,35 @@ impl Painter {
                 gl.bind_buffer_base(STORAGE, block, self.storage[block as usize]);
             }
         }
+        Ok(())
+    }
+
+    /// Upload the vertices in the order that `moves` has.
+    fn upload_moved(&self, gl: &glow::Context, vertices: &[u8]) -> Result<()> {
+        const TARGET: u32 = glow::ARRAY_BUFFER;
+        let len = i32::try_from(vertices.len())?;
+        // SAFETY: the context is current. The buffer is new and as long as what
+        // goes there, which each range that is copied stays within, and is not
+        // used before it is unmapped.
+        unsafe {
+            gl.bind_buffer(TARGET, self.vertices);
+            gl.buffer_data_size(TARGET, len, glow::STREAM_DRAW);
+            let access = glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_BUFFER_BIT;
+            let to = gl.map_buffer_range(TARGET, 0, len, access);
+            if to.is_null() {
+                check(gl)?;
+                return Err("the GPU's memory cannot be written".into());
+            }
+            let mut left = std::slice::from_raw_parts_mut(to, vertices.len());
+            for range in &self.moves.from {
+                let from = &vertices[range.start as usize * VERTEX..range.end as usize * VERTEX];
+                let (here, after) = left.split_at_mut(from.len());
+                here.copy_from_slice(from);
+                left = after;
+            }
+            gl.unmap_buffer(TARGET);
+        }
+        Ok(())
     }
 
     /// Do every step.
@@ -1057,7 +1180,7 @@ mod tests {
             tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),
             vertices: nothing,
             materials: nothing,
-            starts: &[],
+            runs: &[],
             volumes: nothing,
             bins: nothing,
             items: &[],

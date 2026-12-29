@@ -75,11 +75,26 @@ impl State {
     pub fn reads_secondary(self) -> bool {
         self.blend & 2 != 0
     }
+    /// Whether it has to do with the secondary buffer.
+    #[must_use]
+    pub fn uses_secondary(self) -> bool {
+        self.blend & 3 != 0
+    }
     /// Each triangle must see what the one before it wrote.
     #[must_use]
     pub fn feeds_itself(self) -> bool {
         self.writes_secondary() && self.reads_secondary()
     }
+}
+
+/// Where the triangles of a material are, all of which come in one go but for
+/// what other kinds of [`Step`] have in between.
+#[derive(Clone, Copy, Debug)]
+pub struct Run {
+    /// The first vertex.
+    pub start: u32,
+    /// The lowest x and y of any vertex, then the highest. All are finite.
+    pub bounds: [f32; 4],
 }
 
 /// What to do next, in order.
@@ -124,9 +139,8 @@ pub struct Frame<'a> {
     pub vertices: &'a [u8],
     /// `Material` each.
     pub materials: &'a [u8],
-    /// The first vertex of each material. Those of a material come in one go,
-    /// but for any that a [`Step`] has to itself.
-    pub starts: &'a [u32],
+    /// Where the triangles of each material are.
+    pub runs: &'a [Run],
     /// `Volume` each.
     pub volumes: &'a [u8],
     /// Which volumes reach which tile.
@@ -174,7 +188,7 @@ impl Frame<'_> {
     /// Whether anything draws to the secondary buffer, or reads it.
     fn uses_secondary(&self) -> bool {
         self.steps.iter().any(|step| match step {
-            Step::Draw(state, _) => state.writes_secondary() || state.reads_secondary(),
+            Step::Draw(state, _) => state.uses_secondary(),
             _ => false,
         })
     }

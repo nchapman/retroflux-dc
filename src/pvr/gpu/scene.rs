@@ -4,7 +4,7 @@ use super::super::{
     vram::Pages,
 };
 use super::textures::{ABSENT, Texture};
-use retroflux_dc_gpu::{Cast, State, Step};
+use retroflux_dc_gpu::{Cast, Run, State, Step};
 
 /// Far beyond any game, these keep every buffer within the sizes that all GPUs
 /// allow and the work per pixel finite, whatever the guest submits.
@@ -44,8 +44,8 @@ type Point = [u32; 12];
 pub(super) struct Scene {
     pub vertices: Vec<Point>,
     pub materials: Vec<Shading>,
-    /// The first vertex of each.
-    pub starts: Vec<u32>,
+    /// Where the triangles of each are.
+    pub runs: Vec<Run>,
     /// The header whose triangles go on in the last step, with the last
     /// material.
     open: Option<Material>,
@@ -92,7 +92,7 @@ impl Scene {
     pub fn build(&mut self, view: View, background: &[Triangle], passes: &[Pass]) {
         self.vertices.clear();
         self.materials.clear();
-        self.starts.clear();
+        self.runs.clear();
         self.volumes.clear();
         self.bins.clear();
         self.steps.clear();
@@ -258,7 +258,10 @@ impl Scene {
         ];
         if self.materials.last() != Some(&shading) {
             self.materials.push(shading);
-            self.starts.push(self.vertices.len() as u32);
+            self.runs.push(Run {
+                start: self.vertices.len() as u32,
+                bounds: [t.v[0].x, t.v[0].y, t.v[0].x, t.v[0].y],
+            });
             if m.pcw & TEXTURED != 0 {
                 for side in 0..1 + usize::from(state.two_volume) {
                     let texture = Texture::new(m.tsp[side], m.tcw[side], view.stride);
@@ -286,6 +289,13 @@ impl Scene {
     /// Add the vertices of a triangle that has the last material.
     #[inline]
     fn add(&mut self, t: &Triangle) {
+        if let Some(Run { bounds, .. }) = self.runs.last_mut() {
+            let [left, top, right, bottom] = bounds;
+            for v in &t.v {
+                (*left, *top) = (left.min(v.x), top.min(v.y));
+                (*right, *bottom) = (right.max(v.x), bottom.max(v.y));
+            }
+        }
         let material = self.materials.len() as u32 - 1;
         // Flat shading takes the last vertex, whatever the winding.
         let shade = |i| &t.v[if t.m.pcw & 2 == 0 { 2 } else { i }];

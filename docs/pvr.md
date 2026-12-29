@@ -49,6 +49,9 @@ it. The driver has to have `GL_EXT_clip_control`.
   textures.
 - **Programs** are made for what a draw needs, not one for everything. A new one
   takes the driver a few milliseconds the first time.
+- **Draws** cost the driver 12 µs each on a 1.4 GHz Cortex-A53, so
+  `gpu/src/gles/order.rs` joins those with the same settings, if the later one
+  shares no pixel with any draw in between.
 - **Shadow volumes** use the stencil buffer where the scene allows.
 - **Pictures stay on the GPU.** A pass writes the rows to a buffer that stays
   mapped (`GL_EXT_buffer_storage`), and the screen is drawn from there. Memory
