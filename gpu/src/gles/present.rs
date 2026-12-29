@@ -39,10 +39,19 @@ impl Screen {
         take_over(gl)?;
         let shader = shader(include_str!("present.wgsl"));
         let places = &[((0, 0), 0), ((0, 1), 0)];
+        let vertex = shaders::vertex(gl, &shader, places)?;
+        let mut made = Ok(());
         for (program, stretched) in self.programs.iter_mut().zip([0, 1]) {
             let constants = [("STRETCHED", stretched)];
-            *program = Some(shaders::program(gl, &shader, &constants, places)?.0);
+            made = shaders::program(gl, vertex, &shader, &constants, places)
+                .map(|(made, _)| *program = Some(made));
+            if made.is_err() {
+                break;
+            }
         }
+        // SAFETY: the context is current, and nothing needs it any more.
+        unsafe { gl.delete_shader(vertex) };
+        made?;
         // SAFETY: the context is current, and each object is recorded for
         // `destroy`.
         unsafe {

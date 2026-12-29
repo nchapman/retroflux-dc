@@ -46,7 +46,9 @@ it. The driver has to have `GL_EXT_clip_control`.
   It has its own weights and level selection, so a filtered pixel may differ a
   little from Vulkan's. In ten games up to 0.6% of pixels differed by more than
   24 levels from all of their neighbours there, all at edges and in distant
-  textures.
+  textures. ARGB1555 and ARGB4444 are uploaded as RGBA8888: OpenGL ES orders
+  their bits differently, and panfrost takes 2.3 ms to convert a 256x256
+  texture, against 0.5 ms for the larger one that needs no conversion.
 - **Programs** are made for what a draw needs, not one for everything. A new one
   takes the driver a few milliseconds the first time.
 - **Draws** cost the driver 12 µs each on a 1.4 GHz Cortex-A53, so

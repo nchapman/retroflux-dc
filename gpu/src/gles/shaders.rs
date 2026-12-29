@@ -61,26 +61,31 @@ fn translate(
     })
 }
 
-/// A program of the entry points `vertex` and `fragment`, with these constants
+/// The entry point `vertex`, which does not depend on any constant, so that
+/// all programs of a shader can share it.
+pub(super) fn vertex(gl: &glow::Context, shader: &Shader, places: Places) -> Result<glow::Shader> {
+    let source = translate(shader, ShaderStage::Vertex, "vertex", &[], places)?;
+    compile(gl, glow::VERTEX_SHADER, &source.text)
+}
+
+/// A program of `vertex` and the entry point `fragment`, with these constants
 /// set, and what stands for each member of the latter's immediate data.
 pub(super) fn program(
     gl: &glow::Context,
+    vertex: glow::Shader,
     shader: &Shader,
     constants: Constants<'_>,
     places: Places,
 ) -> Result<(glow::Program, Vec<Option<glow::UniformLocation>>)> {
-    let vertex = translate(shader, ShaderStage::Vertex, "vertex", constants, places)?;
-    let fragment = translate(shader, ShaderStage::Fragment, "fragment", constants, places)?;
-    let program = combine(
-        gl,
-        &[
-            (glow::VERTEX_SHADER, &vertex.text),
-            (glow::FRAGMENT_SHADER, &fragment.text),
-        ],
-    )?;
+    let source = translate(shader, ShaderStage::Fragment, "fragment", constants, places)?;
+    let fragment = compile(gl, glow::FRAGMENT_SHADER, &source.text)?;
+    let program = link(gl, &[vertex, fragment]);
+    // SAFETY: the context is current. A program keeps what it needs of it.
+    unsafe { gl.delete_shader(fragment) };
+    let program = program?;
     // SAFETY: the context is current and the program linked.
     let place = |name| unsafe { gl.get_uniform_location(program, name) };
-    let places = fragment.uniforms.iter().map(|name| place(name)).collect();
+    let places = source.uniforms.iter().map(|name| place(name)).collect();
     Ok((program, places))
 }
 
@@ -91,48 +96,45 @@ pub(super) fn compute(
     places: Places,
 ) -> Result<glow::Program> {
     let source = translate(shader, ShaderStage::Compute, "main", &[], places)?;
-    combine(gl, &[(glow::COMPUTE_SHADER, &source.text)])
+    let shader = compile(gl, glow::COMPUTE_SHADER, &source.text)?;
+    let program = link(gl, &[shader]);
+    // SAFETY: as in `program`.
+    unsafe { gl.delete_shader(shader) };
+    program
 }
 
-fn combine(gl: &glow::Context, stages: &[(u32, &str)]) -> Result<glow::Program> {
-    // SAFETY: the context is current, and whatever fails is deleted again.
+fn compile(gl: &glow::Context, stage: u32, source: &str) -> Result<glow::Shader> {
+    // SAFETY: the context is current, and what fails is deleted again.
+    unsafe {
+        let shader = gl.create_shader(stage)?;
+        gl.shader_source(shader, source);
+        gl.compile_shader(shader);
+        if gl.get_shader_compile_status(shader) {
+            return Ok(shader);
+        }
+        let log = gl.get_shader_info_log(shader);
+        gl.delete_shader(shader);
+        Err(format!("the driver cannot compile a shader: {log}").into())
+    }
+}
+
+fn link(gl: &glow::Context, shaders: &[glow::Shader]) -> Result<glow::Program> {
+    // SAFETY: as above, and the shaders are of this context.
     unsafe {
         let program = gl.create_program()?;
-        let linked = link(gl, program, stages);
-        if linked.is_err() {
-            gl.delete_program(program);
-        }
-        linked.map(|()| program)
-    }
-}
-
-/// # Safety
-/// The context must be current, and the program one of its own.
-unsafe fn link(gl: &glow::Context, program: glow::Program, stages: &[(u32, &str)]) -> Result<()> {
-    for (stage, source) in stages {
-        // SAFETY: as the caller promises. The program keeps an attached shader
-        // for as long as it needs it.
-        unsafe {
-            let shader = gl.create_shader(*stage)?;
-            gl.shader_source(shader, source);
-            gl.compile_shader(shader);
-            let compiled = gl.get_shader_compile_status(shader);
-            let log = gl.get_shader_info_log(shader);
+        for &shader in shaders {
             gl.attach_shader(program, shader);
-            gl.delete_shader(shader);
-            if !compiled {
-                return Err(format!("the driver cannot compile a shader: {log}").into());
-            }
         }
-    }
-    // SAFETY: as above.
-    unsafe {
         gl.link_program(program);
-        if gl.get_program_link_status(program) {
-            Ok(())
-        } else {
-            let log = gl.get_program_info_log(program);
-            Err(format!("the driver cannot link a shader: {log}").into())
+        let linked = gl.get_program_link_status(program);
+        for &shader in shaders {
+            gl.detach_shader(program, shader);
         }
+        if linked {
+            return Ok(program);
+        }
+        let log = gl.get_program_info_log(program);
+        gl.delete_program(program);
+        Err(format!("the driver cannot link a shader: {log}").into())
     }
 }

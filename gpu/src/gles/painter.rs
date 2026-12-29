@@ -333,6 +333,8 @@ pub(crate) struct Painter {
     /// The GPU can sample twice along the longer axis of a footprint.
     anisotropic: bool,
     /// With where the members of `Here` go, unless it does without them.
+    /// What all `programs` begin with.
+    vertex: Option<glow::Shader>,
     programs: HashMap<Look, (glow::Program, Vec<Option<glow::UniformLocation>>)>,
     samplers: HashMap<Sampling, glow::Sampler>,
     textures: Textures,
@@ -369,6 +371,7 @@ impl Painter {
                 && gl
                     .supported_extensions()
                     .contains("GL_EXT_texture_filter_anisotropic"),
+            vertex: None,
             programs: HashMap::new(),
             samplers: HashMap::new(),
             textures: Textures::default(),
@@ -426,6 +429,7 @@ impl Painter {
             }
             gl.bind_vertex_array(None);
         }
+        self.vertex = Some(shaders::vertex(gl, &TEXTURED_DRAW, PLACES)?);
         self.unroll = Some(shaders::compute(gl, &ROWS, &[((0, 0), 0), ((0, 1), 0)])?);
         check(gl)
     }
@@ -587,6 +591,9 @@ impl Painter {
             for program in programs.chain(self.unroll) {
                 gl.delete_program(program);
             }
+            if let Some(vertex) = self.vertex {
+                gl.delete_shader(vertex);
+            }
             for sampler in self.samplers.into_values() {
                 gl.delete_sampler(sampler);
             }
@@ -714,7 +721,14 @@ impl Painter {
     fn have(&mut self, gl: &glow::Context, look: Look) -> Result<()> {
         if let Entry::Vacant(vacant) = self.programs.entry(look) {
             let constants = look.constants();
-            vacant.insert(shaders::program(gl, &TEXTURED_DRAW, &constants, PLACES)?);
+            let vertex = self.vertex.expect("made with the painter");
+            vacant.insert(shaders::program(
+                gl,
+                vertex,
+                &TEXTURED_DRAW,
+                &constants,
+                PLACES,
+            )?);
         }
         Ok(())
     }

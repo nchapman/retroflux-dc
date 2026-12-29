@@ -28,22 +28,30 @@ impl Color {
         [Self::Argb1555, Self::Rgb565, Self::Argb4444, Self::Argb8888][format as usize & 3]
     }
 
-    /// The internal format, and the type of what is uploaded.
+    /// The internal format, and the type of what is uploaded. ARGB1555 and
+    /// ARGB4444 become RGBA8888, because their order is not that of OpenGL ES,
+    /// and drivers that must change it take several times as long as with twice
+    /// the bytes.
     fn format(self) -> (u32, u32, u32) {
         match self {
-            Self::Argb1555 => (glow::RGB5_A1, glow::RGBA, glow::UNSIGNED_SHORT_5_5_5_1),
             Self::Rgb565 => (glow::RGB565, glow::RGB, glow::UNSIGNED_SHORT_5_6_5),
-            Self::Argb4444 => (glow::RGBA4, glow::RGBA, glow::UNSIGNED_SHORT_4_4_4_4),
-            Self::Argb8888 => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
+            _ => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
         }
     }
 
-    /// OpenGL ES has alpha last.
-    fn arrange(self, color: u16) -> u16 {
+    /// The bytes red, green, blue and alpha of a color that is not RGB565.
+    #[inline(always)]
+    fn expand(self, color: u32) -> u32 {
         match self {
-            Self::Argb1555 => color.rotate_left(1),
-            Self::Argb4444 => color.rotate_left(4),
-            _ => color,
+            Self::Argb1555 => {
+                let part = |at: u32| ((color >> at & 31) * 255 + 15) / 31;
+                ((color >> 15 & 1) * 0xff00_0000) | part(0) << 16 | part(5) << 8 | part(10)
+            }
+            Self::Argb4444 => {
+                let part = |at: u32| color >> at & 15;
+                (part(12) << 24 | part(0) << 16 | part(4) << 8 | part(8)) * 17
+            }
+            _ => bytes_of(color),
         }
     }
 }
@@ -354,10 +362,10 @@ impl Decoder {
         } else {
             self.out.decode(&source, |i| (base, i + start));
         }
-        if color_of(texture, palette.format) == Color::Argb8888 {
-            bytemuck::cast_slice(&self.out.words)
-        } else {
+        if color_of(texture, palette.format) == Color::Rgb565 {
             bytemuck::cast_slice(&self.out.halves)
+        } else {
+            bytemuck::cast_slice(&self.out.words)
         }
     }
 }
@@ -457,20 +465,24 @@ impl Output {
                 let table: [u32; 256] =
                     std::array::from_fn(|n| colors.get(n).copied().unwrap_or(0));
                 match Color::of_palette(palette.format) {
-                    Color::Argb8888 => {
-                        let table = table.map(bytes_of);
-                        places.fill(&mut self.words, |i| table[usize::from(number(i))]);
+                    Color::Rgb565 => {
+                        let table = table.map(|c| c as u16);
+                        places.fill(&mut self.halves, |i| table[usize::from(number(i))]);
                     }
                     color => {
-                        let table = table.map(|c| color.arrange(c as u16));
-                        places.fill(&mut self.halves, |i| table[usize::from(number(i))]);
+                        let table = table.map(|c| color.expand(c));
+                        places.fill(&mut self.words, |i| table[usize::from(number(i))]);
                     }
                 }
             }
-            // One loop for each way to arrange them.
+            // One loop for each way to expand them.
             1 => places.fill(&mut self.halves, stored),
-            2 | 4 => places.fill(&mut self.halves, |i| Color::Argb4444.arrange(stored(i))),
-            _ => places.fill(&mut self.halves, |i| Color::Argb1555.arrange(stored(i))),
+            2 | 4 => places.fill(&mut self.words, |i| {
+                Color::Argb4444.expand(stored(i).into())
+            }),
+            _ => places.fill(&mut self.words, |i| {
+                Color::Argb1555.expand(stored(i).into())
+            }),
         }
     }
 
@@ -551,6 +563,20 @@ mod tests {
         textures.destroy(gl);
         check(gl).unwrap();
         pixels
+    }
+
+    #[test]
+    fn expanded_colors_are_the_nearest() {
+        for color in 0..=0xffffu32 {
+            let part = |at: u32, most: u32| {
+                let n = color >> at & most;
+                (f64::from(n) * 255. / f64::from(most)).round() as u8
+            };
+            let expected = [part(10, 31), part(5, 31), part(0, 31), part(15, 1)];
+            assert_eq!(Color::Argb1555.expand(color).to_le_bytes(), expected);
+            let expected = [part(8, 15), part(4, 15), part(0, 15), part(12, 15)];
+            assert_eq!(Color::Argb4444.expand(color).to_le_bytes(), expected);
+        }
     }
 
     #[test]
