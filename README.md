@@ -11,8 +11,8 @@ for your libretro frontend, then open your own Dreamcast CHD. The Android
 library is not an APK. For complete source and offline build instructions,
 use the matching `source-vendored.tar.gz` archive. Keep the GPL and notices.
 
-Work in progress: it runs commercial games, but no frozen acceptance suite
-confirms that it matches Flycast yet. See the [handoff](handoff.md) for speed
+Work in progress: it runs commercial games, but the interpreter still differs
+from Flycast on frozen gameplay. See the [handoff](handoff.md) for speed
 and known differences, the [port plan](PLAN.md) for scope and the
 [roadmap](ROADMAP.md) for what comes next.
 
@@ -63,17 +63,24 @@ Update the declarations as your core changes. These commands execute native
 code in-process and do not qualify a release or prove RetroArch support.
 
 Read [PLAN.md](PLAN.md) and [ROADMAP.md](ROADMAP.md) before implementing devices.
-Once suites are configured, `mise run doctor:public` checks public plans and
-pins without local files. CI skips this step while there are no suites; the
-task itself fails on an empty project. Neither CI nor `check` proves parity.
+On macOS the pinned Lab wrapper selects `retroflux.macos.toml` by default.
+`mise run verify` rebuilds the export and checks all 40 `shared-dc` NTSC
+gameplay routes against Apple Silicon Flycast using the interpreter. These
+are not neutral boots. `mise run doctor:public` checks public plans and pins,
+as does CI with the explicit Mac project. Neither CI nor `check` proves parity.
+Linux keeps its separate `retroflux.toml` Flycast pin and has no frozen suites.
 
-For acceptance, copy `retroflux.local.example.toml` to `retroflux.local.toml`
-and review every path before authorizing it. After `build:export`, run
-`mise run doctor` to check local readiness without loading cores.
-`mise run verify` rebuilds the candidate and runs all frozen acceptance suites.
-Keep binaries, firmware, content, saves, recordings and credentials private.
-Loading a core runs native code; use only trusted libraries.
-See [gameplay verification](suites/gameplay/README.md) for project commands.
+Follow [gameplay verification](suites/gameplay/README.md) to restore the
+private workspace and authorize trusted libraries in `retroflux.local.toml`.
+Loading a core runs native code. To rebuild and reproduce one difference:
+
+```sh
+mise run build:export && mise run doctor &&
+  mise run lab -- --local retroflux.local.toml suite run --suite shared-dc --case gunbird-2
+```
+
+Exit 1 means a replay difference; 2 means blocked. Keep binaries, firmware,
+content, saves, recordings and credentials private.
 
 ## License
 

@@ -15,3 +15,10 @@ presets = "suites/gameplay/presets/ntsc.json"
 player = "model"
 # The interpreter is what has to match. It is not the default.
 candidate_options = ["retroflux_dc_cpu=interpreter"]
+
+[suites.shared-dc]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/shared-dc.json"
+pins = "suites/gameplay/acceptance/shared-dc.sha256"
+workspace = "gameplay/shared-dc"

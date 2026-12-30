@@ -9,11 +9,13 @@ not a reason to stop or ask for the next task.
 
 - `mise run check` runs the ROM-free checks. Use [quality checks](docs/quality.md)
   for release benchmarks and profiling.
-- For frozen gameplay only, find suites with `mise run lab -- suite list`.
-  Review trusted paths in `retroflux.local.toml`, then `mise run build:export`
-  and `mise run doctor`. Use the plan's IDs for a focused replay:
-  `mise run lab -- --local retroflux.local.toml suite run --suite NAME --case ID`.
-  Run `mise run verify` for full acceptance.
+- `mise run lab -- suite list` selects the host's Flycast pin. Only macOS
+  has [frozen gameplay](suites/gameplay/README.md). After restoring inputs
+  and reviewing `retroflux.local.toml`, run `mise run build:export` then
+  `mise run doctor`. Focus with
+  `mise run lab -- --local retroflux.local.toml suite run --suite shared-dc --case gunbird-2`.
+  `mise run verify` rebuilds and runs full acceptance.
+  Replay exit codes: 1 for differences, 2 for blocked verification.
 
 ## Conventions
 

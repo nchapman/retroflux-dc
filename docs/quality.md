@@ -44,8 +44,9 @@ still exposes guest memory regardless of presentation.
   The bar benchmarks below measure host overhead, not Dreamcast throughput.
 - See [SH-4](sh4-probe.md), [board](board-probe.md), [drive](gdrom.md),
   [ARM7 and AICA](sound-probe.md), [voices](aica.md) and [PowerVR](pvr.md)
-  for device-level reproduction. [Gameplay](../suites/gameplay/README.md)
-  remains blocked before freezing; there is no acceptance lock digest.
+  for device-level reproduction. For frozen macOS acceptance, run
+  `mise run verify` with the [shared-dc inputs](../suites/gameplay/README.md).
+  The earlier Crazy Taxi 2 pilot remains blocked before freezing.
 
 ## Public checks
 

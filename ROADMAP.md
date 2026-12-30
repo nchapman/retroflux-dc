@@ -65,11 +65,14 @@ memory, scheduling, graphics, audio and I/O. Use replay profiles to prioritize
 fixes. Verify output and measure speed on uninstrumented builds; profile
 counters are not production timings.
 
-## Gameplay acceptance remains blocked
+## Gameplay acceptance
+
+Run `mise run verify` on macOS for the [shared-dc gameplay routes](suites/gameplay/README.md).
+The earlier Crazy Taxi 2 pilot below is separate.
 
 The [Mac pilot](suites/gameplay/README.md) reached acceleration, but a fresh
 preview diverged at frame 4,604. Replaying identical GL commands without guest
 execution also produced transient pixel differences. The precise cause is
 unresolved. Preserve the pilot; don't extend or freeze it until reference
-replay is stable. There is no frozen acceptance lock or candidate parity result.
+replay is stable. That trial has no frozen acceptance lock.
 This does not block the subsystem milestones.

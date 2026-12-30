@@ -1,4 +1,56 @@
-# Record one Dreamcast pilot
+# Dreamcast gameplay acceptance
+
+On macOS `mise run lab -- suite list` selects [the Mac project](../../retroflux.macos.toml).
+`shared-dc` is normal acceptance: 40 [NTSC gameplay routes](acceptance/shared-dc.json),
+not neutral boots. Lab compares the interpreter to Apple Silicon Flycast
+`6c979875` on video, audio and AV metadata. Linux still uses its own reference
+and has no frozen suite. To inspect it explicitly on either host, use
+`mise run lab -- --project retroflux.toml suite list`. Never mix those cores or locks.
+
+## Restore on a new Mac checkout
+
+Run `mise run doctor:public` to check the public pins. Create a private
+`retroflux.local.toml` using [the Linux example](../../retroflux.local.example.toml)
+as a template. Set `paths.reference` to the trusted Mac Flycast `.dylib`
+matching the project SHA-256, `paths.candidate` to
+`target/release/libretroflux_dc_libretro.dylib` and `paths.content` to the
+exact approved disc library. Review every path before executing native code.
+
+From the port root, set `DC_LIBRARY` to that same absolute library directory.
+Only for a **new** ignored workspace, copy the approved recordings (not a
+symlink) and review from the private regression archive. Link only the discs:
+
+```sh
+(
+  set -eu
+  src=../retroflux/regressions/dc
+  work=.retroflux/macos/gameplay/shared-dc
+  mkdir -p .retroflux/macos/gameplay
+  mkdir "$work"
+  cp -RL "$src/recordings" "$work/recordings"
+  cp "$src/baseline.json" "$work/review.json"
+  ln -s "${DC_LIBRARY:?set the absolute disc library path}" "$work/roms"
+  mise run lab -- --local retroflux.local.toml suite freeze --suite shared-dc
+)
+```
+
+Named freeze enforces the [approved lock digest](acceptance/shared-dc.sha256)
+via `--expect-lock-sha256`. Stop on any difference; don't replace pins, retry
+until green or generate new recordings. Skip restoration for an existing lock.
+
+## Verify on macOS
+
+```sh
+mise run build:export && mise run doctor &&
+  mise run lab -- --local retroflux.local.toml suite run --suite shared-dc --case gunbird-2
+```
+
+Always specify both suite and case; IDs can repeat across suites. `--fast`
+instead of `--case gunbird-2` selects the pilot subset. `mise run verify`
+rebuilds and runs the whole acceptance group. Exit 1 means a difference,
+2 means blocked; a subset is not full parity.
+
+## Earlier Dreamcast pilot (separate from shared-dc)
 
 The [NTSC preset](presets/ntsc.json) is a proposal, not a recording.
 The [Linux probe](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/clean-room.md#linux-hardware-playback)
@@ -16,7 +68,7 @@ bus at 4,620. This 4,920-frame recording passed playtest's initial replay.
 During the `drive-06` steering extension, a fresh power-on preview diverged
 at **frame 4,604**, inside the unchanged prefix, before the new steering
 inputs. The original error did not name a channel. Steering is unverified.
-There is no frozen lock, acceptance result or candidate comparison.
+This trial has no frozen lock or acceptance result.
 
 ### Why the Mac pilot is blocked
 
@@ -125,7 +177,6 @@ to stay within the ten-minute playtest limit. Never ignore a replay mismatch.
    (3.3 or newer; prior probe: Intel Mesa 26.3.2, GL 4.6). Lab uses automatic
    API negotiation, preferring GL. Log the actual API, GPU, driver, core
    package and settings with the trial. Do not silently mix renderers.
-   The pinned Lab revision predates macOS OpenGL support.
 2. Get the independently trusted Flycast libretro library identified in
    [retroflux.toml](../../retroflux.toml). Compare its SHA-256 before use.
    If unavailable, review a replacement build and its matching source before

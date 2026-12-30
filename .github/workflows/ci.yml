@@ -45,7 +45,10 @@ jobs:
           mise run lab -- conformance --core "$core"
           mise run lab -- core-info --core "$core" --metadata libretro/core-info.toml --output-dir target
 
-      - name: Detect configured project suites
+      - name: Validate macOS acceptance plans and pins without private assets
+        run: mise run lab -- --project retroflux.macos.toml doctor --public
+
+      - name: Detect configured Linux project suites
         id: project
         shell: python
         run: |
@@ -53,7 +56,7 @@ jobs:
           with open("retroflux.toml", "rb") as manifest:
               suites = tomllib.load(manifest).get("suites", {})
           if suites == {}:
-              print("::notice::No project suites configured; public plan checks skipped.")
+              print("::notice::No Linux suites configured; Linux public plan checks skipped.")
           else:
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                   print("configured=true", file=output)

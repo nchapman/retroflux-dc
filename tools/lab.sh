@@ -1,6 +1,20 @@
 #!/bin/sh
 set -eu
 
+# The frozen Mac locks belong to a different Flycast build than Linux's.
+if [ "$(uname -s)" = Darwin ]; then
+    project=retroflux.macos.toml
+    for arg do
+        case "$arg" in
+            --project|--project=*) project=; break ;;
+            --) break ;;
+        esac
+    done
+    if [ -n "$project" ]; then
+        set -- --project "$project" "$@"
+    fi
+fi
+
 # Only an explicit override may bypass the project's pinned toolchain.
 if [ -n "${RETROFLUX_LAB:-}" ]; then
     exec "$RETROFLUX_LAB" "$@"
