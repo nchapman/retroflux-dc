@@ -1068,6 +1068,52 @@ mod tests {
     }
 
     #[test]
+    fn restoring_while_another_owner_keeps_the_old_queue_alive() {
+        use retroflux_worker::Mode;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let mut expected = open();
+        let bytes = stream(12);
+        let (before, after) = bytes.split_at(32 * 101);
+        expected.feed(before);
+        expected.parse();
+        let checkpoint = saved(&expected);
+
+        let (entered, waiting) = channel();
+        let (resume, gate) = channel();
+        let mut gate = Some(gate);
+        let mut ta = open();
+        ta.helper = Helper::with_worker(Mode::Thread, move || {
+            if let Some(gate) = gate.take() {
+                let _ = entered.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        let mut other = ta.clone();
+        // Disconnect the gate before either machine drops on a test failure.
+        let release = resume;
+        ta.feed(&stream(7));
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        // A second machine has its own claim behind the abandoned one.
+        other.feed(&stream(19));
+        let surviving = saved(&other);
+        assert!(other.contexts[&0].ahead.is_begun());
+        let mut reader = retroflux_state::Reader::new(&checkpoint);
+        ta.load(&mut reader).unwrap();
+        reader.finish().unwrap();
+        assert!(saved(&ta) == checkpoint);
+        assert_eq!(ta.feed(after), expected.feed(after));
+
+        release.send(()).unwrap();
+        other.parse();
+        assert!(saved(&other) == surviving);
+        ta.parse();
+        expected.parse();
+        assert!(saved(&ta) == saved(&expected));
+    }
+
+    #[test]
     fn a_stopped_list_worker_never_supplies_partial_geometry() {
         use retroflux_worker::Mode;
         for mode in [Mode::Inline, Mode::Thread] {
