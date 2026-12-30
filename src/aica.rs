@@ -122,11 +122,7 @@ impl Aica {
 
     /// Drop all but the `count` oldest frames.
     pub(crate) fn keep_queued(&mut self, count: usize) {
-        let kept: Vec<_> = self.output.iter().take(count).copied().collect();
-        self.output.clear();
-        for frame in kept {
-            self.output.push_latest(frame);
-        }
+        self.output.truncate(count);
     }
 
     fn valid_state(&self) -> bool {

@@ -36,9 +36,14 @@ quantization and bounded staging, not guest clocking or register semantics.
   uses silence. Each tick clocks the timers and sample event, mixes voices,
   routes external input, runs DSP, mixes returns, then applies mono, master
   volume and DAC mode. Master mute doesn't stop the clocks.
-- `drain_audio()` yields `[i16; 2]` in left/right order. Drain every frame;
-  the queue retains the latest 4,096 pairs. Dropping a drain discards the
-  remainder. Host scheduling and frontend upload are not part of this device.
+- `Aica::drain_audio(count)` yields up to `count` pairs in left/right order.
+  Dropping the iterator discards the rest of that selection, not later pairs.
+  Drain every frame; overflow keeps the latest 4,096 pairs.
+- The [sound worker](../src/sound/deferred.rs) limits its lead to free queue
+  space. On rewind it keeps only the unheard pairs up to the mark, using
+  `StereoQueue::truncate` to discard the speculative tail in place. A
+  snapshot taken while ahead applies the same rule to a copy. Neither path
+  can recover pairs lost to overflow or already heard by the host.
 
 ## Evidence and limits
 

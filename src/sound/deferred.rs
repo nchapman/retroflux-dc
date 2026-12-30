@@ -901,6 +901,38 @@ mod tests {
     }
 
     #[test]
+    fn rewind_keeps_only_unheard_audio_before_a_wrapped_mark() {
+        let mut sound = Sound::default();
+        for (reg, value) in [(0x2800, 15), (0x2040, 0xf1f), (0x2044, 0xf0f)] {
+            sound.write(reg, 4, value);
+        }
+        for i in 0..4096 {
+            sound.tick::<true>([i, -i]);
+        }
+        drop(sound.drain_audio(4080));
+        for i in 4096..4104 {
+            sound.tick::<true>([i, -i]);
+        }
+        sound.wave.journal(true);
+        let mut mark = Mark::default();
+        sound.mark(&mut mark);
+        let mut direct = sound.clone();
+        sound.advance(STRIDE * SAMPLE_CLOCKS, || SILENCE);
+
+        // The host heard five pairs after the mark. Neither a snapshot nor
+        // an in-place rewind should replay them or keep the speculative tail.
+        drop(direct.drain_audio(5));
+        drop(sound.drain_audio(5));
+        let left = mark.queued - 5;
+        let expected = bytes(&direct);
+        assert!(bytes(&sound.before(&mark, left)) == expected);
+        sound.rewind(&mark, left);
+        assert!(bytes(&sound) == expected);
+        let unheard = (4085..4104).map(|i| [i, -i]);
+        assert!(sound.drain_audio(usize::MAX).eq(unheard));
+    }
+
+    #[test]
     fn samples_that_the_cpu_passes_sound_the_same() {
         let mut direct = signalling(0);
         let mut lagging = Deferred::new(Box::new(direct.clone()));
