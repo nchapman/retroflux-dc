@@ -41,7 +41,7 @@ still exposes guest memory regardless of presentation.
   IP and program entry, fresh restore and 421 intervals **after** entry.
 - `mise run bench:sh4` times integer and memory guest loops separately.
   Compare the same harness in both builds.
-  The bar benchmarks below measure host overhead, not Dreamcast throughput.
+  Only the `bar` case below measures host overhead rather than Dreamcast throughput.
 - See [SH-4](sh4-probe.md), [board](board-probe.md), [drive](gdrom.md),
   [ARM7 and AICA](sound-probe.md), [voices](aica.md) and [PowerVR](pvr.md)
   for device-level reproduction. For frozen macOS acceptance, run
@@ -81,10 +81,33 @@ This executes both revisions. Use Python 3, Git and tar on an idle machine.
 The task runs `sh tools/lab.sh bench-compare` with the pinned Lab. It builds
 the current [probe](../examples/bench.rs) against both the selected commit
 and the worktree in separate release directories. It alternates order and
-reports the median paired change (negative is faster). Each process warms up
-for 30 steps and times 600 more with counting sinks. A fresh, untimed pass
-digests AV configuration, frames, audio, final machine state and persistent
-memory.
+reports the median paired change (negative is faster).
+
+- `bar` keeps the SDK fixture: 30 warmup steps, 600 timed with counting sinks.
+  A fresh pass digests AV configuration, frames, audio, final machine state
+  and persistent memory.
+- `dc/sh4` runs the [memory loop](../examples/cpu/mod.rs) from `bench:sh4`.
+  Each step budgets 60,000 SH-4 cycles for 10,000 VRAM increments.
+- `dc/arm7` runs 100 sound ticks per step (453,500 SH-4 cycles). The SH-4
+  installs four ARM words in wave RAM, releases ARMRST, polls the running
+  sum at offset `0x100` and publishes it in VRAM. The ARM7DI adds successive
+  integers modulo 2³². Two adds, a store and a branch cost 6+6+9+9 clocks.
+
+Both CPU cases use `Dreamcast::from_program` and time only `run_cycles`:
+**whole-board interpreter** costs, including scheduling, audio generation and
+any SH-4 polling, not isolated instructions or displayed frames. After 2,000
+initial cycles and 10 warmup steps, each times 200 steps. A fresh machine
+splits each step in two, checks the expected result and the timed observations,
+and hashes the case name and ordered ticks, SH-4 PCs and VRAM results including
+warmup. Final RAM and VRAM must also match.
+
+Original programs; timing and reset references: Flycast
+`6c97987589022eb883dcdc02c02ed69f1c44d247`, flyinghead and contributors
+(GPL v2), `core/hw/sh4/interpr/sh4_interpreter.cpp`, `aica/{aica,aica_if}.cpp`
+and `arm7/{arm7,arm7_rec,arm7_rec_arm64}.cpp` under `core/hw/`. See the
+[SH-4](sh4-probe.md#source-and-notices) and [ARM7](arm7.md#source-and-notices)
+notices and [sound timing comparison](sound-probe.md).
+
 Case order, step counts and digests must agree across trials. Check p95,
 p99 and the slowest 60-step window as well as throughput. Profile a slow
 window before optimizing; compare the optimized path with a simple stepper

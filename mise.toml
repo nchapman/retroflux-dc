@@ -111,8 +111,8 @@ description = "Time native steps and verify output on a fresh machine"
 run = "cargo run --release --locked --example bench"
 
 [tasks."bench:compare"]
-description = "Compare synthetic native frames against a trusted local Git revision"
-run = "sh tools/lab.sh bench-compare"
+description = "Compare native and CPU probes against a trusted local Git revision"
+run = "sh tools/lab.sh bench-compare --source examples/cpu/mod.rs"
 
 [tasks.lint]
 depends = ["lock"]

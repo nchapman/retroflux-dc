@@ -62,7 +62,11 @@ tempfile = "3"
 retroflux-test-host.workspace = true
 serde_json = "1"
 
-# Examples are only built by default. This one has tests.
+# Examples are only built by default. These have tests.
+[[example]]
+name = "bench"
+test = true
+
 [[example]]
 name = "profile_replay"
 test = true
