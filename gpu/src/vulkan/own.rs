@@ -1,7 +1,8 @@
 //! A device of the core's own, for hosts that only take pixels.
 use crate::{Result, SOFTWARE_GPU};
+use retroflux_graphics::Acceleration;
 use retroflux_graphics::vulkan::{
-    VkContext,
+    VkContext, acceleration,
     ash::{Device, Entry, Instance, vk},
 };
 use retroflux_sdk::VkRequirements;
@@ -125,6 +126,38 @@ fn create_instance(entry: &Entry) -> Result<Instance> {
     }
 }
 
+fn rank(properties: &vk::PhysicalDeviceProperties, software: bool) -> Option<u8> {
+    if acceleration(properties) == Acceleration::Software {
+        return software.then_some(3);
+    }
+    Some(match properties.device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+        _ => 2,
+    })
+}
+
+#[test]
+fn software_needs_permission_even_if_it_reports_a_gpu() {
+    use vk::PhysicalDeviceType as Type;
+    let device = vk::PhysicalDeviceProperties::default();
+    let gpu = device.device_type(Type::DISCRETE_GPU);
+    assert_eq!(rank(&gpu, false), Some(0));
+    assert_eq!(
+        rank(&device.device_type(Type::INTEGRATED_GPU), true),
+        Some(1)
+    );
+    assert_eq!(rank(&device, false), Some(2));
+    for renderer in [
+        device.device_type(Type::CPU),
+        gpu.device_name(c"SwiftShader").unwrap(),
+        gpu.device_name(c"llvmpipe").unwrap(),
+    ] {
+        assert_eq!(rank(&renderer, false), None);
+        assert_eq!(rank(&renderer, true), Some(3));
+    }
+}
+
 /// The fastest kind of GPU that there is, and its queue family.
 fn choose(instance: &Instance) -> Result<(vk::PhysicalDevice, u32)> {
     let software = std::env::var_os(SOFTWARE_GPU).is_some();
@@ -135,13 +168,7 @@ fn choose(instance: &Instance) -> Result<(vk::PhysicalDevice, u32)> {
             .enumerate_physical_devices()?
             .into_iter()
             .filter_map(|gpu| {
-                let rank = match instance.get_physical_device_properties(gpu).device_type {
-                    vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-                    vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                    vk::PhysicalDeviceType::CPU if software => 3,
-                    vk::PhysicalDeviceType::CPU => return None,
-                    _ => 2,
-                };
+                let rank = rank(&instance.get_physical_device_properties(gpu), software)?;
                 let family = instance
                     .get_physical_device_queue_family_properties(gpu)
                     .iter()

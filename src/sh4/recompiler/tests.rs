@@ -819,6 +819,69 @@ fn a_store_that_turns_on_translation_reaches_the_next_load() {
 }
 
 #[test]
+fn status_pops_read_a_device_only_once() {
+    const ADST: u32 = 0xa05f_7818;
+    // LDC.L @R8+,SR and LDS.L @R8+,FPSCR. The first poll returns 1,
+    // changing privilege or rounding mode and forcing a retry.
+    for (op, sr, fpscr) in [(0x4807, 1, 0), (0x4866, 0x4000_0000, 1)] {
+        let Some(mut compiler) = Recompiler::new() else {
+            return;
+        };
+        compiler
+            .compiler
+            .set_patience(retroflux_recompiler::Patience::NONE);
+        let run = |compiler: Option<&mut Recompiler>| {
+            let mut board = Board::default();
+            let mut cpu = Cpu::default();
+            cpu.set_sr(0x4000_0000);
+            cpu.pc = CODE;
+            cpu.set_fpscr(0);
+            cpu.r[8] = ADST;
+            board.status(cpu.sr);
+            board.refresh_direct_ram();
+            for (i, word) in [op, 0xaffe, 9].into_iter().enumerate() {
+                board.write16(CODE + 2 * i as u32, word).unwrap();
+            }
+            // Complete a short sound DMA without acknowledging the interrupt.
+            for (offset, value) in [
+                (0, 0x0080_0000),
+                (4, 0x0c01_0000),
+                (8, 32),
+                (20, 1),
+                (24, 1),
+            ] {
+                board.write32(0xa05f_7800 + offset, value).unwrap();
+            }
+            if let Some(compiler) = compiler {
+                let mut horizon = Horizon {
+                    next: u64::MAX,
+                    quiet: 0,
+                    slice: 448,
+                    timed: 0,
+                };
+                compiler
+                    .run(&mut cpu, &mut board, &mut horizon, 0, 1)
+                    .1
+                    .unwrap();
+                assert!(compiler.stats().runs > 0);
+            } else {
+                cpu.step_decoded(&mut board).unwrap();
+            }
+            // Use the physical alias: loading SR drops privilege.
+            (
+                cpu.sr,
+                cpu.fpscr,
+                cpu.r[8],
+                board.read32(0x005f_7818).unwrap(),
+            )
+        };
+        let exact = run(None);
+        assert_eq!(exact, (sr, fpscr, ADST + 4, 0));
+        assert_eq!(run(Some(&mut compiler)), exact, "{op:04x}");
+    }
+}
+
+#[test]
 fn short_loads_wait_until_devices_have_caught_up() {
     let (mut cpu, mut board) = (Cpu::default(), Board::default());
     board.write32(SOUND, 0x1234_5678).unwrap();

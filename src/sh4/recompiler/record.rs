@@ -607,10 +607,14 @@ impl<'b> Instruction<'_, 'b> {
     }
 
     fn maintain(&self, n: usize) -> Done<'b> {
-        let ram = REGIONS[usize::from(RAM)];
-        let elsewhere = !(self.r(n) & imm(ram.mask)).equals(imm(ram.value));
-        self.here.interpret_if(elsewhere);
+        self.require_ram(self.r(n));
         Some(Flow::Next)
+    }
+
+    fn require_ram(&self, addr: Value<'b>) {
+        let ram = REGIONS[usize::from(RAM)];
+        let elsewhere = !(addr & imm(ram.mask)).equals(imm(ram.value));
+        self.here.interpret_if(elsewhere);
     }
 
     /// Whether this is in the slot of a call.
@@ -643,6 +647,11 @@ impl<'b> Instruction<'_, 'b> {
 
     fn pop(&self, n: usize, slot: usize) -> Done<'b> {
         let addr = self.r(n);
+        // A status or mode change retries the whole instruction. Don't read
+        // a device before the interpreter gets to it.
+        if matches!(slot, SR | FPSCR) {
+            self.require_ram(addr);
+        }
         let value = self.load(addr, Width::Word);
         match slot {
             SR => self.check_status(value),

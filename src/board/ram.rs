@@ -96,21 +96,22 @@ impl CodeMap {
         if self.covers(start, len) {
             self.invalidate();
         }
-        if FOLLOWS
-            && start & AREA == RAM_AREA
-            && let Some(changes) = &mut self.changes
-        {
-            // It goes on at the start.
-            let (at, len) = (start as usize & MASK, len as usize);
-            let first = len.min(RAM_SIZE - at);
-            changes.extend([(at, first), (0, len - first)]);
+        if start & AREA != RAM_AREA {
+            return;
         }
-        if start & AREA == RAM_AREA
-            && let Some(map) = &mut self.compiled
-        {
-            for at in (start & !3..start.saturating_add(len)).step_by(4) {
-                map.wrote(at & MASK as u32);
+        // The follower and the compiler both need contiguous physical spans.
+        let mut at = start as usize & MASK;
+        let mut left = len as usize;
+        while left != 0 {
+            let bytes = left.min(RAM_SIZE - at);
+            if FOLLOWS && let Some(changes) = &mut self.changes {
+                changes.push((at, bytes));
             }
+            if let Some(map) = &mut self.compiled {
+                map.wrote_range(at as u32, bytes as u32);
+            }
+            left -= bytes;
+            at = 0;
         }
     }
 

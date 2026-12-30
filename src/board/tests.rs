@@ -161,16 +161,16 @@ fn a_maple_reply_drops_only_the_decoded_code_it_overwrites() {
     assert!(!reply(RAM + 60));
 }
 
-/// Generate code for a loop at `RAM + 64`. False if this host cannot.
-fn generate(b: &mut Board) -> bool {
+/// Generate code for a loop in RAM. False if this host cannot.
+fn generate(b: &mut Board, at: u32) -> bool {
     let mut cpu = crate::sh4::Cpu::default();
     let Some(mut recompiler) = crate::sh4::Recompiler::new() else {
         return false;
     };
     // BRA to itself; NOP.
-    b.write32(RAM + 64, 0x0009_affe).unwrap();
+    b.write32(at, 0x0009_affe).unwrap();
     b.refresh_direct_ram();
-    cpu.pc = RAM + 64;
+    cpu.pc = at;
     let mut horizon = super::Horizon {
         next: u64::MAX,
         quiet: 0,
@@ -211,11 +211,30 @@ fn a_timer_reads_the_same_whether_devices_have_caught_up_or_not() {
 }
 
 #[test]
+fn a_wrapping_device_write_invalidates_only_the_touched_words() {
+    for (offset, hit) in [
+        (0xff_ffec, false),
+        (0xff_fff0, true),
+        (0xff_fffc, true),
+        (0, true),
+        (12, true),
+        (16, false),
+    ] {
+        let mut b = Board::default();
+        if !generate(&mut b, RAM + offset) {
+            return;
+        }
+        b.wrote_past_the_end();
+        assert_eq!(b.parts().2.is_stale(), hit, "loop at {offset:x}");
+    }
+}
+
+#[test]
 fn a_maple_reply_drops_generated_code() {
     let mut b = maple_poll();
     b.write32(RAM + 0x200, 0x0009_0009).unwrap();
     b.write32(SB + 0x6c14, 1).unwrap();
-    if !generate(&mut b) {
+    if !generate(&mut b, RAM + 64) {
         return;
     }
     b.write32(SB + 0x6c18, 1).unwrap();
@@ -227,7 +246,7 @@ fn a_maple_reply_drops_generated_code() {
 #[test]
 fn a_store_queue_drops_generated_code_only_if_that_changes() {
     let mut b = Board::default();
-    if !generate(&mut b) {
+    if !generate(&mut b, RAM + 64) {
         return;
     }
     // Both queues go to RAM.
