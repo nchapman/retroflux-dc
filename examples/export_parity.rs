@@ -4,9 +4,8 @@ use retroflux_compare::{
     Channel,
     parity::{Parity, buttons},
 };
-use retroflux_core::Button;
 use retroflux_libretro::{Directories, LibretroCore, LibretroSession, MemoryRegion};
-use retroflux_sdk::NativeSession;
+use retroflux_sdk::{Button, Load, NativeSession};
 use std::{env, fs, path::Path};
 
 #[path = "../tests/probes/chd.rs"]
@@ -31,7 +30,7 @@ fn start(path: &Path, root: &Path) -> Result<Pair> {
             env::consts::DLL_PREFIX,
             env::consts::DLL_SUFFIX
         ));
-    let native = NativeSession::<Core>::load_path(path, &[], &[])?;
+    let native = NativeSession::<Core>::load(Load::path(path))?;
     // SAFETY: The build task produces this trusted synchronous ABI implementation.
     // Only one session is live, on this thread, and close deinitializes callbacks.
     let plugin = unsafe { LibretroCore::open_reusable(library)? };
@@ -45,6 +44,20 @@ fn start(path: &Path, root: &Path) -> Result<Pair> {
             },
             Default::default(),
         )?;
+        let ports: Vec<_> = session
+            .controllers()
+            .iter()
+            .map(|c| (c.port, c.id, c.description.as_str()))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                (0, 1, "Dreamcast Controller"),
+                (1, 0, "Disconnected"),
+                (2, 0, "Disconnected"),
+                (3, 0, "Disconnected"),
+            ]
+        );
         // Apply the same explicit A–D layout required by the pilot recording.
         for (port, device) in [(0, 1), (1, 0), (2, 0), (3, 0)] {
             session.set_controller(host, port, device)?;

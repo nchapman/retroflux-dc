@@ -1,6 +1,7 @@
 //! Capture one synthetic route for offline Lab analysis. Not a hardware benchmark.
 use native_retroflux_dc::Core;
-use retroflux_sdk::{Content, CoreError, Step};
+use retroflux_recording::Frame;
+use retroflux_sdk::{Content, CoreError, Load, Step};
 use retroflux_test_host::{TestHost, bench};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -9,18 +10,9 @@ const FRAMES: usize = 120;
 
 fn main() -> Result<(), CoreError> {
     let mut args = std::env::args_os().skip(1);
-    let mut host = TestHost::<Core>::load_counting(Content::None)?;
-    // The public SDK pin provides the verification replay through bench::run.
-    // Discard its aggregate timing; only the separate timing build supplies trials.
-    let digest = bench::run::<Core>(
-        "bar",
-        Content::None,
-        bench::Inputs::Synthetic {
-            warmup: 0,
-            frames: FRAMES,
-        },
-    )?
-    .digest;
+    let load = Load::content(Content::None);
+    let mut host = TestHost::<Core>::load_counting(load)?;
+    let digest = bench::replay_digest::<Core>("bar", load, &[Frame::default(); FRAMES])?;
     let mut capture = json!({
         "schema": "retroflux.profile.v1",
         "project": env!("CARGO_PKG_NAME"),
@@ -68,7 +60,7 @@ fn main() -> Result<(), CoreError> {
     #[cfg(feature = "profile")]
     let mut counters = std::collections::BTreeMap::<_, Vec<_>>::new();
     #[cfg(feature = "profile")]
-    native_retroflux_dc::profile::take(); // Discard the benchmark and verification passes.
+    native_retroflux_dc::profile::take(); // Discard the verification pass.
     #[cfg(not(feature = "profile"))]
     let mut times = Vec::new();
     for _ in 0..FRAMES {

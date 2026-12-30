@@ -1,5 +1,5 @@
-//! Private CHD/RFR capture for Lab. See docs/profiling.md. The SDK's
-//! bench::replay_digest accepts in-memory content, not path-backed discs.
+//! Private CHD/RFR capture for Lab. Unlike bench::replay_digest, this also
+//! verifies restored windows and collects per-frame work. See docs/profiling.md.
 #[cfg(all(feature = "timeline", any(test, not(feature = "profile"))))]
 #[path = "profile_replay/timeline.rs"]
 #[cfg_attr(
@@ -11,9 +11,9 @@ mod timeline;
 mod window;
 use native_retroflux_dc::Core;
 use retroflux_compare::capture::Capture;
-use retroflux_core::Session;
 use retroflux_recording::{ControllerLayout, Frame, Replay, content_id};
-use retroflux_sdk::{NativeSession, Step};
+use retroflux_sdk::{Load, Step};
+use retroflux_test_host::{CountingHost, TestHost};
 use serde_json::{Value, json};
 use std::{env, fs, path::Path};
 
@@ -54,7 +54,8 @@ fn region(hash: &mut blake3::Hasher, bytes: &[u8]) {
 
 // Hash normalized Lab observations, including repeat/skip behavior, on a
 // fresh session. This is a regression gate, not Flycast acceptance.
-fn verify(mut session: NativeSession<Core>, frames: &[Frame], case: &mut Value) -> Result<()> {
+fn verify(mut host: CountingHost<Core>, frames: &[Frame], case: &mut Value) -> Result<()> {
+    let session = host.session_mut();
     let mut capture = Capture::default();
     let mut hash = blake3::Hasher::new();
     hash.update(b"retroflux.dc.profile.v1");
@@ -82,11 +83,8 @@ fn verify(mut session: NativeSession<Core>, frames: &[Frame], case: &mut Value) 
     session.serialize(&mut state)?;
     region(&mut hash, &state);
     region(&mut hash, session.system_ram());
-    for cells in [session.battery(), session.rtc()] {
-        state.clear();
-        state.extend(cells.iter().map(std::cell::Cell::get));
-        region(&mut hash, &state);
-    }
+    region(&mut hash, &host.save_ram()?);
+    region(&mut hash, &host.rtc()?);
     case["digest"] = json!(hash.finalize().to_string());
     #[cfg(feature = "profile")]
     {
@@ -97,21 +95,12 @@ fn verify(mut session: NativeSession<Core>, frames: &[Frame], case: &mut Value) 
 
 #[cfg(not(feature = "profile"))]
 #[inline(never)]
-fn profile_window(session: &mut NativeSession<Core>, frames: &[Frame]) -> Result<Vec<u64>> {
-    use retroflux_test_host::{AudioCount, LatestAv, VideoCount};
-    let mut video = VideoCount::default();
-    let mut audio = AudioCount::default();
-    let mut av = LatestAv::default();
+fn profile_window(host: &mut CountingHost<Core>, frames: &[Frame]) -> Result<Vec<u64>> {
     let mut times = Vec::with_capacity(frames.len());
     for (i, mut frame) in frames.iter().copied().enumerate() {
-        let mut host = std::hint::black_box(retroflux_core::Host {
-            input: &mut frame,
-            video: &mut video,
-            audio: &mut audio,
-            av: &mut av,
-        });
+        let (session, mut services) = std::hint::black_box(host.parts_with_input(&mut frame));
         let start = std::time::Instant::now();
-        let step = session.step(&mut host)?;
+        let step = session.step(&mut services)?;
         times.push(start.elapsed().as_nanos().max(1).try_into()?);
         #[cfg(feature = "timeline")]
         timeline::record(times[i], &native_retroflux_dc::timeline::take());
@@ -180,11 +169,12 @@ fn main() -> Result<()> {
     let cpu = env::var("DC_CPU").unwrap_or_default();
     let options = [("retroflux_dc_cpu", cpu.as_str())];
     let options = &options[..usize::from(!cpu.is_empty())];
-    let mut session = NativeSession::load_path(&disc, options, &[])?;
+    let load = Load::path(&disc).options(options);
+    let mut host = TestHost::<Core>::load_counting(load)?;
     let mut window = None;
     let (frames, case) = if windowed {
-        let mut loaded = window::Window::load(Path::new(&recording), &session)?;
-        loaded.restore(&mut session)?;
+        let mut loaded = window::Window::load(Path::new(&recording), host.session())?;
+        loaded.restore(&mut host)?;
         let data = (std::mem::take(&mut loaded.frames), loaded.case.take());
         window = Some(loaded);
         data
@@ -198,19 +188,19 @@ fn main() -> Result<()> {
     {
         #[cfg(feature = "timeline")]
         native_retroflux_dc::timeline::take();
-        case["trials"] = json!([profile_window(&mut session, &frames)?]);
+        case["trials"] = json!([profile_window(&mut host, &frames)?]);
         #[cfg(feature = "timeline")]
         {
             case["counters"] = json!(timeline::finish());
         }
-        drop(session);
-        session = NativeSession::load_path(&disc, options, &[])?;
+        drop(host);
+        host = TestHost::<Core>::load_counting(load)?;
         if let Some(w) = &window {
-            w.restore(&mut session)?;
+            w.restore(&mut host)?;
         }
     }
     drop(window);
-    verify(session, &frames, case)?;
+    verify(host, &frames, case)?;
     #[cfg(feature = "profile")]
     let capture = merge(timing, capture, frames.len())?;
     println!("{capture}");

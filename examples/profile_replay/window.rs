@@ -1,6 +1,7 @@
 //! Trusted, local benchmark windows. Never use these as acceptance cases.
-use super::{Core, Frame, NativeSession, Path, Result, Value, fs, json};
+use super::{Core, CountingHost, Frame, Path, Result, Value, fs, json};
 use retroflux_recording::FRAME_BYTES;
+use retroflux_sdk::NativeSession;
 use std::io::Read;
 
 const MAGIC: &[u8] = b"dc.window.1";
@@ -53,14 +54,11 @@ impl Window {
         })
     }
 
-    pub fn restore(&self, session: &mut NativeSession<Core>) -> Result<()> {
+    pub fn restore(&self, host: &mut CountingHost<Core>) -> Result<()> {
         // The machine rejects a different CHD or snapshot version. A1 is
         // separate SDK storage and overwrites the device at the next step.
-        session.unserialize(&self.state)?;
-        for (cell, &byte) in session.battery().iter().zip(&self.card) {
-            cell.set(byte);
-        }
-        Ok(())
+        host.restore_state(&self.state)?;
+        host.restore_save_ram(&self.card)
     }
 }
 
@@ -101,15 +99,15 @@ pub(super) fn prepare(
     };
     let selected = frames.get(first - 1..n).ok_or("window exceeds recording")?;
     let id = retroflux_recording::content_id(Some(fs::File::open(disc)?))?;
-    let mut session = NativeSession::load_path(disc, &[], &[])?;
-    super::profile_window(&mut session, &frames[..first - 1])?;
+    let mut host = super::TestHost::<Core>::load_counting(super::Load::path(disc))?;
+    super::profile_window(&mut host, &frames[..first - 1])?;
     let mut best = 0;
     let mut chosen = None;
-    let mut state = vec![0; session.state_bytes()];
+    let mut state = vec![0; host.session().state_bytes()];
     for (i, chunk) in selected.chunks_exact(count).enumerate() {
-        session.serialize(&mut state)?;
-        let card: Vec<u8> = session.battery().iter().map(std::cell::Cell::get).collect();
-        let times = super::profile_window(&mut session, chunk)?;
+        host.session().serialize(&mut state)?;
+        let card = host.save_ram()?;
+        let times = super::profile_window(&mut host, chunk)?;
         let total = times.iter().sum::<u64>();
         let begin = first + i * count;
         eprintln!("{begin}: {:.2} ms/frame", total as f64 / count as f64 / 1e6);

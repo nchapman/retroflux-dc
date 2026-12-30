@@ -1,7 +1,8 @@
 //! Exercise the SDK's full-path route without a BIOS or commercial software.
 use native_retroflux_dc::{Core, Dreamcast};
-use retroflux_core::PixelFormat;
-use retroflux_sdk::{Button, Content, Control, Device, Emulator, NativeSession};
+use retroflux_sdk::{
+    AnalogAxis, AnalogStick, Button, Content, Control, Emulator, Load, NativeSession, PixelFormat,
+};
 use retroflux_test_host::TestHost;
 use std::{
     fs,
@@ -14,13 +15,23 @@ mod chd;
 use chd::disc;
 
 fn load(path: &Path) -> TestHost<Core> {
-    let session = NativeSession::<Core>::load_path(path, &[], &[]).unwrap();
-    TestHost::from_session(
-        session,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    )
+    TestHost::<Core>::load(Load::path(path)).unwrap()
+}
+
+#[cfg(feature = "timing-controls")]
+#[test]
+fn timing_override_requires_interpreter_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("timing.chd");
+    fs::write(&path, disc()).unwrap();
+    let load = Load::path(&path);
+    let timing = ("retroflux_dc_timing", "render-95");
+    let cpu = "retroflux_dc_cpu";
+    assert!(load.options(&[timing]).build::<Core>().is_err());
+    let mut host = TestHost::<Core>::load(load.options(&[timing, (cpu, "interpreter")])).unwrap();
+    assert!(host.session_mut().set_option(cpu, "recompiler").is_err());
+    assert!(host.session_mut().set_option(timing.0, "exact").is_err());
+    host.run_frames(1).unwrap();
 }
 
 #[test]
@@ -41,7 +52,7 @@ fn sdk_boot_replay_and_independent_a1_persistence() {
     let path = std::env::temp_dir().join(format!("retroflux-dc-{}.CHD", std::process::id()));
     let mut file = fs::File::create_new(&path).unwrap();
     file.write_all(b"invalid").unwrap();
-    assert!(NativeSession::<Core>::load_path(&path, &[], &[]).is_err());
+    assert!(NativeSession::<Core>::load(Load::path(&path)).is_err());
     file.rewind().unwrap();
     file.write_all(&disc()).unwrap();
     drop(file);
@@ -59,17 +70,15 @@ fn sdk_boot_replay_and_independent_a1_persistence() {
     assert!(save.iter().any(|&x| x != 0));
     save[0] = 42;
     host.restore_save_ram(&save).unwrap();
-    let analog = |index, id| Control {
-        device: Device::Analog,
-        index,
-        id,
-    };
     host.input.push(
         [
             ((0, Button::A.control()), 1),
             ((0, Button::R2.control()), 1),
-            ((0, analog(0, 0)), 20000),
-            ((0, analog(2, Button::L2 as u32)), 123),
+            (
+                (0, Control::analog(AnalogStick::Left, AnalogAxis::X)),
+                20000,
+            ),
+            ((0, Control::analog_button(Button::L2)), 123),
         ]
         .into(),
     );

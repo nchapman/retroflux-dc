@@ -1,12 +1,10 @@
 //! A host that lends its device sees what one that takes pixels does. Either
 //! way that is Vulkan's, or OpenGL ES's if `RETROFLUX_DC_GPU` is `gles`.
 use native_retroflux_dc::{Core, REVERSE};
-use retroflux_audio::AudioRecorder;
-use retroflux_core::{AvInfo, AvSink, VideoSink};
 use retroflux_libretro::{HardwareApi, OffscreenVideo};
-use retroflux_sdk::{Api, Content, NativeSession};
-use retroflux_test_host::{LatestAv, TestHost};
-use retroflux_video::FrameRecorder;
+use retroflux_sdk::host::{AvSink, VideoSink};
+use retroflux_sdk::{Api, AvInfo, Content, Load, NativeSession};
+use retroflux_test_host::{AudioRecorder, FrameRecorder, LatestAv, TestHost};
 use std::fs;
 
 #[path = "probes/chd.rs"]
@@ -33,7 +31,7 @@ fn load<V: VideoSink, A: AvSink>(disc: &[u8], video: V, av: A) -> Host<V, A> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("disc.chd");
     fs::write(&path, disc).unwrap();
-    let session = NativeSession::<Core>::load_path(&path, &[], &[]).unwrap();
+    let session = NativeSession::<Core>::load(Load::path(&path)).unwrap();
     TestHost::from_session(session, video, AudioRecorder::default(), av)
 }
 

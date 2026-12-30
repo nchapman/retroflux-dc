@@ -127,7 +127,7 @@ comparisons, keep captures private, and treat work counts as leads, not time.
   one real store per step. For a CPU, observe at the bus, resolve physical
   aliases at access time, and leave unknown instruction PCs absent. Keep
   `retroflux-trace` optional; never ship a diagnostic build as the export.
-- The no-content probe rejects cartridge inputs. When the core can load a
-  cartridge, add `--workload` to the probe with the [bounded reader](https://github.com/nchapman/retroflux/blob/194efc530349aa5b44739b788c2f1c30e0092122/docs/native-workloads.md).
-  Supply a bounded ZIP resolver matching Lab. Use `bench:suite` on frozen,
-  verified routes for gameplay timing. Never commit workload JSON.
+- The bar benchmark accepts no content. For a CHD, pass `Load::path` to
+  `bench::run` or use the [replay profiler](profiling.md) for restored windows
+  and per-frame counters. Use `bench:suite` on frozen, verified routes for
+  gameplay timing. Never commit workload JSON.

@@ -71,8 +71,9 @@ layout, input checksum and length, then makes three fresh power-on passes:
 3. A separate profile build collects work counters during the same untimed
    verification. A mismatch discards the combined result.
 
-The pinned SDK's `bench::replay_digest` accepts only byte-backed or empty
-content. For CHD paths the `retroflux.dc.profile.v1` digest covers initial AV,
+The SDK's `bench::replay_digest` supports CHD paths but always starts at
+power-on. To verify restored windows and full replays the same way, the
+`retroflux.dc.profile.v1` digest covers initial AV,
 every presentation (including skipped steps), PCM, current AV and configuration
 count, then serialized state, system RAM, battery and RTC. It is **not** the
 SDK benchmark digest. Compare only like captures. The named route covers

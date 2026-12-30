@@ -9,14 +9,16 @@ use crate::{
 use display::{DISPLAY, Guest, Lender};
 use retroflux_dc_gpu::Picture;
 use retroflux_sdk::{
-    AvInfo, Button, Content, Control, CoreError, CoreInfo, CoreOption, Device, Emulator, Firmware,
-    FrameContext, Geometry, InputDescriptor, Joypad, Output, PathContent, Step, StereoSample,
-    Video,
+    AnalogAxis, AnalogStick, AvInfo, Button, Control, CoreError, CoreInfo, CoreOption, Emulator,
+    FrameContext, Geometry, InputDescriptor, Joypad, JoypadPort, LoadConfig, LoadContent, Output,
+    Step, StereoSample, Video,
 };
 
 use std::cell::Cell;
 
 mod display;
+#[cfg(test)]
+mod peripherals;
 
 // Flycast reports reset SPG timing at load, before IP reprograms it.
 const RESET_FIELD_CYCLES: u32 = 263 * (858 * 400 / 27);
@@ -40,31 +42,9 @@ struct Console {
     /// It draws on a device of its own.
     opened: bool,
     av: AvInfo,
-    last_rumble: u16,
+    /// Last accepted strength. Reset and restore must reassert even a stop.
+    motor: retroflux_sdk::MotorState,
     audio: Vec<[i16; 2]>,
-    /// Which part of the memory card to compare next. `None`: all of it.
-    card_part: Option<usize>,
-}
-
-/// The parts that a memory card is compared in, one for each frame. Both cards
-/// together are as large as the cache of a small host, so comparing them for
-/// every frame slows down everything else.
-const CARD_PARTS: usize = 16;
-
-const fn button(key: Button, description: &'static str) -> InputDescriptor {
-    InputDescriptor {
-        port: 0,
-        control: key.control(),
-        description,
-    }
-}
-
-const fn analog(index: u32, id: u32) -> Control {
-    Control {
-        device: Device::Analog,
-        index,
-        id,
-    }
 }
 
 fn stick(x: i16, y: i16) -> [i16; 2] {
@@ -115,18 +95,17 @@ fn holds(shared: &[Cell<u8>], bytes: &[u8]) -> bool {
         let differ = |all, (a, b): (&Cell<u8>, &u8)| all | (a.get() ^ b);
         a.iter().zip(b).fold(0, differ) == 0
     };
-    shared.chunks(256).zip(bytes.chunks(256)).all(same)
+    shared.len() == bytes.len() && shared.chunks(256).zip(bytes.chunks(256)).all(same)
 }
 
 impl Console {
     fn new(dc: Dreamcast) -> Self {
         Self {
-            last_rumble: 0,
+            motor: Default::default(),
             dc: Guest::new(dc),
             lender: None,
             opened: false,
             audio: Vec::new(),
-            card_part: None,
             av: AvInfo {
                 geometry: Geometry {
                     width: 640,
@@ -161,35 +140,32 @@ impl Console {
     }
 
     fn step(&mut self, frame: &mut FrameContext<'_>) -> Result<(), CoreError> {
-        // SDK save RAM, not the checkpoint, owns persistence. Hosts normally
-        // replace the card before the machine starts or goes on from a state.
-        // One that does so at another time is noticed a few frames later.
-        let (shared, card) = (frame.save_ram(), self.dc.vmu());
-        let part = self.card_part.map_or(0..card.len(), |part| {
-            let size = card.len() / CARD_PARTS;
-            part * size..(part + 1) * size
-        });
-        self.card_part = Some(self.card_part.map_or(0, |part| (part + 1) % CARD_PARTS));
-        let same = shared.len() == card.len() && holds(&shared[part.clone()], &card[part]);
-        if !same {
-            let card: Vec<u8> = frame.save_ram().iter().map(Cell::get).collect();
+        // Any host byte may change between fields. Check the whole card before
+        // Maple reads it or a guest write publishes the entire image back.
+        let shared = frame.save_ram();
+        if !holds(shared, self.dc.vmu()) {
+            let card: Vec<u8> = shared.iter().map(Cell::get).collect();
             if !self.dc.load_vmu(&card) {
                 return Err("invalid A1 VMU size".into());
             }
         }
         let pad = frame.joypad(0);
-        let [x, y] = stick(frame.input(0, analog(0, 0)), frame.input(0, analog(0, 1)));
-        let axis = |key: Button| trigger(frame.input(0, analog(2, key as u32)), pad.pressed(key));
+        let left = |axis| frame.input(0, Control::analog(AnalogStick::Left, axis));
+        let [x, y] = stick(left(AnalogAxis::X), left(AnalogAxis::Y));
+        let axis = |key| {
+            trigger(
+                frame.input(0, Control::analog_button(key)),
+                pad.pressed(key),
+            )
+        };
         self.dc
             .set_input(buttons(pad), x, y, axis(Button::L2), axis(Button::R2));
         #[cfg(feature = "profile")]
         let start = self.dc.ticks();
         self.run_field(frame)?;
         let strength = self.dc.rumble();
-        if strength != self.last_rumble {
-            frame.set_rumble(0, retroflux_sdk::RumbleMotor::Strong, strength);
-            self.last_rumble = strength;
-        }
+        self.motor
+            .submit(frame, 0, retroflux_sdk::RumbleMotor::Strong, strength);
         if self.dc.take_saved() {
             frame.copy_save_ram_from(self.dc.vmu())?;
         }
@@ -261,65 +237,52 @@ impl Emulator for Core {
     const NEED_FULLPATH: bool = true;
     const STATE_BYTES: usize = STATE_SIZE;
     const OPTIONS: &'static [CoreOption] = &[
-        CoreOption {
-            key: CPU,
-            description: "CPU (interpreter = slower, exact timing, reload required)",
-            default: "recompiler",
-            values: &["recompiler", "interpreter"],
-        },
+        CoreOption::new(
+            CPU,
+            "CPU (interpreter = slower, exact timing, reload required)",
+            "recompiler",
+            &["recompiler", "interpreter"],
+        )
+        .labels(&["Recompiler", "Interpreter"])
+        .startup_only(),
         #[cfg(feature = "timing-controls")]
         crate::system::controls::OPTION,
     ];
-    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[
-        CPU,
-        #[cfg(feature = "timing-controls")]
-        crate::system::controls::OPTION.key,
-    ];
     const ATOMIC_RESTORE: bool = true;
-    const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &[
-        button(Button::B, "A"),
-        button(Button::A, "B"),
-        button(Button::Y, "X"),
-        button(Button::X, "Y"),
-        button(Button::Start, "Start"),
-        button(Button::Up, "Up"),
-        button(Button::Down, "Down"),
-        button(Button::Left, "Left"),
-        button(Button::Right, "Right"),
-        button(Button::L2, "L Trigger"),
-        button(Button::R2, "R Trigger"),
-        InputDescriptor {
-            port: 0,
-            control: analog(0, 0),
-            description: "Stick X",
-        },
-        InputDescriptor {
-            port: 0,
-            control: analog(0, 1),
-            description: "Stick Y",
-        },
+    const JOYPAD_PORTS: &'static [JoypadPort] = &[
+        JoypadPort::Pad("Dreamcast Controller"),
+        JoypadPort::Disconnected,
+        JoypadPort::Disconnected,
+        JoypadPort::Disconnected,
     ];
 
-    fn load(content: Content<'_>) -> Result<Self, CoreError> {
-        match content {
-            Content::None => Ok(Self(Mode::Fixture(Machine::default()))),
-            Content::Bytes(_) => Err("Dreamcast needs a CHD path".into()),
-        }
-    }
-    // The program that runs without a disc has no CPU to choose.
-    fn load_configured(content: Content<'_>, _: &[(&str, &str)]) -> Result<Self, CoreError> {
-        Self::load(content)
-    }
-    fn load_path(
-        content: PathContent,
-        options: &[(&str, &str)],
-        _: Firmware<'_>,
-    ) -> Result<Self, CoreError> {
-        let mut dc = Dreamcast::from_chd_file(content.file)?;
+    const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &[
+        InputDescriptor::button(0, Button::B, "A"),
+        InputDescriptor::button(0, Button::A, "B"),
+        InputDescriptor::button(0, Button::Y, "X"),
+        InputDescriptor::button(0, Button::X, "Y"),
+        InputDescriptor::button(0, Button::Start, "Start"),
+        InputDescriptor::button(0, Button::Up, "Up"),
+        InputDescriptor::button(0, Button::Down, "Down"),
+        InputDescriptor::button(0, Button::Left, "Left"),
+        InputDescriptor::button(0, Button::Right, "Right"),
+        InputDescriptor::button(0, Button::L2, "L Trigger"),
+        InputDescriptor::button(0, Button::R2, "R Trigger"),
+        InputDescriptor::analog(0, AnalogStick::Left, AnalogAxis::X, "Stick X"),
+        InputDescriptor::analog(0, AnalogStick::Left, AnalogAxis::Y, "Stick Y"),
+    ];
+
+    fn load(content: LoadContent<'_>, config: LoadConfig<'_>) -> Result<Self, CoreError> {
+        let mut dc = match content {
+            // The program that runs without a disc has no CPU to choose.
+            LoadContent::None => return Ok(Self(Mode::Fixture(Machine::default()))),
+            LoadContent::Bytes(_) => return Err("Dreamcast needs a CHD path".into()),
+            LoadContent::Path(content) => Dreamcast::from_chd_file(content.file)?,
+        };
         // Hosts that forbid generated code get the interpreter anyway.
-        dc.recompile(options.contains(&(CPU, "recompiler")));
+        dc.recompile(config.option(CPU) == Some("recompiler"));
         #[cfg(feature = "timing-controls")]
-        dc.configure_timing(options)?;
+        dc.configure_timing(config.options())?;
         Ok(Self(Mode::Console(Box::new(Console::new(dc)))))
     }
     fn system_ram(&self) -> &[u8] {
@@ -387,19 +350,20 @@ impl Emulator for Core {
                     return Err("invalid Dreamcast padding".into());
                 }
                 c.dc.restore_state(state)?;
-                c.card_part = None;
+                c.motor.invalidate();
             }
         }
         Ok(())
     }
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), CoreError> {
         match &mut self.0 {
             Mode::Console(c) => {
                 c.dc.reset();
-                c.card_part = None;
+                c.motor.invalidate();
             }
             Mode::Fixture(m) => *m = Machine::default(),
         }
+        Ok(())
     }
     fn av_info(&self) -> AvInfo {
         match &self.0 {
@@ -475,7 +439,7 @@ mod tests {
     fn timing_controls_are_startup_only_and_opt_in() {
         let timing = "retroflux_dc_timing";
         let enabled = cfg!(feature = "timing-controls");
-        assert_eq!(Core::STARTUP_ONLY_OPTIONS.contains(&timing), enabled);
+        assert!(Core::OPTIONS.iter().all(|option| option.startup_only));
         assert_eq!(
             Core::OPTIONS
                 .iter()

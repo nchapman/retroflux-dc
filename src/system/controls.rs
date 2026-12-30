@@ -3,11 +3,11 @@ use super::Dreamcast;
 use crate::frontend::CPU;
 use retroflux_sdk::CoreOption;
 
-pub(crate) const OPTION: CoreOption = CoreOption {
-    key: "retroflux_dc_timing",
-    description: "Lab timing control (interpreter only, reload required)",
-    default: "exact",
-    values: &[
+pub(crate) const OPTION: CoreOption = CoreOption::new(
+    "retroflux_dc_timing",
+    "Lab timing control (interpreter only, reload required)",
+    "exact",
+    &[
         "exact",
         "sh4-cost-95",
         "sh4-cost-105",
@@ -18,7 +18,8 @@ pub(crate) const OPTION: CoreOption = CoreOption {
         "aica-99",
         "aica-101",
     ],
-};
+)
+.startup_only();
 
 /// Scale work, retaining fractions across even one-cycle instructions. The
 /// scheduler needs the inverse: when can this device next raise an interrupt?
