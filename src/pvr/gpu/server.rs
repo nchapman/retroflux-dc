@@ -360,23 +360,6 @@ impl Gpu {
         answer.recv().unwrap().unwrap()
     }
 
-    /// Whether the last render decoded a texture in advance.
-    pub fn decodes(&self) -> bool {
-        self.ask(|drawer| !drawer.items.is_empty())
-    }
-
-    /// Leave room for this many decoded texels.
-    pub fn limit_textures(&self, texels: u32) {
-        self.start(move |seat| {
-            seat.start_over();
-            let Seat::Own(home) = seat else { return };
-            home.drawer.capacity = texels;
-        })
-        .recv()
-        .unwrap()
-        .unwrap();
-    }
-
     /// Have the device fail as if it was lost.
     pub fn lose(&self) {
         self.ask(|drawer| drawer.painter.as_mut().unwrap().fail());

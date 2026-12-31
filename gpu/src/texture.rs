@@ -1,8 +1,5 @@
 //! What the guest calls a texture, as far as decoding it goes.
 
-/// Texels that one item decodes. Matches the shader.
-pub const ITEM: u32 = 1024;
-
 /// Everything that decides which texels memory decodes to. Palettes apply
 /// when drawing, so that changing one leaves the texture alone.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -11,9 +8,6 @@ pub struct Texture {
     tcw: u32,
     stride: u32,
 }
-
-/// Matches `Item` in the shader.
-pub type Item = [u32; 6];
 
 impl Texture {
     /// What a material's words say, given the register for the stride.
@@ -143,7 +137,7 @@ impl Texture {
     }
 
     /// The bytes that decoding reads, as a start and a length that may run past
-    /// the end of memory. Mirrors `level` and `raw` in the shader.
+    /// the end of memory.
     #[must_use]
     pub fn extent(self) -> (usize, usize) {
         let before = self.start(0);
@@ -169,26 +163,49 @@ impl Texture {
         };
         (self.base(), len as usize)
     }
-
-    /// List what decodes all of it to texel `at` and on.
-    pub fn decode(self, at: u32, items: &mut Vec<Item>) {
-        let mut level = |lod, start, count| {
-            for first in (0..count).step_by(ITEM as usize) {
-                items.push([self.size, self.tcw, self.stride, lod, first, at + start]);
-            }
-        };
-        if self.mipped() {
-            for lod in 0..=self.width().ilog2() {
-                let side = self.width() >> lod;
-                level(lod, before(side), side * side);
-            }
-        } else {
-            level(0, 0, self.area());
-        }
-    }
 }
 
 /// Texels ahead of the mip level with this many to a side.
 fn before(side: u32) -> u32 {
     3 + (side * side - 1) / 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_changes_the_texels_tells_textures_apart() {
+        let paletted = |bank: u32| Texture::new(0o22, 5 << 27 | bank << 21, 640);
+        assert_eq!(paletted(1), paletted(0x3f));
+        // Filtering, wrapping and blending apply when drawing.
+        assert_eq!(Texture::new(0o22, 0, 0), Texture::new(!0o55, 0, 0));
+        let strided = |stride: usize| Texture::new(0o22, 3 << 25, stride);
+        assert_ne!(strided(320), strided(640));
+        let twiddled = |stride: usize| Texture::new(0o22, 1 << 25, stride);
+        assert_eq!(twiddled(320), twiddled(640));
+    }
+
+    /// Games keep textures right in front of the picture. One that seemed to
+    /// reach into it would have every render wait for the last.
+    #[test]
+    fn a_texture_ends_with_its_last_texel() {
+        let len = |tsp, tcw| Texture::new(tsp, tcw, 640).extent().1;
+        let (large, compressed, mipped) = (0o77, 1 << 30, 1 << 31);
+        for (format, bytes) in [(1, 2 << 20), (3, 2 << 20), (5, 1 << 19), (6, 1 << 20)] {
+            assert_eq!(len(large, format << 27), bytes, "format {format}");
+        }
+        // After 2 KiB of codebook, an index is for 4, 16 or 8 texels.
+        for (format, indices) in [(1, 1 << 18), (5, 1 << 16), (6, 1 << 17)] {
+            let tcw = format << 27 | compressed;
+            assert_eq!(len(large, tcw), 2048 + indices, "format {format}");
+        }
+        // The levels of 1, 2 and 4 to a side come after three unused texels.
+        assert_eq!(len(0, 1 << 27 | mipped), (3 + 1 + 4 + 16 + 64) * 2);
+        assert_eq!(len(0, 1 << 27 | mipped | compressed), 2048 + 6 + 16);
+        // The last row is no longer than the texture is wide.
+        let planar = 1 << 27 | 3 << 25;
+        assert_eq!(len(0o62, planar), (31 * 640 + 512) * 2);
+        assert_eq!(len(0o72, planar), (31 * 640 + 1024) * 2);
+    }
 }

@@ -1,5 +1,5 @@
 //! A device of the core's own, for hosts that only take pixels.
-use crate::{Result, SOFTWARE_GPU};
+use crate::{Features, Result, SOFTWARE_GPU};
 use retroflux_graphics::Acceleration;
 use retroflux_graphics::vulkan::{
     VkContext, acceleration,
@@ -56,6 +56,7 @@ impl Drop for Handles {
 /// destroy their objects before dropping this.
 pub struct Own {
     context: VkContext,
+    features: Features,
     _handles: Handles,
 }
 
@@ -70,7 +71,7 @@ impl Own {
         };
         let instance = handles.instance.clone();
         let (gpu, family) = choose(&instance)?;
-        let device = create_device(&instance, gpu, family)?;
+        let (device, features) = create_device(&instance, gpu, family)?;
         handles.device = Some(device.clone());
         // SAFETY: the family has the one queue that was asked for.
         let queue = unsafe { device.get_device_queue(family, 0) };
@@ -88,6 +89,7 @@ impl Own {
         };
         Ok(Self {
             context,
+            features,
             _handles: handles,
         })
     }
@@ -96,6 +98,12 @@ impl Own {
     #[must_use]
     pub fn context(&self) -> &VkContext {
         &self.context
+    }
+
+    /// What its device was asked for.
+    #[must_use]
+    pub fn features(&self) -> Features {
+        self.features
     }
 }
 
@@ -181,11 +189,28 @@ fn choose(instance: &Instance) -> Result<(vk::PhysicalDevice, u32)> {
     }
 }
 
-fn create_device(instance: &Instance, gpu: vk::PhysicalDevice, family: u32) -> Result<Device> {
+fn create_device(
+    instance: &Instance,
+    gpu: vk::PhysicalDevice,
+    family: u32,
+) -> Result<(Device, Features)> {
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
         .queue_priorities(&[1.])];
-    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+    // Drivers without a GPU take far more than two samples, and blur what has
+    // its natural size.
+    // SAFETY: the device belongs to the live instance.
+    let anisotropy = unsafe {
+        acceleration(&instance.get_physical_device_properties(gpu)) != Acceleration::Software
+            && instance
+                .get_physical_device_features(gpu)
+                .sampler_anisotropy
+                != 0
+    };
+    let enabled = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(anisotropy);
+    let mut info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queues)
+        .enabled_features(&enabled);
     // SAFETY: the device belongs to the live instance, and everything that
     // `info` refers to lives until the call returns.
     unsafe {
@@ -195,6 +220,7 @@ fn create_device(instance: &Instance, gpu: vk::PhysicalDevice, family: u32) -> R
         if has(&extensions, vk::KHR_PORTABILITY_SUBSET_NAME) {
             info = info.enabled_extension_names(&names);
         }
-        Ok(instance.create_device(gpu, &info, None)?)
+        let device = instance.create_device(gpu, &info, None)?;
+        Ok((device, Features { anisotropy }))
     }
 }

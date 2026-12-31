@@ -1,6 +1,6 @@
 //! One interface to either kind of device.
 use crate::{
-    Frame, GlesContext, Pixels, Result, SOFTWARE_GPU, VkContext,
+    Features, Frame, GlesContext, Pixels, Result, SOFTWARE_GPU, VkContext,
     gles::{Own as GlesOwn, Painter as GlesPainter},
     vulkan::{Own as VkOwn, Painter as VkPainter},
 };
@@ -21,8 +21,8 @@ pub enum Api {
 /// The device that every method of a [`Painter`] must be given.
 #[derive(Clone, Copy)]
 pub enum Context<'a> {
-    /// Vulkan.
-    Vulkan(&'a VkContext),
+    /// Vulkan, and what its device was asked for.
+    Vulkan(&'a VkContext, Features),
     /// OpenGL ES 3.1, current on this thread.
     Gles(&'a GlesContext),
 }
@@ -32,7 +32,7 @@ impl Context<'_> {
     #[must_use]
     pub fn is_too_slow(self) -> bool {
         let acceleration = match self {
-            Self::Vulkan(context) => context.acceleration(),
+            Self::Vulkan(context, _) => context.acceleration(),
             Self::Gles(context) => context.acceleration(),
         };
         acceleration == Acceleration::Software && std::env::var_os(SOFTWARE_GPU).is_none()
@@ -76,7 +76,7 @@ impl Own {
     #[must_use]
     pub fn context(&self) -> Context<'_> {
         match &self.0 {
-            OwnKind::Vulkan(own) => Context::Vulkan(own.context()),
+            OwnKind::Vulkan(own) => Context::Vulkan(own.context(), own.features()),
             OwnKind::Gles(own) => Context::Gles(own.context()),
         }
     }
@@ -95,7 +95,7 @@ enum Kind {
 macro_rules! either {
     ($self:expr, $context:expr, |$painter:ident, $device:ident| $body:expr) => {
         match ($self, $context) {
-            (Kind::Vulkan($painter), Context::Vulkan($device)) => $body,
+            (Kind::Vulkan($painter), Context::Vulkan($device, _)) => $body,
             (Kind::Gles($painter), Context::Gles($device)) => $body,
             _ => panic!("another device"),
         }
@@ -103,13 +103,11 @@ macro_rules! either {
 }
 
 impl Painter {
-    /// Leave room for this many decoded texels.
-    ///
     /// # Errors
     /// If the device lacks something, such as memory.
-    pub fn new(context: Context<'_>, texels: u32) -> Result<Self> {
+    pub fn new(context: Context<'_>) -> Result<Self> {
         Ok(Self(match context {
-            Context::Vulkan(c) => Kind::Vulkan(Box::new(VkPainter::new(c, texels)?)),
+            Context::Vulkan(c, has) => Kind::Vulkan(Box::new(VkPainter::new(c, has)?)),
             Context::Gles(c) => Kind::Gles(Box::new(GlesPainter::new(c)?)),
         }))
     }
@@ -142,7 +140,7 @@ impl Painter {
     /// Outside of video memory, or while drawing.
     pub fn write_ram(&mut self, context: Context<'_>, at: usize, bytes: &[u8]) {
         match (&mut self.0, context) {
-            (Kind::Vulkan(painter), Context::Vulkan(_)) => painter.write_ram(at, bytes),
+            (Kind::Vulkan(painter), Context::Vulkan(..)) => painter.write_ram(at, bytes),
             (Kind::Gles(painter), Context::Gles(_)) => painter.write_ram(at, bytes),
             _ => panic!("another device"),
         }
@@ -178,7 +176,7 @@ impl Painter {
     /// While drawing.
     pub fn read(&mut self, context: Context<'_>) -> Result<Pixels> {
         match (&mut self.0, context) {
-            (Kind::Vulkan(painter), Context::Vulkan(_)) => {
+            (Kind::Vulkan(painter), Context::Vulkan(..)) => {
                 let mut out = Vec::new();
                 painter.read(&mut out);
                 Ok(out.into())
@@ -195,7 +193,7 @@ impl Painter {
     /// If the device is lost.
     pub fn nudge(&mut self, context: Context<'_>) -> Result<bool> {
         match (&mut self.0, context) {
-            (Kind::Vulkan(painter), Context::Vulkan(c)) => painter.nudge(c).map(|()| true),
+            (Kind::Vulkan(painter), Context::Vulkan(c, _)) => painter.nudge(c).map(|()| true),
             _ => Ok(false),
         }
     }
@@ -206,7 +204,7 @@ impl Painter {
     /// If the device is lost or stuck.
     pub fn rest(&mut self, context: Context<'_>) -> Result<()> {
         match (&mut self.0, context) {
-            (Kind::Vulkan(painter), Context::Vulkan(c)) => painter.rest(c),
+            (Kind::Vulkan(painter), Context::Vulkan(c, _)) => painter.rest(c),
             // The host can have its context back while that still draws.
             (Kind::Gles(painter), Context::Gles(c)) => painter.finish(c),
             _ => panic!("another device"),
@@ -237,7 +235,7 @@ impl Painter {
     #[must_use]
     pub fn destroy(self, context: Context<'_>) -> bool {
         match (self.0, context) {
-            (Kind::Vulkan(painter), Context::Vulkan(c)) => painter.destroy(c),
+            (Kind::Vulkan(painter), Context::Vulkan(c, _)) => painter.destroy(c),
             (Kind::Gles(painter), Context::Gles(c)) => {
                 painter.destroy(c);
                 true

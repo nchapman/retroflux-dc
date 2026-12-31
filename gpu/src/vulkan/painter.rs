@@ -1,11 +1,13 @@
 //! Draws one scene at a time and reads it back.
 use super::{
-    memory::{Access, Buffer, Image, kinds, whole},
+    memory::{Access, Buffer, Image, kinds},
     shaders,
+    textures::{Loader, Read, Stock, Texture as Held, every_level},
 };
 use crate::{
-    Frame, GLOBALS, RAM, Result, State, Step, TABLES, VERTEX,
-    shaders::{DECODE, DRAW, constants},
+    Features, Frame, GLOBALS, Result, State, Step, TABLES, Texture, VERTEX,
+    shaders::{DRAW, constants},
+    textures::{Color, Palette, Store, Textures, Want},
 };
 use naga::ShaderStage;
 use retroflux_graphics::vulkan::{
@@ -14,6 +16,7 @@ use retroflux_graphics::vulkan::{
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
+    ops::Range,
     time::Duration,
 };
 use vk::BufferUsageFlags as Usage;
@@ -40,32 +43,51 @@ struct Target {
     framebuffers: [vk::Framebuffer; 2],
 }
 
-/// Indices into the descriptor sets. The first three are what a draw binds.
+/// Indices into the layouts of descriptor sets. The first two have one set
+/// each.
 const INPUTS: usize = 0;
 const SECONDARY: usize = 1;
-const MEMORY: usize = 2;
-const DECODER: usize = 3;
+const TEXTURES: usize = 2;
+
+/// Entries of a frame's tables that are for fog. The rest is the palette.
+const FOG_BYTES: usize = 128 * 4;
+/// Where a frame's globals have these.
+const PALETTE_FORMAT: usize = 88;
+const STRIDE: usize = 92;
+
+/// The bits of the TSP word that have a texture filtered, and the one of them
+/// that takes two passes.
+const SMOOTH: u32 = 0x6000;
+const TWO_PASSES: u32 = 0x4000;
+const TEXTURED: u32 = 1 << 3;
+
+/// The words of a `Material` that matter here.
+type Material = [u32; 8];
+
+/// Vertices of a step that need no other textures than the first of them.
+struct Piece {
+    step: usize,
+    range: Range<u32>,
+    set: vk::DescriptorSet,
+}
 
 /// Draws scenes on the device it was created on, which all of its methods must
 /// be given. Dropping it leaks what it holds; `destroy` does not.
 pub struct Painter {
     device: vk::Device,
-    set_layouts: [vk::DescriptorSetLayout; 4],
+    set_layouts: [vk::DescriptorSetLayout; 3],
     pool: vk::DescriptorPool,
     sets: Vec<vk::DescriptorSet>,
     /// Whether the sets refer to the present buffers and images.
     bound: bool,
     layout: vk::PipelineLayout,
-    decoder_layout: vk::PipelineLayout,
-    decoder: vk::Pipeline,
     /// By whether the target is deep, then whether to clear the color, then the
     /// depth.
     passes: [[[vk::RenderPass; 2]; 2]; 2],
     vertex: vk::ShaderModule,
-    fragments: HashMap<[u32; 5], vk::ShaderModule>,
-    /// By fixed state, whether every texture is decoded in advance and whether
-    /// the target is deep.
-    pipelines: HashMap<(State, bool, bool), vk::Pipeline>,
+    fragments: HashMap<[u32; 4], vk::ShaderModule>,
+    /// By fixed state, and whether the target is deep.
+    pipelines: HashMap<(State, bool), vk::Pipeline>,
     commands: vk::CommandPool,
     drawing: Work,
     waking: Work,
@@ -75,11 +97,16 @@ pub struct Painter {
     materials: Buffer,
     volumes: Buffer,
     bins: Buffer,
-    items: Buffer,
-    /// The guest's video memory.
-    ram: Buffer,
-    /// Decoded textures.
-    texels: Buffer,
+    /// What textures are copied from.
+    staging: Buffer,
+    textures: Textures<Held>,
+    /// Lives as long as the painter, once made.
+    stock: Option<Stock>,
+    /// For draws that read no texture, or only one.
+    blank: Option<Read>,
+    blank_texture: Option<Held>,
+    blank_is_new: bool,
+    pieces: Vec<Piece>,
     picture: Buffer,
     /// Something to write to when there is nothing to draw.
     idle: Buffer,
@@ -153,11 +180,9 @@ impl Work {
 }
 
 impl Painter {
-    /// Leave room for this many decoded texels.
-    ///
     /// # Errors
     /// If the device lacks something, such as memory.
-    pub fn new(context: &VkContext, texels: u32) -> Result<Self> {
+    pub fn new(context: &VkContext, features: Features) -> Result<Self> {
         let storage = |access| Buffer::new(Usage::STORAGE_BUFFER, access);
         let mut painter = Self {
             device: context.device().handle(),
@@ -166,8 +191,6 @@ impl Painter {
             sets: Vec::new(),
             bound: false,
             layout: Default::default(),
-            decoder_layout: Default::default(),
-            decoder: Default::default(),
             passes: Default::default(),
             vertex: Default::default(),
             fragments: HashMap::new(),
@@ -181,16 +204,20 @@ impl Painter {
             materials: storage(Access::Write),
             volumes: storage(Access::Write),
             bins: storage(Access::Write),
-            items: storage(Access::Write),
-            ram: storage(Access::Write),
-            texels: storage(Access::None),
+            staging: Buffer::new(Usage::TRANSFER_SRC, Access::Write),
+            textures: Textures::default(),
+            stock: None,
+            blank: None,
+            blank_texture: None,
+            blank_is_new: true,
+            pieces: Vec::new(),
             picture: Buffer::new(Usage::TRANSFER_DST, Access::Read),
             idle: Buffer::new(Usage::TRANSFER_DST, Access::None),
             target: Target::default(),
             deepens: deepens(context),
             failed: false,
         };
-        if let Err(e) = painter.create(context, texels) {
+        if let Err(e) = painter.create(context, features) {
             // Nothing was submitted, so it cannot be stuck.
             let _ = painter.destroy(context);
             return Err(e);
@@ -199,8 +226,7 @@ impl Painter {
     }
 
     /// Everything that does not depend on what is drawn.
-    fn create(&mut self, context: &VkContext, texels: u32) -> Result<()> {
-        check_limits(context, texels)?;
+    fn create(&mut self, context: &VkContext, features: Features) -> Result<()> {
         let device = context.device();
         let kinds = kinds(context);
         for (buffer, size) in [
@@ -210,14 +236,19 @@ impl Painter {
             (&mut self.materials, 1 << 16),
             (&mut self.volumes, 1 << 14),
             (&mut self.bins, 1 << 14),
-            (&mut self.items, 1 << 14),
-            (&mut self.ram, RAM),
-            (&mut self.texels, texels.max(1) as usize * 4),
+            (&mut self.staging, 1 << 20),
             (&mut self.idle, 256),
         ] {
             buffer.allocate(device, &kinds, size)?;
         }
         self.create_sets(device)?;
+        let layout = self.set_layouts[TEXTURES];
+        let stock = self
+            .stock
+            .insert(Stock::new(context, layout, features.anisotropy));
+        let blank = Loader(device, stock).create(Color::Number, [1, 1], 1)?;
+        self.blank_texture = Some(blank);
+        self.blank = Some((blank.view(), stock.sampler(device, 0, false, false)?));
         let formats = [COLOR, DEEP]
             .into_iter()
             .take(1 + usize::from(self.deepens));
@@ -230,7 +261,6 @@ impl Painter {
         }
         let vertex = shaders::compile(&DRAW, ShaderStage::Vertex, "vertex", &[])?;
         self.vertex = shaders::module(device, &vertex)?;
-        self.create_decoder(device)?;
         let pool = vk::CommandPoolCreateInfo::default()
             .queue_family_index(context.family())
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -263,27 +293,27 @@ impl Painter {
                 .stage_flags(stage)
         };
         let storage = |n, stage| entry(n, Type::STORAGE_BUFFER, stage);
-        let (fragment, compute) = (Stage::FRAGMENT, Stage::COMPUTE);
-        let bindings: [&[_]; 4] = [
+        let fragment = Stage::FRAGMENT;
+        let bindings: [&[_]; 3] = [
             &[
                 entry(0, Type::UNIFORM_BUFFER, Stage::VERTEX | fragment),
                 storage(1, fragment),
-                storage(2, fragment),
+                storage(2, Stage::VERTEX | fragment),
                 storage(3, fragment),
                 storage(4, fragment),
             ],
             &[entry(0, Type::SAMPLED_IMAGE, fragment)],
-            &[storage(0, fragment), storage(1, fragment)],
             &[
-                storage(0, compute),
-                storage(1, compute),
-                storage(2, compute),
+                entry(0, Type::SAMPLED_IMAGE, fragment),
+                entry(1, Type::SAMPLED_IMAGE, fragment),
+                entry(2, Type::SAMPLER, fragment),
+                entry(3, Type::SAMPLER, fragment),
             ],
         ];
         let sizes = [
             (Type::UNIFORM_BUFFER, 1),
             (Type::SAMPLED_IMAGE, 1),
-            (Type::STORAGE_BUFFER, 9),
+            (Type::STORAGE_BUFFER, 4),
         ]
         .map(|(ty, count)| {
             vk::DescriptorPoolSize::default()
@@ -291,7 +321,7 @@ impl Painter {
                 .descriptor_count(count)
         });
         let pool = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(4)
+            .max_sets(TEXTURES as u32)
             .pool_sizes(&sizes);
         // SAFETY: the pool has room for exactly these sets, and each handle is
         // recorded for `destroy`.
@@ -303,30 +333,11 @@ impl Painter {
             self.pool = device.create_descriptor_pool(&pool, None)?;
             let info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(self.pool)
-                .set_layouts(&self.set_layouts);
+                .set_layouts(&self.set_layouts[..TEXTURES]);
             self.sets = device.allocate_descriptor_sets(&info)?;
-            let (draw, decode) = self.set_layouts.split_at(DECODER);
-            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(draw);
+            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&self.set_layouts);
             self.layout = device.create_pipeline_layout(&info, None)?;
-            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(decode);
-            self.decoder_layout = device.create_pipeline_layout(&info, None)?;
         }
-        Ok(())
-    }
-
-    fn create_decoder(&mut self, device: &Device) -> Result<()> {
-        let code = shaders::compile(&DECODE, ShaderStage::Compute, "decode", &[])?;
-        let module = shaders::module(device, &code)?;
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(shaders::stage(module, vk::ShaderStageFlags::COMPUTE))
-            .layout(self.decoder_layout);
-        // SAFETY: the layout has every binding of the shader, whose module is
-        // no longer needed afterwards.
-        self.decoder = unsafe {
-            let made = device.create_compute_pipelines(Default::default(), &[info], None);
-            device.destroy_shader_module(module, None);
-            made.map_err(|(_, e)| e)?[0]
-        };
         Ok(())
     }
 
@@ -342,7 +353,7 @@ impl Painter {
     /// Outside of video memory, or while drawing.
     pub fn write_ram(&mut self, at: usize, bytes: &[u8]) {
         assert!(!self.drawing.pending, "video memory is in use");
-        self.ram.write(at, bytes);
+        self.textures.write(at, bytes);
     }
 
     /// Start drawing. Call `finish` next.
@@ -368,6 +379,8 @@ impl Painter {
         assert!(!frame.dithers || self.deepens, "ask `dithers` first");
         let device = self.device(context);
         let commands = self.drawing.begin(device)?;
+        self.plan(device, frame)?;
+        let stock = self.stock.as_ref().expect("made with the painter");
         self.globals.write(0, frame.globals);
         self.tables.write(0, frame.tables);
         for (buffer, bytes) in [
@@ -375,7 +388,7 @@ impl Painter {
             (&mut self.materials, frame.materials),
             (&mut self.volumes, frame.volumes),
             (&mut self.bins, frame.bins),
-            (&mut self.items, bytemuck::cast_slice(frame.items)),
+            (&mut self.staging, &stock.staged),
         ] {
             if bytes.len() > buffer.size {
                 buffer.allocate(device, &kinds(context), bytes.len().next_power_of_two())?;
@@ -391,14 +404,100 @@ impl Painter {
         }
         for step in frame.steps {
             if let Step::Draw(state, _) = step {
-                self.prepare(device, *state, frame.decoded)?;
+                self.prepare(device, *state)?;
             }
         }
-        if !frame.items.is_empty() {
-            self.decode(device, commands, frame.items.len() as u32);
-        }
+        let stock = self.stock.as_ref().expect("made with the painter");
+        stock.record(device, commands, self.staging.handle);
         self.record(device, commands, frame);
         self.drawing.submit(context)
+    }
+
+    /// Have every texture, and split the steps where those change.
+    fn plan(&mut self, device: &Device, frame: &Frame<'_>) -> Result<()> {
+        let word = |at: usize| {
+            let bytes = frame.globals[at..][..4].try_into().expect("four bytes");
+            u32::from_ne_bytes(bytes)
+        };
+        let palette = Palette {
+            format: word(PALETTE_FORMAT),
+            colors: bytemuck::pod_collect_to_vec(&frame.tables[FOG_BYTES..]),
+        };
+        let stock = self.stock.as_mut().expect("made with the painter");
+        let blank = self.blank.expect("made with the painter");
+        // The first scene has to give this its layout.
+        if self.blank_is_new {
+            self.blank_is_new = false;
+        } else {
+            stock.begin(device)?;
+        }
+        self.textures.begin(&mut Loader(device, stock), palette);
+        self.pieces.clear();
+        let vertices: &[[u32; VERTEX / 4]] = bytemuck::cast_slice(frame.vertices);
+        let materials: &[Material] = bytemuck::cast_slice(frame.materials);
+        for (step, what) in frame.steps.iter().enumerate() {
+            let Step::Draw(state, range) = what else {
+                continue;
+            };
+            let mut start = range.start;
+            let mut last: Option<[Option<Read>; 2]> = None;
+            while start < range.end {
+                let which = vertices[start as usize][VERTEX / 4 - 1] as usize;
+                let next = frame.runs.get(which + 1);
+                let end = next.map_or(range.end, |next| next.start.min(range.end));
+                assert!(start < end, "the materials are out of order");
+                let &[pcw, tsp0, tcw0, tsp1, tcw1, _, _, flags] = &materials[which];
+                let mut reads = [None; 2];
+                if pcw & TEXTURED != 0 {
+                    for (side, words) in [[tsp0, tcw0], [tsp1, tcw1]].into_iter().enumerate() {
+                        if side == 0 || state.two_volume {
+                            let [tsp, tcw] = words;
+                            let texture = Texture::new(tsp, tcw, 0);
+                            let want = Want {
+                                // Flycast has the colors of others looked up
+                                // in advance.
+                                numbers: side == 0
+                                    && texture.paletted()
+                                    && !texture.mipped()
+                                    && !texture.compressed()
+                                    && tsp & TWO_PASSES == 0,
+                                packed: flags >> (5 + side) & 1 != 0,
+                            };
+                            let loader = &mut Loader(device, stock);
+                            let found = self.textures.find(loader, words, word(STRIDE), want)?;
+                            let smooth = tsp & SMOOTH != 0 && !want.numbers;
+                            let mipped = texture.mipped() && flags & 7 != 4;
+                            let sampler = stock.sampler(device, tsp, smooth, mipped)?;
+                            reads[side] = Some((found.view(), sampler));
+                        }
+                    }
+                }
+                // Whatever reads none can go with any.
+                let fits = last.is_some_and(|last| {
+                    let mut both = last.iter().zip(&reads);
+                    both.all(|(a, b)| a.is_none() || b.is_none() || a == b)
+                });
+                if fits {
+                    let all = last.as_mut().expect("something fits it");
+                    for (all, read) in all.iter_mut().zip(reads) {
+                        *all = all.or(read);
+                    }
+                } else {
+                    last = Some(reads);
+                    self.pieces.push(Piece {
+                        step,
+                        range: start..start,
+                        set: vk::DescriptorSet::null(),
+                    });
+                }
+                let piece = self.pieces.last_mut().expect("just added");
+                piece.range.end = end;
+                let reads = last.expect("just set").map(|read| read.unwrap_or(blank));
+                piece.set = stock.set(device, reads)?;
+                start = end;
+            }
+        }
+        Ok(())
     }
 
     /// Wait until the picture is drawn.
@@ -493,22 +592,28 @@ impl Painter {
             &mut self.materials,
             &mut self.volumes,
             &mut self.bins,
-            &mut self.items,
-            &mut self.ram,
-            &mut self.texels,
+            &mut self.staging,
             &mut self.picture,
             &mut self.idle,
         ] {
             buffer.release(device);
         }
         self.target.release(device);
+        if let Some(mut stock) = self.stock {
+            let mut loader = Loader(device, &mut stock);
+            self.textures.destroy(&mut loader);
+            if let Some(blank) = self.blank_texture {
+                loader.delete(blank);
+            }
+            stock.release(device);
+        }
         // SAFETY: nothing is pending, and null handles are ignored.
         unsafe {
             for work in [&self.drawing, &self.waking] {
                 device.destroy_fence(work.done, None);
             }
             device.destroy_command_pool(self.commands, None);
-            for &pipeline in self.pipelines.values().chain([&self.decoder]) {
+            for &pipeline in self.pipelines.values() {
                 device.destroy_pipeline(pipeline, None);
             }
             for &module in self.fragments.values().chain([&self.vertex]) {
@@ -517,9 +622,7 @@ impl Painter {
             for pass in self.passes.into_iter().flatten().flatten() {
                 device.destroy_render_pass(pass, None);
             }
-            for layout in [self.layout, self.decoder_layout] {
-                device.destroy_pipeline_layout(layout, None);
-            }
+            device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             for layout in self.set_layouts {
                 device.destroy_descriptor_set_layout(layout, None);
@@ -575,11 +678,6 @@ impl Painter {
             (INPUTS, 2, whole(&self.materials)),
             (INPUTS, 3, whole(&self.volumes)),
             (INPUTS, 4, whole(&self.bins)),
-            (MEMORY, 0, whole(&self.ram)),
-            (MEMORY, 1, whole(&self.texels)),
-            (DECODER, 0, whole(&self.ram)),
-            (DECODER, 1, whole(&self.items)),
-            (DECODER, 2, whole(&self.texels)),
         ];
         let image = [vk::DescriptorImageInfo::default()
             .image_view(self.target.copy.view)
@@ -612,12 +710,12 @@ impl Painter {
     }
 
     /// Have a pipeline for this state.
-    fn prepare(&mut self, device: &Device, state: State, decoded: bool) -> Result<()> {
+    fn prepare(&mut self, device: &Device, state: State) -> Result<()> {
         let deep = self.target.deep;
-        if self.pipelines.contains_key(&(state, decoded, deep)) {
+        if self.pipelines.contains_key(&(state, deep)) {
             return Ok(());
         }
-        let fixed = constants(state, decoded);
+        let fixed = constants(state);
         let fragment = match self.fragments.entry(fixed.map(|(_, on)| on)) {
             Entry::Occupied(module) => *module.get(),
             Entry::Vacant(place) => {
@@ -659,7 +757,7 @@ impl Painter {
             // order. The guest numbers the comparisons as Vulkan does.
             .depth_compare_op(vk::CompareOp::from_raw(i32::from(state.depth & 7)));
         self.pipelines.insert(
-            (state, decoded, deep),
+            (state, deep),
             create_pipeline(
                 device,
                 (self.layout, self.passes[usize::from(deep)][0][0]),
@@ -670,37 +768,6 @@ impl Painter {
             )?,
         );
         Ok(())
-    }
-
-    /// Record the decoding of the first `items`.
-    fn decode(&self, device: &Device, commands: vk::CommandBuffer, items: u32) {
-        let compute = vk::PipelineBindPoint::COMPUTE;
-        let written = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ)];
-        // SAFETY: recording has begun, everything bound is live until the
-        // commands are done, and the shader checks what it indexes.
-        unsafe {
-            device.cmd_bind_pipeline(commands, compute, self.decoder);
-            device.cmd_bind_descriptor_sets(
-                commands,
-                compute,
-                self.decoder_layout,
-                0,
-                &[self.sets[DECODER]],
-                &[],
-            );
-            device.cmd_dispatch(commands, items, 1, 1);
-            device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &written,
-                &[],
-                &[],
-            );
-        }
     }
 
     /// Record every step, then the copy to where the CPU can read it.
@@ -717,8 +784,9 @@ impl Painter {
         }
         let mut fresh = true;
         let mut clear_depth = true;
-        let mut steps = frame.steps.iter().peekable();
-        while let Some(step) = steps.peek() {
+        let mut steps = frame.steps.iter().enumerate().peekable();
+        let mut pieces = self.pieces.iter().peekable();
+        while let Some((_, step)) = steps.peek() {
             debug_assert!(
                 !matches!(step, Step::Cast(..) | Step::Darken(_)),
                 "the scene asks `casts` first"
@@ -738,20 +806,34 @@ impl Painter {
             let clear = into == 0 && std::mem::take(&mut fresh);
             let clears = [clear, std::mem::take(&mut clear_depth)];
             self.begin_pass(device, commands, into, clears);
-            while let Some(Step::Draw(state, range)) = steps.next_if(|s| match s {
+            while let Some((at, Step::Draw(state, _))) = steps.next_if(|(_, s)| match s {
                 Step::Draw(s, _) => {
                     usize::from(s.writes_secondary()) == into && s.reads_secondary() == from
                 }
                 _ => false,
             }) {
-                let pipeline = self.pipelines[&(*state, frame.decoded, target.deep)];
-                let count = range.end - range.start;
+                let pipeline = self.pipelines[&(*state, target.deep)];
                 // SAFETY: a pass is open that suits the pipeline, whose
-                // inputs `begin_pass` bound. `draw` checked the range.
+                // inputs `begin_pass` bound all of but the textures. Those and
+                // the pieces are of this frame, whose ranges `draw` checked.
                 unsafe {
                     let graphics = vk::PipelineBindPoint::GRAPHICS;
                     device.cmd_bind_pipeline(commands, graphics, pipeline);
-                    device.cmd_draw(commands, count, 1, range.start, 0);
+                    while let Some(Piece { range, set, .. }) = pieces.next_if(|p| p.step == at) {
+                        let sets = [*set];
+                        let layout = self.layout;
+                        let first = TEXTURES as u32;
+                        device.cmd_bind_descriptor_sets(
+                            commands,
+                            graphics,
+                            layout,
+                            first,
+                            &sets,
+                            &[],
+                        );
+                        let count = range.end - range.start;
+                        device.cmd_draw(commands, count, 1, range.start, 0);
+                    }
                 }
                 if state.feeds_itself() {
                     break;
@@ -805,7 +887,7 @@ impl Painter {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.layout,
                 0,
-                &self.sets[..DECODER],
+                &self.sets,
                 &[],
             );
             device.cmd_bind_vertex_buffers(commands, 0, &[self.vertices.handle], &[0]);
@@ -916,7 +998,7 @@ fn dithered(color: [u16; 4], x: usize, y: usize) -> u32 {
 
 /// When, and how, something is used.
 #[derive(Clone, Copy)]
-struct Moment(vk::PipelineStageFlags, vk::AccessFlags);
+pub(super) struct Moment(vk::PipelineStageFlags, vk::AccessFlags);
 
 impl Moment {
     const START: Self = Self(
@@ -926,7 +1008,7 @@ impl Moment {
 }
 
 /// How an image is used, and the layout that this takes.
-type Use = (vk::ImageLayout, Moment);
+pub(super) type Use = (vk::ImageLayout, Moment);
 const DRAWN: Use = (
     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     Moment(
@@ -937,7 +1019,7 @@ const DRAWN: Use = (
         ),
     ),
 );
-const SAMPLED: Use = (
+pub(super) const SAMPLED: Use = (
     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     Moment(
         vk::PipelineStageFlags::FRAGMENT_SHADER,
@@ -951,7 +1033,7 @@ const COPIED_FROM: Use = (
         vk::AccessFlags::TRANSFER_READ,
     ),
 );
-const COPIED_TO: Use = (
+pub(super) const COPIED_TO: Use = (
     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
     Moment(
         vk::PipelineStageFlags::TRANSFER,
@@ -959,22 +1041,34 @@ const COPIED_TO: Use = (
     ),
 );
 
-fn transition(
+fn transition(device: &Device, commands: vk::CommandBuffer, image: vk::Image, from: Use, to: Use) {
+    transition_all(device, commands, &[image], from, to);
+}
+
+pub(super) fn transition_all(
     device: &Device,
     commands: vk::CommandBuffer,
-    image: vk::Image,
+    images: &[vk::Image],
     (old, from): Use,
     (new, to): Use,
 ) {
-    let barrier = vk::ImageMemoryBarrier::default()
-        .image(image)
-        .old_layout(old)
-        .new_layout(new)
-        .src_access_mask(from.1)
-        .dst_access_mask(to.1)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .subresource_range(whole(vk::ImageAspectFlags::COLOR));
+    if images.is_empty() {
+        return;
+    }
+    let barriers: Vec<_> = images
+        .iter()
+        .map(|&image| {
+            vk::ImageMemoryBarrier::default()
+                .image(image)
+                .old_layout(old)
+                .new_layout(new)
+                .src_access_mask(from.1)
+                .dst_access_mask(to.1)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(every_level())
+        })
+        .collect();
     // SAFETY: recording has begun, no pass is open, and the painter follows
     // each of its images from one use to the next.
     unsafe {
@@ -985,26 +1079,9 @@ fn transition(
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &[barrier],
+            &barriers,
         );
     }
-}
-
-/// What Vulkan guarantees is less than any GPU made this decade has.
-fn check_limits(context: &VkContext, texels: u32) -> Result<()> {
-    // SAFETY: the physical device belongs to the live instance.
-    let limits = unsafe {
-        context
-            .instance()
-            .get_physical_device_properties(context.physical())
-            .limits
-    };
-    if limits.max_per_stage_descriptor_storage_buffers < 6
-        || u64::from(limits.max_storage_buffer_range) < u64::from(texels) * 4
-    {
-        return Err("the GPU cannot reach enough memory at once".into());
-    }
-    Ok(())
 }
 
 /// Vulkan does not guarantee this of `DEEP`.

@@ -35,6 +35,8 @@ var<immediate> here: Here;
 @group(1) @binding(3) var sampler0: sampler;
 @group(1) @binding(4) var sampler1: sampler;
 
+fn gouraud(material: u32) -> bool { return (PCW & 2u) != 0u; }
+
 fn fog_pair(i: u32) -> u32 { return tables[i >> 2u][i & 3u]; }
 
 // The color of a palette number that was sampled.
@@ -98,11 +100,12 @@ fn fragment(in: Varying) -> @location(0) vec4f {
         shadow = in_shadow(here.bins, in.pos.xy, in.z);
         if REJECTS && here.side != 0u && shadow != (here.side == 2u) { discard; }
     }
+    let scale = select(1.0, in.z, gouraud(in.material));
     var c: vec4f;
     if TWO_VOLUME && shadow {
-        c = shade(PCW, TSP1, TCW1, PUNCH, in.color1 * w, in.offset1 * w, t1, in.z);
+        c = shade(PCW, TSP1, TCW1, PUNCH, in.color1, in.offset1 / scale, t1, in.z, scale);
     } else {
-        c = shade(PCW, TSP0, TCW0, PUNCH, in.color0 * w, in.offset0 * w, t, in.z);
+        c = shade(PCW, TSP0, TCW0, PUNCH, in.color0, in.offset0 / scale, t, in.z, scale);
     }
     if PUNCH {
         if u32(floor(saturate(c.a) * 255.0 + 0.5)) < g.alpha_ref { discard; }

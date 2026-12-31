@@ -725,82 +725,6 @@ fn filtered_argb8888_palette_colors_round_like_unpacked_bytes() {
     }
 }
 
-#[test]
-fn textures_look_the_same_decoded_in_advance_or_while_drawing() {
-    let mut p = Pvr::default();
-    let mut vram = noisy_vram();
-    regs(
-        &mut p,
-        &mut vram,
-        &[(0x13c, 1), (0x68, 63 << 16), (0x6c, 31 << 16), (0xe4, 31)],
-    );
-    for entry in 0..1024u32 {
-        let color = entry.wrapping_mul(0x9e37_79b9);
-        p.write(0x1000 + entry * 4, color, &mut vram);
-    }
-    // The second has no room for decoded textures.
-    let mut machines = [p.clone(), p].map(|mut p| {
-        p.set_gpu(Gpu::spawn().unwrap());
-        p
-    });
-    if filters_itself(&mut machines[0]) {
-        // It always decodes in advance. The next test covers that.
-        return;
-    }
-    machines[1].gpu().limit_textures(1);
-    // A machine keeps track of what the GPU has of its own memory.
-    let mut memories = [vram.clone(), vram];
-    let mut distinct = std::collections::BTreeSet::<u32>::new();
-    let mut altered = 0;
-    for case in 0..8 * 16 * 3 {
-        let (format, flags, size) = (case % 8, case / 8 % 16, case / 128);
-        let size = [6 << 3, 4, 5 << 3 | 5][size as usize];
-        // Any palette, and memory that an earlier texture may have used.
-        let bank = if matches!(format, 5 | 6) {
-            case % 64
-        } else {
-            0
-        };
-        let tcw = flags >> 2 << 30 | format << 27 | (flags & 3) << 25 | bank << 21 | 0x1000;
-        let (_, uv, step) = sweep(size, tcw);
-        // Mipmaps from the larger levels down to the last.
-        let sweeps = [(0, 1.), (1 << 13, 1.), (1 << 13, 8.), (1 << 13, 128.)];
-        let count = if tcw >> 31 == 0 { 2 } else { 4 };
-        for (filter, scale) in sweeps.into_iter().take(count) {
-            let t = textured_corner(size | filter, tcw, uv, step.map(|n| n * scale));
-            let mut before = Vec::new();
-            // Again as it was, with another palette, then with new memory.
-            for change in 0..4u32 {
-                let pictures = [0, 1].map(|i| {
-                    let mut pass = ta::Pass::default();
-                    pass.triangles = vec![t.clone()].into();
-                    let p = &mut machines[i];
-                    p.write(0x108, (case + change / 2) % 4, &mut memories[i]);
-                    p.draw_now(&mut memories[i], &[pass]).pixels.into_vec()
-                });
-                assert!(
-                    pictures[0] == pictures[1],
-                    "tcw {tcw:08x} size {size:02x} filter {filter:x} scale {scale} change {change}"
-                );
-                altered += u32::from(change == 3 && pictures[0] != before);
-                distinct.extend(&pictures[0]);
-                [before, _] = pictures;
-                if change == 2 {
-                    // Most of the smallest texture, or of a codebook.
-                    for vram in &mut memories {
-                        for b in &mut vram.written(0x8000, 0x700)[0x8000..0x8700] {
-                            *b ^= case as u8 | 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert!(distinct.len() > 1000, "{}", distinct.len());
-    assert!(altered > 400, "{altered}");
-    assert_eq!(machines.map(|mut p| p.gpu().decodes()), [true, false]);
-}
-
 /// Every way that a texture can be laid out, on one level at a time so that it
 /// does not matter how a device filters.
 #[cfg(target_os = "linux")]
@@ -1283,9 +1207,9 @@ fn linear_filter_weighs_unquantized_channels() {
 }
 
 #[test]
-fn linear_filter_rounds_its_result_to_a_sixteenth_of_a_level() {
-    // Measured with GL 4.1 on an M4 Max: the four products are summed exactly
-    // and rounded once. 255 * 132 / 256 is 131.484, which becomes 131.5.
+fn a_filtered_texel_next_to_a_tie_rounds_as_in_flycast() {
+    // Flycast's fragment shader with GL 4.1 on an M4 Max, blending 0 and 255:
+    // 132 of 256 steps are 131.484, and give 131.
     let (mut p, mut v) = setup();
     if filters_itself(&mut p) {
         return;
@@ -1293,7 +1217,27 @@ fn linear_filter_rounds_its_result_to_a_sixteenth_of_a_level() {
     v[..4].copy_from_slice(&[0, 0, 255, 255]);
     let at = (0.5 + 132. / 256.) / 8.;
     let got = texel(&p, &v, 1 << 13, 0x1400_0000, [at, 0.0625]);
-    assert_eq!(got & 255, 132, "{got:08x}");
+    assert_eq!(got & 255, 131, "{got:08x}");
+}
+
+#[test]
+fn fog_that_replaces_a_gouraud_color_is_what_the_texture_modulates() {
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    // Red for table fog, and a picture without a border.
+    let red = (0xb0, 0x00ff_0000);
+    regs(&mut p, &mut v, &[red, (0xec, 0xa4), (0xf0, 0x11)]);
+    v[0x40000..0x40800].fill(0xff);
+    strip(
+        &mut p,
+        &mut v,
+        [0x8000000a, 7 << 29, 1 << 29 | 3 << 22 | 1 << 6, 0x04008000],
+        0xff00_ff00,
+        0.1,
+    );
+    render(&mut p, &mut v);
+    let pixel = p.image().unwrap().pixels[0];
+    assert_eq!(pixel & 0xff_ffff, 0xff_0000, "{pixel:08x}");
 }
 
 #[test]
@@ -1327,7 +1271,9 @@ fn planar_colors_repeat_their_bits_and_twiddled_ones_are_divided() {
     // Flycast converts planar textures to 8 bits a channel by repeating bits.
     // It uploads twiddled ones packed, where 3/31 and 7/31 are 25 and 58, and
     // 11/63 is 45, of 255.
-    let (p, mut v) = setup();
+    let (mut p, mut v) = setup();
+    // Drivers of OpenGL ES widen packed colors in their own way.
+    let tolerance = u8::from(filters_itself(&mut p));
     const PLANAR: u32 = 1 << 26;
     for (format, stored, planar, twiddled) in [
         (0, 0x8000 | 3 << 10 | 7 << 5 | 3, 0xff18_3918, 0xff19_3a19),
@@ -1340,7 +1286,8 @@ fn planar_colors_repeat_their_bits_and_twiddled_ones_are_divided() {
         for (order, expected) in [(PLANAR, planar), (0, twiddled)] {
             for filter in [0, 1 << 13] {
                 let got = texel(&p, &v, filter, format << 27 | order, [0.5; 2]);
-                assert_eq!(got, expected, "{format} {order:x} {filter:x}: {got:08x}");
+                let near = alike(got, expected, tolerance);
+                assert!(near, "{format} {order:x} {filter:x}: {got:08x}");
             }
         }
     }
@@ -1380,6 +1327,8 @@ fn a_rendered_565_texture_stays_packed_as_flycast_keeps_it() {
 #[test]
 fn palettes_repeat_their_bits_only_where_flycast_looks_them_up_in_its_shader() {
     let (mut p, v) = setup();
+    // With OpenGL ES the shader also looks up those of the first two kinds.
+    let tolerance = u8::from(filters_itself(&mut p));
     for (kind, stored, shader, packed) in [
         (0, 0x8000 | 3 << 10 | 7 << 5 | 3, 0xff18_3918, 0xff19_3a19),
         (1, 3 << 11 | 11 << 5 | 7, 0xff18_2c39, 0xff19_2d3a),
@@ -1399,7 +1348,8 @@ fn palettes_repeat_their_bits_only_where_flycast_looks_them_up_in_its_shader() {
             (1 << 13, 1 << 31, packed),
         ] {
             let got = texel(&p, &v, filter, 6 << 27 | layout, [0.5; 2]);
-            assert_eq!(got, expected, "{kind} {filter:x} {layout:x}: {got:08x}");
+            let near = alike(got, expected, tolerance);
+            assert!(near, "{kind} {filter:x} {layout:x}: {got:08x}");
         }
     }
 }

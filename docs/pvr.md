@@ -190,18 +190,19 @@ about three draws per frame. It applies culling and minimum-Z sorting, keeps
 opaque and punch-through before translucent geometry, and draws a two-volume
 polygon once per side when the sides blend differently.
 
-`gpu/src/pvr.wgsl` shades for Vulkan and `gpu/src/gles/draw.wgsl` for OpenGL ES. Depth is reciprocal W scaled by a power of two in a
-32-bit float buffer. Colors and texture coordinates are multiplied by it and
-divided per pixel. Filtering is trilinear
-with up to two taps along the longer axis, as the reference recordings use.
+`gpu/src/pvr.wgsl` shades for Vulkan and `gpu/src/gles/draw.wgsl` for OpenGL ES.
+Depth is reciprocal W scaled by a power of two in a 32-bit float buffer. Texture
+coordinates and Gouraud colors are multiplied by it and divided per pixel; flat
+colors are left alone, as in Flycast. A texture modulates a color before that
+division. Flycast's source has it the other way around, but the order shows in
+the last bit, and only this one gave its exact pictures on a Mac.
 
-For Vulkan, `gpu/src/decode.wgsl` turns a texture into one word per texel the first time a
-scene uses it, whether it is VQ, twiddled, planar, strided, paletted, YUV422 or
-mipmapped. The words keep the guest's precision, and paletted ones hold the
-index, so palette writes cost nothing. `gpu/textures.rs` decodes a texture again
-when any page under it has been uploaded since. When a scene has more textures
-than fit, `pvr.wgsl` reads all of them from VRAM through the same
-`texture.wgsl`, with the same result.
+`gpu/src/textures.rs` decodes textures on the CPU for both, and each keeps them
+as real textures that the GPU filters. With Vulkan, `gpu/src/vulkan/textures.rs`
+uploads them ahead of the pass and leaves ARGB1555, RGB565 and ARGB4444 packed
+where the device can filter that. A draw also ends where the next one needs
+other textures. Palettes that Flycast looks up in its shader are looked up in
+ours, so changing one costs no upload.
 
 With Vulkan, shadow volumes are tested per fragment against a list of volume triangles for
 each 32×32 tile. A volume closes with the last triangle of a header whose
@@ -228,19 +229,12 @@ sorted whole, by their farthest vertex, not per pixel. One departs from it: a
 user clip that excludes its rectangle applies to shadow volumes as it does to
 polygons, where Flycast leaves such volumes unclipped.
 
-Filtered samples are rounded as the reference's sampler does it. Measured with
-GL 4.1 on an M4 Max over 65536 random points: weights have 8 bits, the four
-products are summed and rounded once, to steps of 1/4080 for 4- and 8-bit
-channels and 1-bit alpha, 1/4092 for 5-bit and 1/4095 for 6-bit ones. The last
-two differ in fewer than 4 of 10000 samples, close to ties. Palettes that
-Flycast looks up in its shader get one tap, full weights and no rounding.
-
 The recordings set `reicast_anisotropic_filtering=4`, which is 2x: Flycast's
-libretro options hold the position in the list of choices, not the number. The
-two taps follow the longest of four steps in texels: one pixel right, one down,
-and both diagonals times 0.6875. That factor is a fit to 1500 random footprints,
-of which 1132 have both taps within 2/256 of a texel. The rest are not matched
-yet, and neither is the level of detail of 225 of them, by more than 0.02.
+libretro options hold the position in the list of choices, not the number. We
+ask for the same on a Vulkan device of our own. A device that belongs to the
+host has it off, because the SDK neither asks for `samplerAnisotropy` nor tells
+whether it is on, so slanted textures are blurrier there and differ from the
+reference.
 
 `retroflux_dc_screen_copy` decides whether a rendered screen also goes to VRAM.
 It does by default, as on the console. Flycast only does that with framebuffer

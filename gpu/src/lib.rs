@@ -17,6 +17,7 @@ mod painter;
 mod pixels;
 mod shaders;
 mod texture;
+mod textures;
 mod vulkan;
 
 pub use gles::Screen as GlesScreen;
@@ -26,7 +27,7 @@ pub use retroflux_graphics::{
     gles::{GlesContext, GlesFrame},
     vulkan::{VkContext, VkFrame},
 };
-pub use texture::{ITEM, Item, Texture};
+pub use texture::Texture;
 pub use vulkan::Screen as VkScreen;
 
 use retroflux_sdk::GraphicsError;
@@ -37,6 +38,14 @@ type Result<T> = std::result::Result<T, GraphicsError>;
 /// Set to accept a driver that draws on the CPU, as in CI. It is far too slow
 /// to play on.
 const SOFTWARE_GPU: &str = "RETROFLUX_DC_SOFTWARE_GPU";
+
+/// What a Vulkan device was asked for beyond what every one has. A host does not
+/// say, so with its device this is empty.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Features {
+    /// `samplerAnisotropy`.
+    pub anisotropy: bool,
+}
 
 /// Bytes of video memory.
 pub const RAM: usize = 8 << 20;
@@ -145,10 +154,6 @@ pub struct Frame<'a> {
     pub volumes: &'a [u8],
     /// Which volumes reach which tile.
     pub bins: &'a [u8],
-    /// The textures to decode first, an `Item` each.
-    pub items: &'a [Item],
-    /// Whether every texture has been decoded, or is about to be.
-    pub decoded: bool,
     /// What to draw.
     pub steps: &'a [Step],
     /// Leave the picture as Apple's OpenGL driver does in a 565 target: drawn
@@ -171,8 +176,6 @@ pub struct Picture {
 /// Bytes of a frame's `globals` and `tables`.
 const GLOBALS: usize = 96;
 const TABLES: usize = (128 + 1024) * 4;
-/// Every GPU can decode this many items at once.
-const MAX_ITEMS: usize = 65535;
 
 impl Frame<'_> {
     /// The painters index by these.
@@ -180,7 +183,6 @@ impl Frame<'_> {
         assert!(!self.size.contains(&0));
         assert_eq!(self.globals.len(), GLOBALS);
         assert_eq!(self.tables.len(), TABLES);
-        assert!(self.items.len() <= MAX_ITEMS);
         for step in self.steps {
             if let Step::Draw(_, range) | Step::Cast(_, range) | Step::Darken(range) = step {
                 let end = range.end as usize * VERTEX;

@@ -190,7 +190,7 @@ impl Image {
     }
 }
 
-pub(crate) fn whole(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+fn whole(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(aspect)
         .level_count(1)
@@ -216,6 +216,19 @@ fn allocate(
     needs: vk::MemoryRequirements,
     choices: &[Property],
 ) -> Result<vk::DeviceMemory> {
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(needs.size)
+        .memory_type_index(kind(kinds, needs, choices)?);
+    // SAFETY: the type exists, and the size is what the driver asked for.
+    Ok(unsafe { device.allocate_memory(&info, None)? })
+}
+
+/// The type of memory that has the first of these sets of properties.
+pub(crate) fn kind(
+    kinds: &Kinds,
+    needs: vk::MemoryRequirements,
+    choices: &[Property],
+) -> Result<u32> {
     let types = &kinds.memory_types[..kinds.memory_type_count as usize];
     let index = choices
         .iter()
@@ -225,9 +238,5 @@ fn allocate(
             })
         })
         .ok_or("the GPU has no suitable memory")?;
-    let info = vk::MemoryAllocateInfo::default()
-        .allocation_size(needs.size)
-        .memory_type_index(index as u32);
-    // SAFETY: the type exists, and the size is what the driver asked for.
-    Ok(unsafe { device.allocate_memory(&info, None)? })
+    Ok(index as u32)
 }

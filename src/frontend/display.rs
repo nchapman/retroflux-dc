@@ -4,7 +4,7 @@ use crate::{
     pvr::{Drawer, Gpu, Loan},
 };
 use retroflux_dc_gpu::{
-    Context, GlesContext, GlesFrame, GlesScreen, Picture, VkContext, VkFrame, VkScreen,
+    Context, Features, GlesContext, GlesFrame, GlesScreen, Picture, VkContext, VkFrame, VkScreen,
 };
 use retroflux_sdk::{
     CoreError, FrameContext, GlesRequirements, GlesVersion, GraphicsError, PixelFormat, Renderer,
@@ -81,7 +81,9 @@ impl Renderer<VkContext, Picture> for Display<VkScreen> {
     const REQUIREMENTS: VkRequirements = VkRequirements::GRAPHICS_COMPUTE;
 
     fn create(context: &VkContext) -> Result<Self, GraphicsError> {
-        Self::new(Context::Vulkan(context), || VkScreen::new(context))
+        Self::new(Context::Vulkan(context, Features::default()), || {
+            VkScreen::new(context)
+        })
     }
 
     fn render(&mut self, frame: VkFrame<'_>, picture: &Picture) -> Result<(), GraphicsError> {
@@ -89,7 +91,8 @@ impl Renderer<VkContext, Picture> for Display<VkScreen> {
     }
 
     fn destroy(mut self, context: &VkContext) {
-        self.maker.release(Context::Vulkan(context));
+        self.maker
+            .release(Context::Vulkan(context, Features::default()));
         self.screen.destroy(context);
     }
 }
@@ -191,7 +194,10 @@ impl Lender {
         let outcome = frame.with_renderer(&DISPLAY, |mut access| {
             let (maker, context) =
                 if let Some((display, context)) = access.get::<VkContext, Display<VkScreen>>() {
-                    (&mut display.maker, Context::Vulkan(context))
+                    (
+                        &mut display.maker,
+                        Context::Vulkan(context, Features::default()),
+                    )
                 } else if let Some((display, context)) =
                     access.get::<GlesContext, Display<GlesScreen>>()
                 {

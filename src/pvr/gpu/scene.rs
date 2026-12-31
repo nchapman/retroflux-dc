@@ -4,8 +4,7 @@ use super::super::{
     ta::{Color, Material, Pass, Triangle, Vertex},
     vram::Pages,
 };
-use super::textures::{ABSENT, Texture};
-use retroflux_dc_gpu::{Cast, Run, State, Step};
+use retroflux_dc_gpu::{Cast, Run, State, Step, Texture};
 
 /// Far beyond any game, these keep every buffer within the sizes that all GPUs
 /// allow and the work per pixel finite, whatever the guest submits.
@@ -34,10 +33,8 @@ enum Side {
     Shadowed,
 }
 
-/// Matches `Material` in the shader. The last two are where its textures are
-/// decoded.
-type Shading = [u32; 10];
-const TEXELS: usize = 8;
+/// Matches `Material` in the shader.
+type Shading = [u32; 8];
 /// Position, two texture coordinates, two base and offset colors, material.
 type Point = [u32; 12];
 
@@ -55,11 +52,7 @@ pub(super) struct Scene {
     pub volumes: Vec<[f32; 16]>,
     pub bins: Vec<u32>,
     pub steps: Vec<Step>,
-    /// Every texture that a material uses.
-    pub textures: Vec<Texture>,
-    /// The material and its side that each of them belongs to.
-    slots: Vec<(usize, usize)>,
-    /// Every page of VRAM that they can touch.
+    /// Every page of VRAM that a texture can touch.
     pub pages: Pages,
     order: Vec<(f32, u32)>,
     /// Triangles belong to the first pass of the render.
@@ -99,8 +92,6 @@ impl Scene {
         self.volumes.clear();
         self.bins.clear();
         self.steps.clear();
-        self.textures.clear();
-        self.slots.clear();
         self.pages.clear();
         self.full = false;
         for (index, pass) in passes.iter().enumerate() {
@@ -112,13 +103,6 @@ impl Scene {
         }
         if self.full {
             eprintln!("PVR: scene too large, some triangles were dropped");
-        }
-    }
-
-    /// Tell the materials where their textures are decoded, given in order.
-    pub fn place(&mut self, at: impl IntoIterator<Item = u32>) {
-        for (&(material, side), at) in self.slots.iter().zip(at) {
-            self.materials[material][TEXELS + side] = at;
         }
     }
 
@@ -256,8 +240,6 @@ impl Scene {
             a | b << 8 | c << 16 | d << 24,
             bins,
             m.list | (side as u32) << 3 | self.packed(m) << 5,
-            ABSENT,
-            ABSENT,
         ];
         if self.materials.last() != Some(&shading) {
             self.materials.push(shading);
@@ -270,8 +252,6 @@ impl Scene {
                     let texture = Texture::new(m.tsp[side], m.tcw[side], view.stride);
                     let (start, len) = texture.extent();
                     self.pages.cover(start, len);
-                    self.textures.push(texture);
-                    self.slots.push((self.materials.len() - 1, side));
                 }
             }
         }

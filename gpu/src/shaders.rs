@@ -25,11 +25,10 @@ pub(crate) fn shader(source: &str) -> Shader {
 pub(crate) static DRAW: LazyLock<Shader> = LazyLock::new(|| {
     shader(concat!(
         include_str!("common.wgsl"),
-        include_str!("texture.wgsl"),
         include_str!("pvr.wgsl")
     ))
 });
-/// Has the device filter textures.
+/// The same for OpenGL ES, with more of it fixed.
 pub(crate) static TEXTURED: LazyLock<Shader> = LazyLock::new(|| {
     shader(concat!(
         include_str!("common.wgsl"),
@@ -37,23 +36,16 @@ pub(crate) static TEXTURED: LazyLock<Shader> = LazyLock::new(|| {
     ))
 });
 pub(crate) static ROWS: LazyLock<Shader> = LazyLock::new(|| shader(include_str!("gles/rows.wgsl")));
-pub(crate) static DECODE: LazyLock<Shader> = LazyLock::new(|| {
-    shader(concat!(
-        include_str!("texture.wgsl"),
-        include_str!("decode.wgsl")
-    ))
-});
 pub(crate) static PRESENT: LazyLock<Shader> =
     LazyLock::new(|| shader(include_str!("present.wgsl")));
 
 /// What `pvr.wgsl` leaves open.
-pub(crate) fn constants(state: State, decoded: bool) -> [(&'static str, u32); 5] {
+pub(crate) fn constants(state: State) -> [(&'static str, u32); 4] {
     [
         ("REJECTS", state.rejects),
         ("SHADOWED", state.shadowed),
         ("TWO_VOLUME", state.two_volume),
         ("SECONDARY", state.reads_secondary()),
-        ("DECODED", decoded),
     ]
     .map(|(name, on)| (name, u32::from(on)))
 }
@@ -81,8 +73,8 @@ impl Shader {
 
 /// Every set of constants that a draw can have.
 #[cfg(test)]
-pub(crate) fn every_state() -> impl Iterator<Item = [(&'static str, u32); 5]> {
-    (0..32u8).map(|bits| {
+pub(crate) fn every_state() -> impl Iterator<Item = [(&'static str, u32); 4]> {
+    (0..16u8).map(|bits| {
         let bit = |n: u8| bits >> n & 1 != 0;
         let state = State {
             blend: (bits & 1) << 1,
@@ -93,6 +85,6 @@ pub(crate) fn every_state() -> impl Iterator<Item = [(&'static str, u32); 5]> {
             two_volume: bit(3),
             mark: None,
         };
-        constants(state, bit(4))
+        constants(state)
     })
 }

@@ -4,6 +4,7 @@ mod own;
 mod painter;
 mod present;
 mod shaders;
+mod textures;
 
 pub(crate) use own::Own;
 pub(crate) use painter::Painter;

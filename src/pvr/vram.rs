@@ -66,7 +66,8 @@ impl Pages {
         self.0[page / 64] >> (page % 64) & 1 != 0
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.0 == [0; PAGES / 64]
     }
 

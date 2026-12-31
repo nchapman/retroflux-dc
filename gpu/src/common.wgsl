@@ -1,5 +1,5 @@
 // PowerVR2 shading that does not depend on how a device gets its textures.
-// Whoever includes this has a `fog_pair`.
+// Whoever includes this has a `fog_pair` and a `gouraud`.
 
 struct Globals {
     size: vec2f,
@@ -55,12 +55,14 @@ struct Varying {
 @vertex
 fn vertex(v: In) -> Varying {
     let z = v.pos.z;
+    // Flat colors are the same at every vertex, and stay exact unscaled.
+    let k = select(1.0, z, gouraud(v.material));
     let ndc = v.pos.xy * 2.0 / g.size - 1.0;
     // Beyond 1 it would be clipped, but nothing is too near to be seen.
     return Varying(
         vec4f(ndc.x, -ndc.y, min(z * DEPTH_SCALE, 1.0), 1.0),
         vec4f(v.uv0, v.uv1) * z,
-        v.color0 * z, v.offset0 * z, v.color1 * z, v.offset1 * z,
+        v.color0 * k, v.offset0 * k, v.color1 * k, v.offset1 * k,
         z, v.material);
 }
 
@@ -111,13 +113,21 @@ fn clipped(pcw: u32, corners: u32, pos: vec2f) -> bool {
     return inside != (mode == 2u);
 }
 
-// Combine a base and offset color with what the texture has there, if any.
-fn shade(pcw: u32, tsp: u32, tcw: u32, punch: bool, base: vec4f, offset: vec4f, texel: vec4f, z: f32) -> vec4f {
-    var c = base;
+// Combine a base and offset color with what the texture has there, if any. The
+// base is still multiplied by `scale`. Flycast's shader divides it first, but
+// Apple's compiler has the texture modulate it before that, which rounds
+// differently.
+fn shade(pcw: u32, tsp: u32, tcw: u32, punch: bool, base: vec4f, offset: vec4f, texel: vec4f, z: f32, scale: f32) -> vec4f {
+    var scaled = base;
+    var over = scale;
     var t = texel;
-    if (tsp & (1u << 20u)) == 0u { c.a = 1.0; }
+    if (tsp & (1u << 20u)) == 0u { scaled.a = over; }
     let fogging = tsp >> 22u & 3u;
-    if fogging == 3u { c = vec4f(g.fog_color.rgb, fog(z)); }
+    if fogging == 3u {
+        scaled = vec4f(g.fog_color.rgb, fog(z));
+        over = 1.0;
+    }
+    var c = scaled / over;
     let textured = (pcw & 8u) != 0u;
     let bump = (tcw >> 27u & 7u) == 4u;
     let offsets = (pcw & 4u) != 0u && !bump;
@@ -131,9 +141,9 @@ fn shade(pcw: u32, tsp: u32, tcw: u32, punch: bool, base: vec4f, offset: vec4f, 
         }
         switch tsp >> 6u & 3u {
             case 0u: { c = t; }
-            case 1u: { c = vec4f(c.rgb * t.rgb, t.a); }
+            case 1u: { c = vec4f(scaled.rgb * t.rgb / over, t.a); }
             case 2u: { c = vec4f(mix(c.rgb, t.rgb, t.a), c.a); }
-            default: { c *= t; }
+            default: { c = scaled * t / over; }
         }
         if offsets { c = vec4f(c.rgb + offset.rgb, c.a); }
     }

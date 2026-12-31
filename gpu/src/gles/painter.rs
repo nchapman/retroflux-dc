@@ -7,11 +7,12 @@ use super::{
     shaders,
     shaders::{InPlace, Places},
     take_over,
-    textures::{Palette, Textures, first_color, numbered},
+    textures::{Gl, numbered},
 };
 use crate::{
     Cast, Frame, Pixels, RAM, Result, Run, State, Step, Texture, VERTEX,
     shaders::{ROWS, TEXTURED as TEXTURED_DRAW},
+    textures::{Palette, Textures, Want, first_color},
 };
 use retroflux_graphics::{
     Acceleration,
@@ -71,7 +72,7 @@ const BUMP: u32 = 4 << 27;
 const BEHIND: usize = 2;
 
 /// The words of a `Material` that matter here.
-type Material = [u32; 10];
+type Material = [u32; 8];
 
 /// Has the driver put the first row at the top and depth between 0 and 1, as
 /// every other API does. Without it most of the depths would round to the same.
@@ -403,7 +404,7 @@ pub(crate) struct Painter {
     /// With where the members of `Here` go, unless it does without them.
     programs: HashMap<Look, (glow::Program, Vec<Option<glow::UniformLocation>>)>,
     samplers: HashMap<Sampling, glow::Sampler>,
-    textures: Textures,
+    textures: Textures<glow::Texture>,
     moves: Moves,
     inputs: Option<glow::VertexArray>,
     vertices: Option<glow::Buffer>,
@@ -544,9 +545,7 @@ impl Painter {
             format: word(frame, PALETTE_FORMAT),
             colors: bytemuck::pod_collect_to_vec(&frame.tables[FOG_BYTES..]),
         };
-        // SAFETY: the context is current.
-        unsafe { gl.active_texture(glow::TEXTURE0) };
-        self.textures.begin(gl, palette);
+        self.textures.begin(&mut Gl::new(gl), palette);
         let actions = self.plan(gl, frame, word(frame, STRIDE))?;
         let actions = self
             .moves
@@ -649,7 +648,7 @@ impl Painter {
     pub fn destroy(mut self, context: &GlesContext) {
         let gl = context.gl();
         self.target.release(gl);
-        self.textures.destroy(gl);
+        self.textures.destroy(&mut Gl::new(gl));
         if let Some(pool) = self.pool.take() {
             pool.destroy(gl);
         }
@@ -833,8 +832,12 @@ impl Painter {
                 let mipped = look.words[side][1] & MIPPED != 0
                     && !look.punch
                     && Texture::new(tsp, tcw, 0).mipped();
+                let want = Want {
+                    numbers: look.numbers[side] != 0,
+                    packed: false,
+                };
                 textures[side] = Some((
-                    self.textures.find(gl, tsp, tcw, stride)?,
+                    self.textures.find(&mut Gl(gl), [tsp, tcw], stride, want)?,
                     if look.numbers[side] != 0 {
                         self.sampler(gl, tsp & !SMOOTH, false)?
                     } else {

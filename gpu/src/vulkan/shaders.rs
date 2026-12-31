@@ -10,6 +10,9 @@ use naga::{
 };
 use retroflux_graphics::vulkan::ash::{Device, vk};
 
+/// What a shader may declare: every Vulkan device has these, enabled or not.
+const CAPABILITIES: [spv::Capability; 2] = [spv::Capability::Shader, spv::Capability::ImageQuery];
+
 /// One entry point, with these constants set.
 pub(crate) fn compile(
     shader: &Shader,
@@ -31,7 +34,7 @@ pub(crate) fn compile(
         // Keep the numbers that the source gives them.
         fake_missing_bindings: true,
         // No device is asked for more. Without this, `pack4xU8` uses bytes.
-        capabilities: Some([spv::Capability::Shader].into_iter().collect()),
+        capabilities: Some(CAPABILITIES.into_iter().collect()),
         ..Default::default()
     };
     // MoltenVK does not notice when a name means something in Metal.
@@ -56,8 +59,7 @@ pub(crate) fn stage(
 ) -> vk::PipelineShaderStageCreateInfo<'static> {
     let name = match stage {
         vk::ShaderStageFlags::VERTEX => c"vertex",
-        vk::ShaderStageFlags::FRAGMENT => c"fragment",
-        _ => c"decode",
+        _ => c"fragment",
     };
     vk::PipelineShaderStageCreateInfo::default()
         .stage(stage)
@@ -68,7 +70,7 @@ pub(crate) fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaders::{DECODE, DRAW, PRESENT, every_state};
+    use crate::shaders::{DRAW, PRESENT, every_state};
 
     /// Fails if this declares what no device was asked for.
     fn check(code: &[u32]) {
@@ -80,7 +82,8 @@ mod tests {
             .take_while(|op| op[0] == OP_CAPABILITY)
             .map(|op| op[1])
             .collect();
-        assert_eq!(declared, [spv::Capability::Shader as u32]);
+        let known = CAPABILITIES.map(|capability| capability as u32);
+        assert!(declared.iter().all(|n| known.contains(n)), "{declared:?}");
     }
 
     #[test]
@@ -93,7 +96,6 @@ mod tests {
                 check(&compile(&DRAW, stage, entry, &constants).unwrap());
             }
         }
-        check(&compile(&DECODE, ShaderStage::Compute, "decode", &[]).unwrap());
         check(&compile(&PRESENT, ShaderStage::Vertex, "vertex", &[]).unwrap());
         check(&compile(&PRESENT, ShaderStage::Fragment, "fragment", &[]).unwrap());
     }

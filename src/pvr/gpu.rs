@@ -2,7 +2,6 @@
 //! VRAM; the GPU only holds scratch copies that one render uses and drops.
 mod scene;
 mod server;
-mod textures;
 
 use super::{
     Pvr, Surface,
@@ -16,35 +15,18 @@ use scene::{Scene, View};
 #[cfg(test)]
 pub(super) use server::NUDGE;
 pub(crate) use server::{Gpu, Loan};
-use textures::Textures;
 
 type Result<T> = std::result::Result<T, GraphicsError>;
 
 /// Draws for one machine at a time, on the device that every method is given.
 /// Call `release` before dropping it, unless the device is gone.
+#[derive(Default)]
 pub(crate) struct Drawer {
     /// Made when there is something to draw, and again after any failure.
     painter: Option<Painter>,
     /// Matches that of the memory that the painter has a copy of.
     memory: u64,
-    /// How many decoded texels to keep.
-    capacity: u32,
-    textures: Textures,
-    items: Vec<textures::Item>,
     scene: Scene,
-}
-
-impl Default for Drawer {
-    fn default() -> Self {
-        Self {
-            painter: None,
-            memory: 0,
-            capacity: textures::CAPACITY,
-            textures: Textures::default(),
-            items: Vec::new(),
-            scene: Scene::default(),
-        }
-    }
 }
 
 impl Drawer {
@@ -52,7 +34,7 @@ impl Drawer {
     pub fn prepare(&mut self, context: Context<'_>) -> Result<&mut Painter> {
         if self.painter.is_none() {
             self.memory = 0;
-            self.painter = Some(Painter::new(context, self.capacity)?);
+            self.painter = Some(Painter::new(context)?);
         }
         Ok(self.painter.as_mut().expect("just made"))
     }
@@ -90,17 +72,10 @@ impl Drawer {
         scene.build(view, &p.background(vram), passes);
         #[cfg(feature = "profile")]
         scene.count();
-        if !vram.claim(&mut self.memory) {
-            self.textures = Textures::default();
-        }
-        let changed = vram.refresh(&scene.pages, |at, bytes| {
+        vram.claim(&mut self.memory);
+        vram.refresh(&scene.pages, |at, bytes| {
             painter.write_ram(context, at, bytes);
         });
-        self.textures.changed(&changed);
-        let used = &scene.textures;
-        let places = self.textures.place(used, self.capacity, &mut self.items);
-        let decoded = !places.contains(&textures::ABSENT);
-        scene.place(places);
         let mut tables = [0; 128 + 1024];
         let (fog, palette) = tables.split_at_mut(128);
         fog.copy_from_slice(&p.regs[0x200 / 4..][..128]);
@@ -116,8 +91,6 @@ impl Drawer {
             runs: &scene.runs,
             volumes: bytemuck::cast_slice(&scene.volumes),
             bins: bytemuck::cast_slice(&scene.bins),
-            items: &self.items,
-            decoded,
             steps: &scene.steps,
             dithers,
         };
