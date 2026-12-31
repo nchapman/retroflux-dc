@@ -11,7 +11,7 @@ use retroflux_dc_gpu::Picture;
 use retroflux_sdk::{
     AnalogAxis, AnalogStick, AvInfo, Button, Control, CoreError, CoreInfo, CoreOption, Emulator,
     FrameContext, Geometry, InputDescriptor, Joypad, JoypadPort, LoadConfig, LoadContent, Output,
-    Step, StereoSample, Video,
+    Step, StereoSample, Video, VideoGeometry,
 };
 
 use std::cell::Cell;
@@ -34,6 +34,13 @@ enum Mode {
     Fixture(Machine),
     Console(Box<Console>),
 }
+
+/// How the libretro export reports the screen. Like Flycast, it always gives the
+/// size of a VGA picture, whatever the size of the frames.
+/// `FB_R_SIZE` can describe 1024 longwords by 1024 interlaced line pairs.
+pub const EXPORT_GEOMETRY: VideoGeometry = VideoGeometry::bounded(2048, 2048)
+    .with_base_width(640)
+    .with_base_height(480);
 
 struct Console {
     /// Runs the machine while this thread draws on the host's device. It goes

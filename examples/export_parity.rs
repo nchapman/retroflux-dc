@@ -1,5 +1,5 @@
 //! Compare the SDK directly with this workspace's trusted release export.
-use native_retroflux_dc::{Core, Dreamcast};
+use native_retroflux_dc::{Core, Dreamcast, EXPORT_GEOMETRY};
 use retroflux_compare::{
     Channel,
     parity::{Parity, buttons},
@@ -34,36 +34,40 @@ fn start(path: &Path, root: &Path) -> Result<Pair> {
     // SAFETY: The build task produces this trusted synchronous ABI implementation.
     // Only one session is live, on this thread, and close deinitializes callbacks.
     let plugin = unsafe { LibretroCore::open_reusable(library)? };
-    Ok(Parity::start(native, |host| {
-        let mut session = plugin.start_with_options(
-            host,
-            Some(path),
-            Directories {
-                system: root.join("system"),
-                save: root.join("save"),
-            },
-            Default::default(),
-        )?;
-        let ports: Vec<_> = session
-            .controllers()
-            .iter()
-            .map(|c| (c.port, c.id, c.description.as_str()))
-            .collect();
-        assert_eq!(
-            ports,
-            [
-                (0, 1, "Dreamcast Controller"),
-                (1, 0, "Disconnected"),
-                (2, 0, "Disconnected"),
-                (3, 0, "Disconnected"),
-            ]
-        );
-        // Apply the same explicit A–D layout required by the pilot recording.
-        for (port, device) in [(0, 1), (1, 0), (2, 0), (3, 0)] {
-            session.set_controller(host, port, device)?;
-        }
-        Ok(session)
-    })?)
+    Ok(Parity::start_with_geometry(
+        native,
+        EXPORT_GEOMETRY,
+        |host| {
+            let mut session = plugin.start_with_options(
+                host,
+                Some(path),
+                Directories {
+                    system: root.join("system"),
+                    save: root.join("save"),
+                },
+                Default::default(),
+            )?;
+            let ports: Vec<_> = session
+                .controllers()
+                .iter()
+                .map(|c| (c.port, c.id, c.description.as_str()))
+                .collect();
+            assert_eq!(
+                ports,
+                [
+                    (0, 1, "Dreamcast Controller"),
+                    (1, 0, "Disconnected"),
+                    (2, 0, "Disconnected"),
+                    (3, 0, "Disconnected"),
+                ]
+            );
+            // Apply the same explicit A–D layout required by the pilot recording.
+            for (port, device) in [(0, 1), (1, 0), (2, 0), (3, 0)] {
+                session.set_controller(host, port, device)?;
+            }
+            Ok(session)
+        },
+    )?)
 }
 
 // Original IP program: submit a Maple poll repeatedly, wait for each DMA
