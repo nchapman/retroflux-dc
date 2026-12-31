@@ -36,6 +36,7 @@ impl Field for Pvr {
             + self.deferred.size()
             + self.callback.size()
             + self.display.size()
+            + self.refresh.size()
             + self.remaining.size()
             + self.pending.size()
             + self.ta.size()
@@ -52,6 +53,7 @@ impl Field for Pvr {
             deferred,
             callback,
             display,
+            refresh,
             remaining,
             #[cfg(feature = "timing-controls")]
                 render_clock: _,
@@ -67,6 +69,7 @@ impl Field for Pvr {
         deferred.save(w)?;
         callback.save(w)?;
         display.save(w)?;
+        refresh.save(w)?;
         remaining.save(w)?;
         pending.save(w)?;
         ta.save(w)?;
@@ -93,6 +96,7 @@ impl Field for Pvr {
         self.deferred.load(r)?;
         self.callback.load(r)?;
         self.display.load(r)?;
+        self.refresh.load(r)?;
         self.remaining.load(r)?;
         let total = (self.read(0xd8) >> 16 & 1023) + 1;
         if self.line >= total

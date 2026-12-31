@@ -2,6 +2,7 @@
 mod framebuffer;
 mod gpu;
 mod overlap;
+mod refresh;
 mod state;
 mod ta;
 #[cfg(test)]
@@ -23,6 +24,7 @@ pub(crate) struct Pvr {
     deferred: u32,
     callback: u32,
     display: DisplayWatch,
+    refresh: refresh::Refresh,
     remaining: Option<u32>,
     #[cfg(feature = "timing-controls")]
     pub(crate) render_clock: crate::system::controls::Clock,
@@ -59,6 +61,7 @@ impl Default for Pvr {
             deferred: 0,
             callback: 1,
             display: DisplayWatch::default(),
+            refresh: Default::default(),
             remaining: None,
             #[cfg(feature = "timing-controls")]
             render_clock: Default::default(),
@@ -187,6 +190,7 @@ impl Pvr {
                 self.phase = 0;
                 self.deferred = 0;
                 self.callback = 1;
+                self.refresh.retime();
             }
             _ => {}
         }
@@ -222,13 +226,6 @@ impl Pvr {
 
     pub(crate) fn image(&self) -> Option<&Scanout> {
         self.display.image.as_ref()
-    }
-
-    pub(crate) fn field_rate(&self) -> f64 {
-        let lines = ((self.read(0xd8) >> 16) & 1023) + 1;
-        // Preserve the Mac libretro build's observed rounding: division by
-        // the field period in cycles directly is one ULP high for 480i.
-        200_000_000. * f64::from(lines * self.line_cycles()).recip()
     }
 
     pub(crate) fn cycles_to_callback(&self) -> u32 {
@@ -343,7 +340,9 @@ impl Pvr {
                     if !self.display.rendered && self.display.dirty && self.read(0x44) & 1 != 0 {
                         self.display.queued = None;
                         vram.put_held();
-                        self.display.image = self.position(self.scanout(vram));
+                        let frame = self.scanout(vram);
+                        self.refresh.resize(frame.width, frame.height);
+                        self.display.image = self.position(frame);
                         self.display.dirty = false;
                     }
                     // retro_rend_present only marks the field non-duplicate.

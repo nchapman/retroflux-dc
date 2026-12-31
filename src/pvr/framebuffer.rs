@@ -6,7 +6,6 @@ use retroflux_dc_gpu::{Later, Pixels, View};
 /// Native active picture, top row first, opaque 0xffRRGGBB.
 #[derive(Clone, Default)]
 pub(crate) struct Scanout {
-    pub(crate) rate: f64,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Pixels,
@@ -54,12 +53,8 @@ impl Pvr {
         }
     }
 
-    // The default libretro renderer presents the full-color TA output, not
-    // the packed, potentially interlaced framebuffer used for CPU readback.
-    pub(super) fn queue_display(&mut self, target: &Surface) {
-        if target.is_texture() {
-            return;
-        }
+    /// Of the lines drawn, how many are shown.
+    pub(super) fn picture_height(&self, drawn: usize) -> usize {
         let ctrl = self.read(0x44);
         let interlaced = self.read(0xd0) & 16 != 0;
         let mut limit = if !interlaced && ctrl & (1 << 23) == 0 {
@@ -74,11 +69,19 @@ impl Pvr {
         if ctrl & 2 != 0 {
             limit /= 2;
         }
+        limit.min(drawn)
+    }
+
+    // The default libretro renderer presents the full-color TA output, not
+    // the packed, potentially interlaced framebuffer used for CPU readback.
+    pub(super) fn queue_display(&mut self, target: &Surface) {
+        if target.is_texture() {
+            return;
+        }
         self.display.queued = self.position(Scanout {
             width: target.width,
-            height: limit.min(target.height),
+            height: self.picture_height(target.height),
             pixels: target.pixels.clone(),
-            rate: self.field_rate(),
         });
         self.swap_display(self.read(0x50));
     }
@@ -166,7 +169,6 @@ impl Pvr {
             }
         }
         Scanout {
-            rate: self.field_rate(),
             width,
             height,
             pixels: pixels.into(),

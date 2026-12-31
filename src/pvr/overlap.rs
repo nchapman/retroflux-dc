@@ -269,6 +269,11 @@ impl Pvr {
         }
         // Texture targets leave the previous queued picture untouched.
         let overlap = self.queue.enabled && self.read(0x60) & 0x100_0000 == 0;
+        let target = Surface::new(self);
+        if !target.is_texture() {
+            let height = self.picture_height(target.height);
+            self.refresh.resize(target.width, height);
+        }
         self.start_render(vram, passes);
         if !overlap {
             let _span = span(Span::HostDraw);

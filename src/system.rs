@@ -279,6 +279,7 @@ impl Dreamcast {
         let _span = span(Span::HostField);
         self.board.begin_field();
         Field(self).0.run_budget(18_000_000, true)?;
+        self.board.pvr.check_signal();
         Ok(self.board.pvr.image().is_some())
     }
 
@@ -286,7 +287,12 @@ impl Dreamcast {
     /// Unlike raw scanout it persists across fields without presentation.
     pub fn displayed_frame(&self) -> Option<(usize, usize, &[u32], f64)> {
         let image = self.board.pvr.image()?;
-        Some((image.width, image.height, &image.pixels, image.rate))
+        Some((
+            image.width,
+            image.height,
+            &image.pixels,
+            self.board.pvr.refresh_rate(),
+        ))
     }
 
     /// The same image, for someone to show without copying it.
@@ -297,7 +303,7 @@ impl Dreamcast {
             height: image.height as u32,
             pixels: image.pixels.clone(),
         };
-        Some((picture, image.rate))
+        Some((picture, self.board.pvr.refresh_rate()))
     }
 
     /// Whether to run generated code from now on, which is much faster but loose
@@ -551,6 +557,7 @@ impl Dreamcast {
 
     /// The same without the interrupt.
     fn reach_deadline(&mut self, stop_at_field: bool) -> Result<bool, String> {
+        self.board.pvr.update_rate(self.cpu.chop());
         let dispatch = self.board.dispatches(SLICE as u32);
         let field_end = self.board.advance_slice(SLICE as u32);
         self.board

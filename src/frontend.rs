@@ -187,9 +187,7 @@ impl Console {
             return Ok(());
         };
         let mut mode = self.av;
-        if rate < 100. {
-            mode.frames_per_second = rate;
-        }
+        mode.frames_per_second = rate;
         // Preserve the reference renderer's f32 screen stretch rounding.
         mode.geometry.aspect_ratio = Some((4.0_f32 / 3.0) * 100.0 / 100.0);
         mode.geometry.width = picture.width;

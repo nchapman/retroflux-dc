@@ -78,12 +78,59 @@ fn reset_masks_and_command_ports() {
         assert_eq!(p.read(a), d);
     }
 }
+/// The rate that the host is told once a picture of another size is drawn.
+fn told(p: &mut Pvr, toward_zero: bool) -> f64 {
+    p.update_rate(toward_zero);
+    p.refresh.resize(320, 240);
+    p.refresh.resize(640, 480);
+    p.refresh_rate()
+}
+
+const INTERLACED: [(u32, u32); 2] = [(0xd8, 0x20c0359), (0xd0, 0x150)];
+
 #[test]
-fn ntsc_field_rates_match_libretro_av_reports() {
+fn refresh_rates_match_those_flycast_reported_in_each_rounding_mode() {
+    const NONE: (u32, u32) = (0xd8, 0x1060359);
+    for (timing, toward_zero, rate) in [
+        ([NONE, (0xd0, 0x140)], false, 59.82662841352046_f64),
+        ([NONE, (0xd0, 0x140)], true, 59.82662841352045),
+        (INTERLACED, false, 59.945299913828634),
+        (INTERLACED, true, 59.94529991382863),
+    ] {
+        let (mut p, mut v) = setup();
+        // Rates too close to the last are not reported.
+        regs(&mut p, &mut v, &[(0xd8, 0x1380359)]);
+        told(&mut p, false);
+        regs(&mut p, &mut v, &timing);
+        assert_eq!(told(&mut p, toward_zero).to_bits(), rate.to_bits());
+    }
+}
+
+#[test]
+fn the_host_hears_of_a_refresh_rate_only_with_another_size_or_a_pal_signal() {
     let (mut p, mut v) = setup();
-    assert_eq!(p.field_rate().to_bits(), 59.82662841352046_f64.to_bits());
-    regs(&mut p, &mut v, &[(0xd8, 0x20c0359), (0xd0, 0x150)]);
-    assert_eq!(p.field_rate().to_bits(), 59.94529991382863_f64.to_bits());
+    let first = told(&mut p, false);
+    regs(&mut p, &mut v, &INTERLACED);
+    p.update_rate(false);
+    p.refresh.resize(640, 480);
+    p.refresh.resize(2, 2);
+    p.check_signal();
+    assert_eq!(p.refresh_rate(), first);
+    p.refresh.resize(640, 240);
+    let second = p.refresh_rate();
+    assert!(second > first);
+    regs(&mut p, &mut v, &[(0xd8, 0x270035f), (0xd0, 0x190)]);
+    p.update_rate(false);
+    p.check_signal();
+    assert!((p.refresh_rate() - 50.).abs() < 0.1);
+}
+
+#[test]
+fn an_impossible_refresh_rate_is_ignored() {
+    let (mut p, mut v) = setup();
+    let first = told(&mut p, false);
+    regs(&mut p, &mut v, &[(0xd8, 0)]);
+    assert_eq!(told(&mut p, false), first);
 }
 
 #[test]

@@ -214,7 +214,7 @@ impl Cpu {
         }
     }
 
-    fn chop(&self) -> bool {
+    pub(crate) fn chop(&self) -> bool {
         self.fpscr & 3 == 1
     }
 

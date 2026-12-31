@@ -13,25 +13,19 @@ fn load_pixels(pixels: &mut Pixels, count: usize, r: &mut Reader<'_>) -> Result<
 
 impl Field for super::Scanout {
     fn size(&self) -> usize {
-        self.width.size() + self.height.size() + self.rate.size() + 4 + self.pixels.len() * 4
+        self.width.size() + self.height.size() + 4 + self.pixels.len() * 4
     }
 
     fn save(&self, w: &mut Writer<'_>) -> Result<()> {
         self.width.save(w)?;
         self.height.save(w)?;
-        self.rate.save(w)?;
         save_vec(&self.pixels, w)
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<()> {
         self.width.load(r)?;
         self.height.load(r)?;
-        self.rate.load(r)?;
-        if !(4..=2048).contains(&self.width)
-            || !(4..=2048).contains(&self.height)
-            || !self.rate.is_finite()
-            || self.rate <= 0.
-        {
+        if !(4..=2048).contains(&self.width) || !(4..=2048).contains(&self.height) {
             return Err(invalid("displayed framebuffer"));
         }
         let count = self.width * self.height;
