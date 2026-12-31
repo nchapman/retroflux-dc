@@ -1379,8 +1379,6 @@ mod tests {
             runs: &runs,
             volumes: &[],
             bins: &[],
-            items: &[],
-            decoded: true,
             steps: &steps,
         };
         let mut painter = Painter::new(context).unwrap();
@@ -1450,8 +1448,6 @@ mod tests {
             runs: &[],
             volumes: nothing,
             bins: nothing,
-            items: &[],
-            decoded: true,
             steps: &[],
         };
         // SAFETY: the context is current. There is no such capability.
