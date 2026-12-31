@@ -216,6 +216,14 @@ sorted whole, by their farthest vertex, not per pixel. One departs from it: a
 user clip that excludes its rectangle applies to shadow volumes as it does to
 polygons, where Flycast leaves such volumes unclipped.
 
+Filtered samples are rounded as the reference's sampler does it. Measured with
+GL 4.1 on an M4 Max over 65536 random points: weights have 8 bits, the four
+products are summed and rounded once, to steps of 1/4080 for 4- and 8-bit
+channels and 1-bit alpha, 1/4092 for 5-bit and 1/4095 for 6-bit ones. The last
+two differ in fewer than 4 of 10000 samples, close to ties. Where two taps go
+at ratios between 1 and 2 is not matched yet. Palettes that Flycast looks up in
+its shader get one tap, full weights and no rounding.
+
 `retroflux_dc_screen_copy` decides whether a rendered screen also goes to VRAM.
 It does by default, as on the console. Flycast only does that with framebuffer
 emulation, which the reference recordings leave off, so comparisons with them

@@ -1233,6 +1233,46 @@ fn linear_filter_weighs_unquantized_channels() {
 }
 
 #[test]
+fn linear_filter_rounds_its_result_to_a_sixteenth_of_a_level() {
+    // Measured with GL 4.1 on an M4 Max: the four products are summed exactly
+    // and rounded once. 255 * 132 / 256 is 131.484, which becomes 131.5.
+    let (mut p, mut v) = setup();
+    if filters_itself(&mut p) {
+        return;
+    }
+    v[..4].copy_from_slice(&[0, 0, 255, 255]);
+    let at = (0.5 + 132. / 256.) / 8.;
+    let got = texel(&p, &v, 1 << 13, 0x1400_0000, [at, 0.0625]);
+    assert_eq!(got & 255, 132, "{got:08x}");
+}
+
+#[test]
+fn plain_palettes_filter_with_one_tap_and_whole_weights() {
+    // Flycast looks palettes up in its shader, after nearest sampling, unless
+    // the texture is mipmapped, compressed or takes two passes to filter.
+    let (mut p, mut v) = setup();
+    if filters_itself(&mut p) {
+        return;
+    }
+    regs(&mut p, &mut v, &[(0x108, 3), (0x1004, 0xffff_ffff)]);
+    // 8 bits a texel, and columns two apart are two bits apart in the index.
+    let tcw = 6 << 27;
+    for y in [0, 1] {
+        for x in [1, 3, 5, 7] {
+            let spread = |n: usize| n & 1 | (n & 2) << 1 | (n & 4) << 2;
+            v[spread(x) << 1 | spread(y)] = 1;
+        }
+    }
+    // A sampler would take 131 or 132 of 256 steps.
+    let at = (0.5 + 131.5 / 256.) / 8.;
+    let got = texel(&p, &v, 1 << 13, tcw, [at, 0.125]);
+    assert_eq!(got & 255, 131, "{got:08x}");
+    // Two taps, a texel apart, would average to gray.
+    let drawn = textured(&p, &v, 1 << 13, tcw, [1.5 / 8., 0.125], [0.25, 0.]);
+    assert_eq!(drawn.pixels[0] & 255, 255, "{:08x}", drawn.pixels[0]);
+}
+
+#[test]
 fn linear_filter_clamp_flip_and_yuv_chroma() {
     let (mut p, mut v) = setup();
     let tolerance = u8::from(filters_itself(&mut p));

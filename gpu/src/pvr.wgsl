@@ -67,6 +67,10 @@ fn bilinear(tsp: u32, t: Texture, place: u32, uv: vec2f) -> vec4f {
     let k = colors(t);
     // Samplers resolve 1/256 of a texel.
     let at = floor((uv * vec2f(t.size) - 0.5) * 256.0 + 0.5) / 256.0;
+    return blend(tsp, t, k, place, at);
+}
+// The four texels around `at`, which counts from the center of the first.
+fn blend(tsp: u32, t: Texture, k: Colors, place: u32, at: vec2f) -> vec4f {
     let p = vec2i(floor(at));
     let w = at - floor(at);
     let a = address(tsp, t, p);
@@ -75,21 +79,38 @@ fn bilinear(tsp: u32, t: Texture, place: u32, uv: vec2f) -> vec4f {
         mix(texel(t, k, place, a), texel(t, k, place, vec2u(b.x, a.y)), w.x),
         mix(texel(t, k, place, vec2u(a.x, b.y)), texel(t, k, place, b), w.x), w.y);
 }
+// Samplers give multiples of about a sixteenth of an 8-bit level: the nearest
+// that the channel's own steps divide into evenly.
+fn rounded(t: Texture, c: vec4f) -> vec4f {
+    var steps = vec4f(4080.0);
+    switch select(t.colors, g.palette_format, is_paletted(t.format)) {
+        case RGB565: { steps = vec4f(4092.0, 4095.0, 4092.0, 4080.0); }
+        case ARGB1555: { steps = vec4f(4092.0, 4092.0, 4092.0, 4080.0); }
+        default: {}
+    }
+    return floor(c * steps + 0.5) / steps;
+}
 
 // Trilinear with up to two taps along the longer axis of the footprint, the
 // setting the reference recordings use.
-fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool) -> vec4f {
+fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool, second: bool) -> vec4f {
     let base = level(tsp, tcw, g.stride, 0u);
     if (tsp & 0x6000u) == 0u {
         return texel(base, colors(base), place, address(tsp, base, vec2i(floor(uv * vec2f(base.size)))));
     }
     let size = vec2f(base.size);
+    // The reference looks these palettes up in its shader, a texel at a time,
+    // but not for what is inside a volume.
+    let simple = !second && is_paletted(base.format) && (tcw >> 30u) == 0u && (tsp & 0x4000u) == 0u;
+    if simple { return blend(tsp, base, colors(base), place, uv * size - 0.5); }
     let x = dx * size;
     let y = dy * size;
     let along_x = dot(x, x) >= dot(y, y);
     let axis = select(y, x, along_x);
     let major = length(axis);
-    if !(major > 1.0) || major > 1e18 { return bilinear(tsp, base, place, uv); }
+    if !(major > 1.0) || major > 1e18 {
+        return rounded(base, bilinear(tsp, base, place, uv));
+    }
     let minor = clamp(abs(x.x * y.y - x.y * y.x) / major, max(major * 0.5, 1.0), major);
     let mipped = (tcw >> 31u) != 0u && !base.planar && !punch;
     var lod = 0.0;
@@ -102,18 +123,18 @@ fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch
     let reach = (major / minor - 1.0) * 0.25 * min(exp2(lod) / minor, 1.0);
     let offset = axis / size * reach;
     let first = u32(lod);
-    let blend = fract(lod);
+    let between = fract(lod);
     let near = level(tsp, tcw, g.stride, first);
     var c = bilinear(tsp, near, place, uv - offset);
     let two = reach > 0.0;
     if two { c = (c + bilinear(tsp, near, place, uv + offset)) * 0.5; }
-    if blend > 0.0 {
+    if between > 0.0 {
         let far = level(tsp, tcw, g.stride, first + 1u);
         var d = bilinear(tsp, far, place, uv - offset);
         if two { d = (d + bilinear(tsp, far, place, uv + offset)) * 0.5; }
-        c = mix(c, d, blend);
+        c = mix(c, d, between);
     }
-    return c;
+    return rounded(base, c);
 }
 
 @fragment
@@ -162,7 +183,7 @@ fn fragment(in: Varying) -> @location(0) vec4f {
 
     let textured = (m.pcw & 8u) != 0u;
     var t = vec4f();
-    if textured { t = sample(tsp, tcw, place, st, ddx, ddy, punch); }
+    if textured { t = sample(tsp, tcw, place, st, ddx, ddy, punch, second); }
     c = shade(m.pcw, tsp, tcw, punch, c, offset, t, in.z);
     if REJECTS && punch {
         if u32(floor(saturate(c.a) * 255.0 + 0.5)) < g.alpha_ref { discard; }
