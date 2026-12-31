@@ -67,8 +67,6 @@ pub(super) struct Scene {
 #[derive(Clone, Copy)]
 pub(super) struct View {
     pub size: [usize; 2],
-    /// Smallest doubled area that culling keeps.
-    pub cull: f32,
     /// Texels per row of a texture that takes its stride from a register.
     pub stride: usize,
     /// The painter can draw volumes, so that not every pixel must look for
@@ -181,7 +179,7 @@ impl Scene {
     }
 
     fn triangle(&mut self, view: View, pass: &Pass, bins: [u32; 2], t: &Triangle) {
-        if !drawn(&t.m, &t.v, view.cull) {
+        if !drawn(&t.m, &t.v) {
             return;
         }
         // Most of them continue a strip.
@@ -338,7 +336,7 @@ impl Scene {
         let mut open = self.steps.len();
         let mut faces = list.iter().map(|&i| &triangles[i as usize]).peekable();
         while let Some(t) = faces.next() {
-            if drawn(&t.m, &t.v, 0.) {
+            if drawn(&t.m, &t.v) {
                 if self.vertices.len() + 6 > MAX_VERTICES {
                     self.full = true;
                     break;
@@ -394,7 +392,7 @@ impl Scene {
         let mut faces = list.iter().map(|&i| &triangles[i as usize]).peekable();
         while let Some(t) = faces.next() {
             // Small faces still count: without one, its volume is open.
-            if drawn(&t.m, &t.v, 0.)
+            if drawn(&t.m, &t.v)
                 && let Some(volume) = volume(t)
             {
                 let index = self.volumes.len() as u32;
@@ -476,7 +474,9 @@ fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
         || m.pcw >> 16 & 3 >= 2 && ((c + 1) * 32 < width || (d + 1) * 32 < height)
 }
 
-fn drawn(m: &Material, v: &[Vertex; 3], cull: f32) -> bool {
+/// Whether a face can be seen. Like Flycast, this keeps those that the PVR
+/// would cull for being smaller than FPU_CULL_VAL.
+fn drawn(m: &Material, v: &[Vertex; 3]) -> bool {
     let [a, b, c] = v;
     let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     let mode = m.isp >> 27 & 3;
@@ -484,7 +484,6 @@ fn drawn(m: &Material, v: &[Vertex; 3], cull: f32) -> bool {
     (a.z + b.z + c.z).is_finite()
         && area.is_finite()
         && area != 0.
-        && !(mode != 0 && area.abs() < cull)
         && !(mode == 2 && area < 0.)
         && !(mode == 3 && area > 0.)
 }

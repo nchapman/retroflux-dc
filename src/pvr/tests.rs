@@ -1918,6 +1918,23 @@ fn full_viewport_user_clip_is_disabled_and_culling_respects_strip_parity() {
     assert!(p.scanout(&v).pixels.iter().all(|&c| c == 0xfff80000));
 }
 
+/// Flycast ignores the size that a face must have to be kept. Without its
+/// slivers, a fan would show what is behind it.
+#[test]
+fn small_faces_are_drawn_whatever_the_culling_value() {
+    for mode in 0..4 {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        p.write(0x78, 1e9f32.to_bits(), &mut v);
+        let header = [0x80000000, 7 << 29 | mode << 27, REPLACE, 0];
+        strip(&mut p, &mut v, header, 0xffff0000, 1.);
+        render(&mut p, &mut v);
+        let kept = p.scanout(&v).pixels[0] == 0xfff80000;
+        // The strip faces one way, so one of the last two drops it.
+        assert_eq!(kept, mode != 3, "mode {mode}");
+    }
+}
+
 #[test]
 fn table_fog_thickens_with_distance() {
     // Each table entry holds its own index, so a white fog shows which was read.

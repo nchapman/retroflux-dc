@@ -61,7 +61,6 @@ impl Drawer {
         let scene = &mut self.scene;
         let view = View {
             size,
-            cull: f32::from_bits(p.read(0x78)),
             stride: stride(p),
             casts: painter.casts(),
         };
