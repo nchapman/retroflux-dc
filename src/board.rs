@@ -362,7 +362,7 @@ impl Board {
                 put(&mut self.ocr, self.mmu.ocr_offset(addr), size, value)
             }
             0xe0..=0xe3 => put(&mut self.queues, off & 63, size, value),
-            0xf2 | 0xf3 | 0xf6 | 0xf7 => self.mmu.write_array(addr, value),
+            0xf2 | 0xf3 | 0xf6 | 0xf7 => self.map_with(|mmu| mmu.write_array(addr, value)),
             0xff if addr < 0xff01_0000 => {
                 let translating = self.mmu.translating();
                 self.mmu.write(addr & 0xffff, value);
@@ -378,6 +378,17 @@ impl Board {
             0xff => self.chip.write(addr, value),
             _ => (),
         }
+    }
+
+    /// Change what is mapped. With the first ordinary page, decoded code costs
+    /// something else.
+    fn map_with<T>(&mut self, change: impl FnOnce(&mut Mmu) -> T) -> T {
+        let mapped = self.mmu.mapped();
+        let result = change(&mut self.mmu);
+        if self.mmu.mapped() != mapped {
+            self.code.invalidate();
+        }
+        result
     }
 
     /// Store longwords from an aligned physical address on.
@@ -646,7 +657,7 @@ impl Bus for Board {
     }
     fn cache(&mut self, op: u16, addr: u32) -> Result<(), Fault> {
         match op & 0xf0ff {
-            0x38 if op == 0x38 => self.mmu.ldtlb()?,
+            0x38 if op == 0x38 => self.map_with(Mmu::ldtlb)?,
             0x83 if addr >> 26 == 0x38 => {
                 let dst = self.mmu.translate(addr & !31, 4, Access::Flush)?;
                 self.flush_queue(dst)?;

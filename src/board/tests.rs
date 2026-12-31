@@ -1257,7 +1257,7 @@ fn only_accesses_to_the_picture_wait_for_a_completed_render() {
 }
 
 #[test]
-fn ram_is_direct_only_while_privileged_and_untranslated() {
+fn ram_is_direct_only_while_privileged_and_where_untranslated() {
     let mut b = Board::default();
     b.refresh_direct_ram();
     b.write32(RAM, 0x1234_5678).unwrap();
@@ -1284,7 +1284,14 @@ fn ram_is_direct_only_while_privileged_and_untranslated() {
     b.write32(CCN + 0x1c, 0x105).unwrap();
     assert!(b.try_read32(RAM).is_some());
     b.write32(CCN + 0x10, 1).unwrap();
-    assert!(b.try_read32(RAM).is_none() && !b.try_write32(0xe000_0000, 1));
+    for segment in [0, 0x2000_0000, 0x4000_0000, 0x6000_0000, 0xc000_0000] {
+        assert_eq!(b.try_read32(0x0c00_0000 | segment), None, "{segment:x}");
+    }
+    for segment in [0x8000_0000, 0xa000_0000] {
+        let addr = 0x0c00_0000 | segment;
+        assert_eq!(b.try_read32(addr), Some(0x1234_5678), "{addr:x}");
+    }
+    assert!(!b.try_write32(0xe000_0000, 1));
     b.write32(CCN + 0x10, 0).unwrap();
     assert!(b.try_read32(RAM).is_some());
     b.status(0);

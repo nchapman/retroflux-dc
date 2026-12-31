@@ -19,6 +19,9 @@ pub(super) const CACHE_LINES: usize = 512 + 256;
 // The segment and area bits of an address, without the P0/P1/P2 distinction.
 pub(super) const AREA: u32 = 0x5c00_0000;
 pub(super) const RAM_AREA: u32 = 0x0c00_0000;
+/// Set in P1 and P2, which are never translated. With the area bits of RAM, no
+/// other segment has it.
+const UNTRANSLATED: u32 = 1 << 31;
 
 /// Flycast write-protects the host pages that its blocks come from, of 16 KiB
 /// on the machine that made our recordings. The first write to one ends that
@@ -33,8 +36,10 @@ const WRITTEN: u8 = 2;
 /// which pages of code were written to.
 pub(super) struct CodeMap {
     epoch: u32,
-    // `RAM_AREA` while P0, P1 and P2 map directly to memory, otherwise a value
-    // that no masked address equals.
+    // The bits of an address that tell whether it leads directly to RAM, and
+    // what they are then: in P0, P1 and P2, or while the first is translated
+    // in the others. Without privilege, a value that no masked address equals.
+    direct_bits: u32,
     direct: u32,
     // `RUN` and `WRITTEN`.
     pages: Box<[u8; RAM_SIZE / PAGE]>,
@@ -166,6 +171,7 @@ impl Default for CodeMap {
     fn default() -> Self {
         Self {
             epoch: 1,
+            direct_bits: AREA,
             direct: Self::INDIRECT,
             pages: Box::new([0; RAM_SIZE / PAGE]),
             words: vec![0; RAM_SIZE / 32].try_into().unwrap(),
@@ -266,11 +272,17 @@ impl Board {
     /// Note whether RAM accesses may skip translation. Call this after any
     /// change of privilege or MMUCR, and after cloning a board.
     pub(crate) fn refresh_direct_ram(&mut self) {
-        let direct = self.mmu.privileged && !self.mmu.translating();
-        self.code.direct = if direct { RAM_AREA } else { CodeMap::INDIRECT };
+        (self.code.direct_bits, self.code.direct) = if !self.mmu.privileged {
+            (AREA, CodeMap::INDIRECT)
+        } else if self.mmu.translating() {
+            (AREA | UNTRANSLATED, RAM_AREA | UNTRANSLATED)
+        } else {
+            (AREA, RAM_AREA)
+        };
     }
 
-    /// Whether store queues need neither translation nor a privilege check.
+    /// Whether neither RAM, at any of its addresses, nor store queues need
+    /// translation or a privilege check.
     #[inline(always)]
     pub(super) fn maps_directly(&self) -> bool {
         self.code.direct == RAM_AREA
@@ -399,10 +411,13 @@ fn low_bits(size: usize) -> u32 {
 )]
 impl Board {
     /// The physical address of code that can be decoded into blocks: main RAM,
-    /// untranslated.
+    /// untranslated. A guest that maps pages has other rules for blocks.
     #[inline(always)]
     pub(crate) fn code_ram_phys(&self, addr: u32) -> Option<u32> {
-        if addr & 1 != 0 || self.mmu.translating() || addr >= 0xc000_0000 {
+        if addr & 1 != 0 || addr >= 0xc000_0000 {
+            return None;
+        }
+        if self.mmu.translating() && (addr < 0x8000_0000 || self.mmu.mapped()) {
             return None;
         }
         // Only a fetch can raise the address error. Changing mode drops every
@@ -457,7 +472,8 @@ impl Board {
     /// The RAM offset of an aligned access of `size` bytes, if it is direct.
     #[inline(always)]
     pub(super) fn direct_ram(&self, addr: u32, size: u32) -> Option<usize> {
-        (addr & (AREA | (size - 1)) == self.code.direct).then_some(addr as usize & MASK)
+        (addr & (self.code.direct_bits | (size - 1)) == self.code.direct)
+            .then_some(addr as usize & MASK)
     }
 
     /// Like `direct_ram`, but only if no decoded code can change.

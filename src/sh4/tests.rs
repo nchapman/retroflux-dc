@@ -1427,6 +1427,59 @@ fn turning_translation_on_drops_blocks_decoded_without_it() {
     assert_eq!(run(&mut board), 0);
 }
 
+/// Translate, but only through a page of the kind that some games map without
+/// needing it: 1 MiB of RAM, where it is anyway.
+fn map_ram_to_itself(board: &mut Board) {
+    for (register, value) in [
+        (0xff00_0010, 1),
+        (0xff00_0000, 0x0c00_0000),
+        (0xff00_0004, 0x0c00_01fe),
+    ] {
+        board.write32(register, value).unwrap();
+    }
+    board.cache(0x0038, 0).unwrap();
+}
+
+#[test]
+fn code_outside_translated_segments_runs_in_blocks_with_translation_on() {
+    // MOV.L @R8+,R1; MOV.L @R9,R2; ADD R1,R2; MOV.L R2,@R9; MOV.L @R8,R3;
+    // MOV.L R3,@R10; LDTLB; BRA back; ADD #-4,R8.
+    let words = [
+        0x6186, 0x6292, 0x321c, 0x2922, 0x6382, 0x2a32, 0x0038, 0xaff7, 0x78fc,
+    ];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.vbr = CODE + 0x1000;
+    return_from_interrupts(&mut board, cpu.vbr);
+    board.write32(START + 0x2_0000, 3).unwrap();
+    // Translated, and by way of either segment that is not. One page is there.
+    cpu.r[8] = START + 0x2_0000;
+    cpu.r[9] = 0x0c02_0010;
+    cpu.r[10] = (START + 0x2_0020) | 0x2000_0000;
+    map_ram_to_itself(&mut board);
+    // What LDTLB maps from here on is out of the way.
+    board.write32(0xff00_0000, 0xe000_0000).unwrap();
+    assert_lockstep_at_all_deadlines(&cpu, &board, 5);
+
+    let mut blocks = BlockCache::default();
+    board.refresh_direct_ram();
+    blocks.run(&mut cpu, &mut board, 100).unwrap();
+    assert_ne!(blocks.boundary_rows(), 0);
+    assert_ne!(board.read32(START + 0x2_0010), Ok(0));
+}
+
+#[test]
+fn mapping_an_ordinary_page_drops_blocks_that_cost_less() {
+    // MOV.L @R1,R2; BRA back; NOP
+    let (mut cpu, mut board) = program_at(CODE, &[0x6212, 0xaffd, 9]);
+    cpu.r[1] = START;
+    map_ram_to_itself(&mut board);
+    let mut blocks = BlockCache::default();
+    let usual = blocks.run(&mut cpu, &mut board, 1).unwrap();
+    assert_ne!(blocks.boundary_rows(), 0);
+    map_page(&mut board, 0x0040_0000);
+    assert_eq!(blocks.run(&mut cpu, &mut board, 1), Ok(usual + 3));
+}
+
 /// Every slice length, and a few that differ from one to the next.
 fn assert_lockstep_at_all_deadlines(cpu: &Cpu, board: &Board, interrupt_every: usize) {
     let mut blocks = BlockCache::default();
