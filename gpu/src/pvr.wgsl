@@ -101,15 +101,16 @@ fn fragment(in: Varying) -> Pixel {
     return Pixel(blended(pixel(in), vec2u(in.pos.xy)), log_depth(in.z));
 }
 
-// Apple's OpenGL driver blends for a 565 target in half floats, and rounds each
-// operand and product. Devices need not round like that when they blend.
+// Apple's OpenGL driver blends for a 565 target in half floats. It rounds the
+// operands, the factors and the first product, but the second only with the sum.
+// Devices need not round like that when they blend.
 fn blended(color: vec4f, at: vec2u) -> vec4f {
     if BLEND == BY_DEVICE { return color; }
     let s = half(saturate(color));
     if BLEND == ONLY_ROUND { return s; }
     let d = textureLoad(accumulation, at, 0);
     let source = half(s * half(factor(BLEND >> 5u & 7u, s, d, d)));
-    let under = half(d * half(factor(BLEND >> 2u & 7u, s, d, s)));
+    let under = d * half(factor(BLEND >> 2u & 7u, s, d, s));
     return saturate(half(source + under));
 }
 

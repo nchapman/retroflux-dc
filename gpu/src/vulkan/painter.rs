@@ -1147,14 +1147,21 @@ impl Target {
 }
 
 /// What Apple's OpenGL driver stores in a 565 target, widened to an 0xAARRGGBB
-/// word. Measured with GL 4.1 on an M4 Max: it adds these sixteenths of a step
-/// to what a pass ends with, and rounds down.
+/// word. Measured with GL 4.1 on an M4 Max, for every half float up to one: it
+/// adds these sixteenths of a step to what a pass ends with, and rounds down.
+/// Every other threshold is a little less, so that an exact step is not reached.
 fn dithered(color: [u16; 4], x: usize, y: usize) -> u32 {
     const RED: [[u8; 4]; 4] = [[15, 7, 13, 5], [3, 11, 1, 9], [13, 5, 15, 7], [1, 9, 3, 11]];
     const GREEN: [[u8; 2]; 2] = [[6, 14], [10, 2]];
     let [r, g, b, a] = color.map(widened);
     let step = |value: f32, most: f32, sixteenths: u8| {
-        (value * most + f32::from(sixteenths) / 16.).min(most) as u32
+        // Less than any two sums differ by.
+        let less = if sixteenths & 3 == 3 || sixteenths & 7 == 6 {
+            1. / 65536.
+        } else {
+            0.
+        };
+        (value * most + f32::from(sixteenths) / 16. - less).min(most) as u32
     };
     let r = step(r, 31., RED[y % 4][x % 4]);
     let g = step(g, 63., GREEN[y % 2][x % 2]);
@@ -1420,6 +1427,38 @@ mod tests {
         let moved = |by: f32| corners([0, 1, 2]).map(|[x, y]| [x + by, y]);
         assert!(are_apart(&corners([0, 1, 2]), &moved(20.)));
         assert!(!are_apart(&corners([0, 1, 2]), &moved(5.)));
+    }
+
+    /// The colors that dithering takes exactly to a whole step, as GL stored
+    /// them: every sixteenth, at a pixel that adds as much to red.
+    #[test]
+    fn exact_steps_are_kept_by_every_other_threshold_only() {
+        let red = |half: u16, x, y| dithered([half, 0, 0, 0], x, y) >> 19 & 31;
+        let sixteenths = [
+            (0x2c00, (2, 1), 2),  // 1
+            (0x3200, (0, 1), 5),  // 3
+            (0x3500, (3, 0), 10), // 5
+            (0x3700, (1, 0), 13), // 7
+            (0x3880, (3, 1), 18), // 9
+            (0x3980, (1, 1), 21), // 11
+            (0x3a80, (2, 0), 26), // 13
+            (0x3b80, (0, 0), 29), // 15
+        ];
+        for (half, (x, y), stored) in sixteenths {
+            assert_eq!(red(half, x, y), stored, "{half:#x}");
+        }
+        let green = |half: u16, x, y| dithered([0, half, 0, 0], x, y) >> 10 & 63;
+        for (half, (x, y), stored) in [
+            (0x3000, (1, 1), 8),  // 2
+            (0x3600, (0, 0), 23), // 6
+            (0x3900, (0, 1), 40), // 10
+            (0x3b00, (1, 0), 55), // 14
+        ] {
+            assert_eq!(green(half, x, y), stored, "{half:#x}");
+        }
+        // These are just past a step.
+        assert_eq!(red(0x1822, 0, 0), 1);
+        assert_eq!(green(0x1811, 1, 0), 1);
     }
 
     #[test]

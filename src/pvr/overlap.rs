@@ -595,35 +595,40 @@ mod tests {
         assert!([15, 16].contains(&red), "{red}");
     }
 
-    /// Apple's driver blends in half floats, and rounds each product. White that
-    /// loses a fifteenth is just light enough then to end as 29 everywhere.
+    /// Apple's driver blends in half floats. These end just light enough to be 29
+    /// and 20 everywhere. The second does not if what is left of the background
+    /// is rounded before the sum.
     #[test]
     fn a_rendered_565_texture_is_blended_as_precisely_as_in_flycast() {
         if with_gpu().gpu().api() == retroflux_dc_gpu::Api::Gles {
             return;
         }
-        let mut p = Pvr::default();
-        let mut vram = Vram::default();
-        p.copy_screens(false);
-        aim(&mut p, &mut vram);
-        p.write(0x60, 0x100_0000 | 0x20000, &mut vram);
-        let mut pass = Pass::default();
-        let (replace, mix) = (1 << 29, 4 << 29 | 5 << 26);
-        for (blend, color) in [(replace, [255; 4]), (mix, [0, 0, 0, 17])] {
-            let mut t = cover(true).triangles[0].clone();
-            t.m.list = 2;
-            t.m.tsp[0] = blend | 1 << 20;
-            for v in &mut t.v {
-                v.attr[0].color = Color(color);
+        let red = |layers: &[(u32, [u8; 2])]| {
+            let mut p = Pvr::default();
+            let mut vram = Vram::default();
+            p.copy_screens(false);
+            aim(&mut p, &mut vram);
+            p.write(0x60, 0x100_0000 | 0x20000, &mut vram);
+            let mut pass = Pass::default();
+            for &(blend, [red, alpha]) in layers {
+                let mut t = cover(true).triangles[0].clone();
+                t.m.list = 2;
+                t.m.tsp[0] = blend | 1 << 20;
+                for v in &mut t.v {
+                    v.attr[0].color = Color([red, red, red, alpha]);
+                }
+                pass.triangles.push(t);
             }
-            pass.triangles.push(t);
-        }
-        p.begin_field();
-        p.submit(&mut vram, vec![pass]);
-        p.complete_render(&mut vram);
-        p.end_field(&mut vram);
-        let red = [0, 1, 2, 3].map(|y| [0, 1, 2, 3].map(|x| vram[0x20001 + y * 128 + x * 2] >> 3));
-        assert_eq!(red, [[29; 4]; 4]);
+            p.begin_field();
+            p.submit(&mut vram, vec![pass]);
+            p.complete_render(&mut vram);
+            p.end_field(&mut vram);
+            [0, 1, 2, 3].map(|y| [0, 1, 2, 3].map(|x| vram[0x20001 + y * 128 + x * 2] >> 3))
+        };
+        let (replace, mix) = (1 << 29, 4 << 29 | 5 << 26);
+        assert_eq!(red(&[(replace, [255, 255]), (mix, [0, 17])]), [[29; 4]; 4]);
+        let twice = [(replace, [86, 255]), (mix, [160, 28]), (mix, [244, 119])];
+        assert_eq!(red(&twice), [[20; 4]; 4]);
     }
 
     #[test]

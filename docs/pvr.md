@@ -248,8 +248,11 @@ always go to VRAM.
 With that option off, 565 textures are also dithered as in the reference
 recordings. Flycast draws them to a 565 OpenGL target, which Apple's driver
 dithers whatever the guest's own bit says. Measured with GL 4.1 on an M4 Max: it
-blends in half floats, rounding both colors, each factor, each product and the
-sum to nearest, then adds an ordered pattern and rounds down once per pass.
+blends in half floats, rounding both colors, both factors, the source's product
+and the sum to nearest, but not the destination's product by itself. Then it
+adds an ordered pattern and rounds down once per pass. Half of the pattern's
+values are a little less than their sixteenth, which shows where a sum would
+exactly reach the next step.
 MoltenVK's own blending into RGBA16F rounds differently, so the shader blends,
 reading a copy of what is behind each group of triangles that share no pixel.
 The pattern is added on the CPU. That takes Vulkan with a blendable RGBA16F
