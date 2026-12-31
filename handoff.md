@@ -76,12 +76,7 @@ Four reviews of the GPU pipeline at `f4becc3` (Vulkan, OpenGL ES on Mali, PowerV
 
 Power Stone, measured: each frame switches framebuffers 8 times and copies the whole secondary buffer 4 times (`Painter::enter` and `copy_secondary` in `gpu/src/gles/painter.rs`). Ignoring the buffer selection, which draws a wrong picture, took the mean from 24.2 to 14.3 ms, so 10 ms is the most there is to gain. Try one framebuffer with both colors attached, and choose with color masks per attachment. The copies are still needed then.
 
-Small fixes, not made yet:
-
-1. `create_pass` in `gpu/src/vulkan/painter.rs`: the external dependency's source access leaves out reads, so a pass that loads and writes what the last one read is not fully covered. Add `reads`. `test:vulkan` fails only on errors, so look for a write-after-read warning in its log.
-2. `Console` in `src/frontend.rs` drops `dc` before `lender`. If a panic in `end_field` left `awake` set, `Queue::drop` would wait for a thread that no longer serves. No way to get there is known. Declare `lender` first.
-3. `begin_field` in `src/pvr/overlap.rs` keeps the GPU awake after a wait, but `nudge` does nothing with OpenGL ES. The serving thread still wakes about every millisecond. Cost not measured.
-4. `Fence::wait` in `gpu/src/gles/rows.rs` ignores a timeout of 5 s, so whatever is in memory is taken for the picture. Mark it lost instead.
+Not a problem: the external dependency of `create_pass` in `gpu/src/vulkan/painter.rs` leaves reads out of its source access. A write after a read needs only the order of the stages, which it has, and synchronization validation finds nothing.
 
 To try for speed, none measured:
 

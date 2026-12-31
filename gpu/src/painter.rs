@@ -182,14 +182,15 @@ impl Painter {
         }
     }
 
-    /// Give the device a little to do, so that it does not power down.
+    /// Give the device a little to do, so that it does not power down. Returns
+    /// false if this kind of device is left alone.
     ///
     /// # Errors
     /// If the device is lost.
-    pub fn nudge(&mut self, context: Context<'_>) -> Result<()> {
+    pub fn nudge(&mut self, context: Context<'_>) -> Result<bool> {
         match (&mut self.0, context) {
-            (Kind::Vulkan(painter), Context::Vulkan(c)) => painter.nudge(c),
-            _ => Ok(()),
+            (Kind::Vulkan(painter), Context::Vulkan(c)) => painter.nudge(c).map(|()| true),
+            _ => Ok(false),
         }
     }
 

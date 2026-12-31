@@ -468,7 +468,7 @@ impl Painter {
     /// Start drawing. Call `finish` next.
     ///
     /// # Errors
-    /// If the context is lost or lacks something, such as memory. The painter
+    /// If the context is lost or stuck, or lacks something, such as memory. The painter
     /// is of no use after that.
     ///
     /// # Panics
@@ -487,7 +487,9 @@ impl Painter {
         }
         self.drawn = None;
         while self.behind.len() >= BEHIND {
-            self.behind.pop_front().expect("not empty").wait();
+            if !self.behind.pop_front().expect("not empty").wait() {
+                return Err("the GPU is stuck".into());
+            }
         }
         let len = frame.size[0] as usize * frame.size[1] as usize;
         let pool = self.pool.as_mut();

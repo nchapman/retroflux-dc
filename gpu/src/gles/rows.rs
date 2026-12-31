@@ -35,13 +35,15 @@ impl Fence {
         Ok(Self { display, sync })
     }
 
-    /// Wait, but not for ever: a stuck device never gets to it.
-    pub fn wait(&self) {
-        if let Ok(egl) = own::egl() {
-            // SAFETY: the sync object is of this display. If the wait fails,
-            // the context is lost, which the next draw reports.
-            let _ = unsafe { egl.client_wait_sync(self.display, self.sync, 0, STUCK) };
-        }
+    /// Wait, but not for ever: a stuck device never gets to it. Returns whether
+    /// this one did.
+    #[must_use]
+    pub fn wait(&self) -> bool {
+        own::egl().is_ok_and(|egl| {
+            // SAFETY: the sync object is of this display.
+            let status = unsafe { egl.client_wait_sync(self.display, self.sync, 0, STUCK) };
+            status == Ok(egl::CONDITION_SATISFIED)
+        })
     }
 }
 
@@ -80,7 +82,7 @@ enum Place {
     Mapped(Arc<Region>, Arc<Fence>),
     /// The device had to go.
     Saved(Vec<u32>),
-    /// It went without a warning.
+    /// It went without a warning, or is stuck.
     Lost,
 }
 
@@ -101,9 +103,12 @@ impl Rows {
 
     /// Copy them, as soon as they are there. Black if they never will be.
     pub fn read(&self) -> Vec<u32> {
-        match &*self.place() {
-            Place::Mapped(region, fence) => {
-                fence.wait();
+        let mut place = self.place();
+        if matches!(&*place, Place::Mapped(_, fence) if !fence.wait()) {
+            *place = Place::Lost;
+        }
+        match &*place {
+            Place::Mapped(region, _) => {
                 // SAFETY: the pool unmaps a region only after `save` or `lose`,
                 // which the lock keeps out. It has at least this many words, and
                 // the device does not write to it again while this refers to it.
@@ -327,6 +332,27 @@ mod tests {
         assert_eq!(shown[0] & 0xff_ffff, 0x07_0707);
         drop(other);
         drop(pool);
+    }
+
+    #[test]
+    fn a_picture_that_the_device_never_finishes_is_black() {
+        let own = own::Own::open().unwrap();
+        let gl = own.context().gl();
+        let mut pool = Pool::find(gl).unwrap();
+        let slot = pool.take(gl, 64).unwrap();
+        let never = Fence {
+            display: pool.display,
+            // SAFETY: EGL refuses to wait for this, or to destroy it.
+            sync: unsafe { egl::Sync::from_ptr(std::ptr::null_mut()) },
+        };
+        let rows = Rows {
+            len: 64,
+            place: Mutex::new(Place::Mapped(slot.0, Arc::new(never))),
+        };
+        assert_eq!(rows.read(), [0xff00_0000; 64]);
+        // It is not shown from there either.
+        assert!(rows.buffer().is_none());
+        pool.destroy(gl);
     }
 
     #[test]

@@ -36,9 +36,10 @@ enum Mode {
 }
 
 struct Console {
-    dc: Guest,
-    /// Runs the machine while this thread draws on the host's device.
+    /// Runs the machine while this thread draws on the host's device. It goes
+    /// first, or the machine could wait for an answer that nobody gives.
     lender: Option<Lender>,
+    dc: Guest,
     /// It draws on a device of its own.
     opened: bool,
     av: AvInfo,

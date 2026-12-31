@@ -195,15 +195,14 @@ fn serve(messages: &Receiver<Message>, seat: &mut Seat<'_>) {
                 job(seat);
             }
             Ok(Message::Await) => {
-                awake = true;
-                seat.nudge();
+                awake = seat.nudge();
             }
             Ok(Message::Rest(rested)) => {
                 awake = false;
                 seat.rest();
                 let _ = rested.send(());
             }
-            Err(RecvTimeoutError::Timeout) => seat.nudge(),
+            Err(RecvTimeoutError::Timeout) => awake = seat.nudge(),
             Ok(Message::Leave) | Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -318,11 +317,15 @@ impl Seat<'_> {
     }
 
     // The next render reports any failure of these.
-    fn nudge(&mut self) {
+
+    /// Returns whether to go on with it.
+    fn nudge(&mut self) -> bool {
         if let Some((drawer, context)) = self.drawer()
             && let Some(painter) = &mut drawer.painter
         {
-            let _ = painter.nudge(context);
+            painter.nudge(context).unwrap_or(false)
+        } else {
+            false
         }
     }
 
