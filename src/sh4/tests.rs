@@ -1727,6 +1727,31 @@ fn everything_that_needs_the_fpu_raises_an_exception_while_it_is_off() {
 }
 
 #[test]
+fn blocks_outlast_a_change_of_privilege() {
+    // User code at an address both modes can reach: ADD #1,R1; TRAPA #0;
+    // BRA back; NOP. The handler: ADD #1,R3; RTE; NOP.
+    let alias = CODE & 0x1fff_ffff;
+    let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0xc300, 0xaffc, 9]);
+    cpu.vbr = CODE + 0x1000;
+    for (i, word) in [0x7301, 0x002b, 9].into_iter().enumerate() {
+        board.write16(cpu.vbr + 0x100 + 2 * i as u32, word).unwrap();
+    }
+    cpu.set_sr(0);
+    board.status(0);
+    cpu.pc = alias;
+    assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+
+    let mut blocks = BlockCache::default();
+    board.refresh_direct_ram();
+    blocks.run(&mut cpu, &mut board, 1000).unwrap();
+    let decoded = blocks.boundary_rows();
+    let laps = cpu.r[1];
+    blocks.run(&mut cpu, &mut board, 1000).unwrap();
+    assert!(decoded != 0 && cpu.r[1] > laps);
+    assert_eq!(blocks.boundary_rows(), decoded);
+}
+
+#[test]
 fn unmasking_a_pending_interrupt_enters_it_at_once() {
     // LDC R1,SR between additions, with a timer interrupt waiting.
     let (mut cpu, mut board) = program_at(CODE, &[0x7901, 0x410e, 0x7901, 0xaffc, 9]);

@@ -656,7 +656,6 @@ impl Bus for Board {
     fn status(&mut self, sr: u32) {
         let priv_now = sr & (1 << 30) != 0;
         if priv_now != self.mmu.privileged {
-            self.code.invalidate();
             self.mmu.privileged = priv_now;
             self.refresh_direct_ram();
         }

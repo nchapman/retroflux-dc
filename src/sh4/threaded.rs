@@ -48,6 +48,8 @@ const DN: u32 = 1 << 18;
 const FPSCR_KEY_MASK: u32 = PR | SZ | 3;
 /// In SR, that the FPU is off. FPSCR has nothing there that a block depends on.
 const FD: u32 = 1 << 15;
+/// Privilege, which is in SR further up than a key has room for.
+const MD: u32 = 1 << 14;
 
 type Arena = [Op; ARENA_CAP];
 type Handler = fn(&mut Cpu, &mut Board, &Arena, usize, i32, u64) -> i32;
@@ -852,7 +854,7 @@ impl BlockCache {
 /// What of FPSCR and SR a block depends on.
 #[inline(always)]
 fn mode_key(cpu: &Cpu) -> u32 {
-    cpu.fpscr & FPSCR_KEY_MASK | cpu.sr & FD
+    cpu.fpscr & FPSCR_KEY_MASK | cpu.sr & FD | cpu.sr >> 16 & MD
 }
 
 /// The fields of `mode_key`, which decide what an instruction does.

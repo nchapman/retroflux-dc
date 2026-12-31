@@ -425,8 +425,8 @@ impl Board {
             let phys = self.mmu.code_page(addr)?;
             return (phys >> 26 == RAM_AREA >> 26).then_some(phys);
         }
-        // Only a fetch can raise the address error. Changing mode drops every
-        // block, so none decoded with privilege outlives it.
+        // Only a fetch can raise the address error. Privilege is part of what
+        // identifies a block, so none decoded with it runs without.
         if addr >= 0x8000_0000 && !self.mmu.privileged {
             return None;
         }
