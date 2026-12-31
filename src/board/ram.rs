@@ -254,8 +254,12 @@ impl Board {
     }
 
     /// Whether what a write does to the page does not matter any more, and for
-    /// code whether starting a block there does not.
+    /// code whether starting a block there does not. Generated code always costs
+    /// the same, and nobody marks its pages.
     pub(super) fn is_page_settled(&self, at: usize, access: super::Access) -> bool {
+        if self.code.compiled.is_some() {
+            return true;
+        }
         let page = self.code.pages[(at & MASK) / PAGE];
         match access {
             super::Access::Fetch => page != 0 || at >> 16 == 0,

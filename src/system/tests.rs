@@ -902,6 +902,27 @@ fn the_cpu_can_change_while_a_program_runs() {
     }
 }
 
+/// Generated code does not mark its pages as the interpreter does.
+#[test]
+fn generated_code_that_waits_for_ram_is_passed_over() {
+    // MOVA +20,R0; MOV R0,R8; wait: MOV.L @R8,R0; TST R0,R0; BT wait
+    let mut dc = counter();
+    for (addr, op) in (ENTRY..)
+        .step_by(2)
+        .zip([0xc704, 0x6803, 0x6082, 0x2008, 0x89fc])
+    {
+        dc.board.write16(addr, op).unwrap();
+    }
+    dc.board.write32(ENTRY + 20, 0).unwrap();
+    if !dc.recompile(true) {
+        return;
+    }
+    CARRIED.set(0);
+    dc.run_cycles(2_000_000).unwrap();
+    let carried = CARRIED.get();
+    assert!(carried > 1_000_000, "{carried}");
+}
+
 const COUNTER: u32 = 0xffd8_000c;
 /// Where a transfer of so many bytes ends.
 const LAST: u32 = 0x8c08_0000 + SIX_SECTORS - 4;
