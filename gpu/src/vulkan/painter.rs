@@ -246,8 +246,10 @@ impl Painter {
         let stock = self
             .stock
             .insert(Stock::new(context, layout, features.anisotropy));
-        let blank = Loader(device, stock).create(Color::Number, [1, 1], 1)?;
+        let mut loader = Loader(device, stock);
+        let blank = loader.create(Color::Number, [1, 1], 1)?;
         self.blank_texture = Some(blank);
+        loader.upload((blank, 0, [0, 0, 1, 1]), Color::Number, &[0]);
         self.blank = Some((blank.view(), stock.sampler(device, 0, false, false)?));
         let formats = [COLOR, DEEP]
             .into_iter()
@@ -425,7 +427,7 @@ impl Painter {
         };
         let stock = self.stock.as_mut().expect("made with the painter");
         let blank = self.blank.expect("made with the painter");
-        // The first scene has to give this its layout.
+        // The first scene has to upload this.
         if self.blank_is_new {
             self.blank_is_new = false;
         } else {

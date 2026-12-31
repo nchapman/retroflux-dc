@@ -898,12 +898,12 @@ fn packed_rgb565_reaches_blending_before_byte_conversion() {
     );
     render(&mut p, &mut v);
     let pixel = p.image().unwrap().pixels[0];
-    let tolerance = u8::from(filters_itself(&mut p));
+    let tolerance = u8::from(!samples_like_apple(&mut p));
     assert!(alike(pixel, 0xffe28900, tolerance), "{pixel:08x}");
 }
 
-/// Whether the GPU filters textures in its own way, with weights of few bits.
-/// Otherwise the shader does it, exactly as the reference recordings have it.
+/// Whether this draws with OpenGL ES, which looks palettes up and orders depths
+/// in its own way.
 fn filters_itself(p: &mut Pvr) -> bool {
     p.gpu().api() == retroflux_dc_gpu::Api::Gles
 }
@@ -917,6 +917,13 @@ fn alike(a: u32, b: u32, tolerance: u8) -> bool {
 /// GPUs may round differently where a value is halfway between two results.
 /// Expect what the reference does on the Mac only from the same GPUs.
 const BREAKS_TIES_LIKE_APPLE: bool = cfg!(target_vendor = "apple");
+
+/// Whether textures are sampled as they were where the reference was measured.
+/// Drivers widen packed colors, choose levels and spread samples in their own
+/// ways.
+fn samples_like_apple(p: &mut Pvr) -> bool {
+    BREAKS_TIES_LIKE_APPLE && !filters_itself(p)
+}
 
 #[test]
 fn nearest_projection_at_texel_boundaries_depends_on_tile_origin() {
@@ -1085,7 +1092,7 @@ fn mipmapped_linear_filter_uses_both_levels_and_the_footprint_aspect() {
         render(&mut p, &mut v);
         let red = p.image().unwrap().pixels[0] >> 16 & 255;
         // Without the second tap, a wide footprint has the level for its width.
-        if !filters_itself(&mut p) {
+        if samples_like_apple(&mut p) {
             assert_eq!(red, expected, "du={du}, dv={dv}, bias={bias}");
         } else if du == dv {
             assert!(red.abs_diff(expected) <= 4, "{red}: du={du}, bias={bias}");
@@ -1138,7 +1145,7 @@ fn linear_minification_spreads_two_samples_along_the_major_axis() {
         send(&mut p, &mut v, [0; 8]);
         render(&mut p, &mut v);
         let drawn = p.image().unwrap().pixels[0] >> 16 & 255;
-        if width == 1. || !filters_itself(&mut p) {
+        if width == 1. || samples_like_apple(&mut p) {
             assert_eq!(drawn, red, "width={width}");
         }
     }
@@ -1151,7 +1158,7 @@ fn linear_minification_follows_the_diagonal_of_a_slanted_footprint() {
     // are 94/256 of a texel to the sides, and not 48/256 as along the longer.
     let (mut p, mut v) = setup();
     init(&mut p, &mut v);
-    if filters_itself(&mut p) {
+    if !samples_like_apple(&mut p) {
         return;
     }
     regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
@@ -1195,7 +1202,7 @@ fn linear_minification_follows_the_diagonal_of_a_slanted_footprint() {
 #[test]
 fn linear_filter_weighs_unquantized_channels() {
     let (mut p, mut v) = setup();
-    let tolerance = u8::from(filters_itself(&mut p));
+    let tolerance = u8::from(!samples_like_apple(&mut p));
     let near = |a, b| assert!(alike(a, b, tolerance), "{a:08x} is not {b:08x}");
     let at = |v: &Vram, x: f32| texel(&p, v, 1 << 13, 0x0c000000, [x / 8., 0.0625]);
     v[..4].copy_from_slice(&[0, 0, 255, 255]);
@@ -1211,7 +1218,7 @@ fn a_filtered_texel_next_to_a_tie_rounds_as_in_flycast() {
     // Flycast's fragment shader with GL 4.1 on an M4 Max, blending 0 and 255:
     // 132 of 256 steps are 131.484, and give 131.
     let (mut p, mut v) = setup();
-    if filters_itself(&mut p) {
+    if !samples_like_apple(&mut p) {
         return;
     }
     v[..4].copy_from_slice(&[0, 0, 255, 255]);
@@ -1273,7 +1280,7 @@ fn planar_colors_repeat_their_bits_and_twiddled_ones_are_divided() {
     // 11/63 is 45, of 255.
     let (mut p, mut v) = setup();
     // Drivers of OpenGL ES widen packed colors in their own way.
-    let tolerance = u8::from(filters_itself(&mut p));
+    let tolerance = u8::from(!samples_like_apple(&mut p));
     const PLANAR: u32 = 1 << 26;
     for (format, stored, planar, twiddled) in [
         (0, 0x8000 | 3 << 10 | 7 << 5 | 3, 0xff18_3918, 0xff19_3a19),
@@ -1319,7 +1326,7 @@ fn a_rendered_565_texture_stays_packed_as_flycast_keeps_it() {
     let (packed, widened) = (0xffc5_0000, 0xffc6_0000);
     assert_eq!(drawn(true), [widened; 2]);
     let (mut p, _) = setup();
-    if !filters_itself(&mut p) {
+    if samples_like_apple(&mut p) {
         assert_eq!(drawn(false), [packed, widened]);
     }
 }
@@ -1328,7 +1335,7 @@ fn a_rendered_565_texture_stays_packed_as_flycast_keeps_it() {
 fn palettes_repeat_their_bits_only_where_flycast_looks_them_up_in_its_shader() {
     let (mut p, v) = setup();
     // With OpenGL ES the shader also looks up those of the first two kinds.
-    let tolerance = u8::from(filters_itself(&mut p));
+    let tolerance = u8::from(!samples_like_apple(&mut p));
     for (kind, stored, shader, packed) in [
         (0, 0x8000 | 3 << 10 | 7 << 5 | 3, 0xff18_3918, 0xff19_3a19),
         (1, 3 << 11 | 11 << 5 | 7, 0xff18_2c39, 0xff19_2d3a),
@@ -1357,7 +1364,7 @@ fn palettes_repeat_their_bits_only_where_flycast_looks_them_up_in_its_shader() {
 #[test]
 fn linear_filter_clamp_flip_and_yuv_chroma() {
     let (mut p, mut v) = setup();
-    let tolerance = u8::from(filters_itself(&mut p));
+    let tolerance = u8::from(!samples_like_apple(&mut p));
     v[..4].copy_from_slice(&[0, 248, 31, 0]);
     v[14..16].copy_from_slice(&[224, 7]);
     let sample = |mode, u| texel(&p, &v, mode, 0xc000000, [u, 0.0625]);

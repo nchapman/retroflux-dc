@@ -1333,7 +1333,7 @@ mod tests {
                 let place = [x, y, 1., 0., 0., 0., 0.].map(f32::to_bits);
                 vertices.extend(place.into_iter().chain([gray, 0, gray, 0, n as u32]));
             }
-            materials.extend([0u32, u32::from(blend) << 24, 0, 0, 0, 0, 0, 0, 0, 0]);
+            materials.extend([0u32, u32::from(blend) << 24, 0, 0, 0, 0, 0, 0]);
             runs.push(Run {
                 start,
                 bounds: [0., 0., side, side],
