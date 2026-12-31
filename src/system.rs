@@ -327,6 +327,12 @@ impl Dreamcast {
         true
     }
 
+    /// Whether rendered screens go to video memory, as on the console, or only
+    /// to the display, which is what Flycast does unless told otherwise.
+    pub fn copy_screens(&mut self, on: bool) {
+        self.board.pvr.copy_screens(on);
+    }
+
     fn run_budget(&mut self, cycles: u32, stop_at_field: bool) -> Result<(), String> {
         if self.failed {
             return Err("execution panicked earlier; reset the machine".into());
@@ -734,7 +740,7 @@ impl Dreamcast {
         } else {
             Self::from_program(&self.program).expect("validated program")
         };
-        fresh.board.pvr.inherit_gpu(&self.board.pvr);
+        fresh.board.pvr.inherit_host(&self.board.pvr);
         fresh.load_vmu(self.vmu());
         fresh.engine = self.engine.clone();
         #[cfg(feature = "timing-controls")]

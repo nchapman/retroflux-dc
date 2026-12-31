@@ -58,7 +58,8 @@ impl Field for Pvr {
             #[cfg(feature = "timing-controls")]
                 render_clock: _,
             pending,
-            queue: _, // A field always joins its render before returning.
+            copies_screens: _, // Belongs to the host.
+            queue: _,          // A field always joins its render before returning.
             ta,
             yuv_ready,
             yuv,

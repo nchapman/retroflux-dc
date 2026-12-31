@@ -29,6 +29,9 @@ pub(crate) struct Pvr {
     #[cfg(feature = "timing-controls")]
     pub(crate) render_clock: crate::system::controls::Clock,
     pending: Option<Surface>,
+    /// Whether a rendered screen also goes to VRAM, as on the console, rather
+    /// than only to the display. A setting of the host's, not machine state.
+    copies_screens: bool,
     queue: overlap::Queue,
     ta: Ta,
     yuv: Vec<u8>,
@@ -66,6 +69,7 @@ impl Default for Pvr {
             #[cfg(feature = "timing-controls")]
             render_clock: Default::default(),
             pending: None,
+            copies_screens: true,
             queue: Default::default(),
             ta: Ta::default(),
             yuv: Vec::new(),
@@ -112,9 +116,15 @@ impl Pvr {
         self.queue.gpu = Some(gpu);
     }
 
-    /// Keep drawing on the device that a machine being replaced used.
-    pub(crate) fn inherit_gpu(&mut self, old: &Self) {
+    /// Keep the device and setting of a machine being replaced.
+    pub(crate) fn inherit_host(&mut self, old: &Self) {
         self.queue.gpu.clone_from(&old.queue.gpu);
+        self.copies_screens = old.copies_screens;
+    }
+
+    /// Whether to copy rendered screens to VRAM from now on.
+    pub(crate) fn copy_screens(&mut self, on: bool) {
+        self.copies_screens = on;
     }
 
     pub(crate) fn read(&self, addr: u32) -> u32 {

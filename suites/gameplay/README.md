@@ -239,7 +239,9 @@ mise run lab -- suite run "$trial/lock.json" --reference "$CORE" \
 ```
 
 Name the CPU when this core is the candidate. The interpreter is the one that has
-to match: `--candidate-option retroflux_dc_cpu=interpreter`.
+to match: `--candidate-option retroflux_dc_cpu=interpreter`. Add
+`--candidate-option retroflux_dc_screen_copy=disabled` too. The recordings were
+made without Flycast's framebuffer emulation, which leaves screens out of VRAM.
 
 Hand off the trial identity, exact revisions, digests, event step, channel
 results and replay command. Stop here. For later promotion, follow the

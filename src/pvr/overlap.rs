@@ -211,6 +211,13 @@ impl Pvr {
     /// can see them.
     pub(super) fn complete_render(&mut self, vram: &mut Vram) {
         self.remaining = None;
+        // Only screens are still being drawn by now: textures were waited for.
+        let texture = self.pending.as_ref().is_some_and(Surface::is_texture);
+        if !self.copies_screens && !texture {
+            self.pending = None;
+            self.forget_packed();
+            return;
+        }
         vram.set_awaited(Some(self.queue.target));
         if self.queue.is_finished() {
             self.land(vram);
@@ -296,6 +303,7 @@ impl Pvr {
         mirror.update(vram);
         self.queue.target = Surface::footprint(self);
         let packed_buf = self.queue.spare(vram);
+        let copies_screens = self.copies_screens;
         let rendering = self.queue.gpu().start(move |seat| {
             let _span = span(Span::Render);
             let mut passes = passes;
@@ -311,7 +319,11 @@ impl Pvr {
             renderer.queue_display(&surface);
             surface.resolve(&renderer, &mirror);
             let packing = span(Span::RenderPack);
-            let (packed, packed_buf) = surface.prepare_commit(packed_buf);
+            let (packed, packed_buf) = if copies_screens {
+                surface.prepare_commit(packed_buf)
+            } else {
+                (None, packed_buf)
+            };
             packing.end();
             Output {
                 surface,
@@ -356,7 +368,10 @@ impl Pvr {
                 self.display.queued = output.queued;
                 self.swap_display(self.read(0x50));
             }
-            self.pending = Some(output.surface);
+            // One that is not copied is of no use once its time is up.
+            let wanted =
+                self.copies_screens || output.surface.is_texture() || self.remaining.is_some();
+            self.pending = wanted.then_some(output.surface);
             self.queue.packed_commit = output.packed;
         }
     }
@@ -440,6 +455,67 @@ mod tests {
         p.end_field(&mut vram);
         assert_eq!([vram[0x20000], vram[0x20001]], [0xe0, 7]);
         assert!(p.queue.packed_commit.is_none());
+    }
+
+    #[test]
+    fn a_screen_that_is_not_copied_shows_but_stays_out_of_memory() {
+        // Whether the field ends before the guest's render time is up, after
+        // it, or the render takes longer than that.
+        for order in 0..3 {
+            let mut p = Pvr::default();
+            let mut vram = Vram::default();
+            p.copy_screens(false);
+            aim(&mut p, &mut vram);
+            p.write(0x50, 0x10000, &mut vram);
+            vram.written(0x20000, 4)[0x20000..0x20004].fill(0x5a);
+            p.begin_field();
+            p.submit(&mut vram, vec![cover(true)]);
+            if order == 0 {
+                p.end_field(&mut vram);
+                p.begin_field();
+            } else if order == 2 {
+                p.slow_render();
+            }
+            p.complete_render(&mut vram);
+            assert!(!vram.is_awaiting());
+            p.end_field(&mut vram);
+            assert_eq!(vram[0x20000..0x20004], [0x5a; 4], "{order}");
+            let shown = p.image().expect("a picture");
+            // The display's origin puts a border around it.
+            let middle = shown.height / 2 * shown.width + shown.width / 2;
+            assert_eq!(shown.pixels[middle], 0xff00_ff00, "{order}");
+            // A state of it loads.
+            assert!(p.pending.is_none());
+            let mut state = vec![0; p.size()];
+            let mut writer = Writer::new(&mut state[..]);
+            p.save(&mut writer).unwrap();
+            writer.finish().unwrap();
+            p.load(&mut Reader::new(&state[..])).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rendered_texture_is_always_copied() {
+        let mut p = Pvr::default();
+        let mut vram = Vram::default();
+        p.copy_screens(false);
+        aim(&mut p, &mut vram);
+        p.write(0x60, 0x100_0000 | 0x20000, &mut vram);
+        p.begin_field();
+        p.submit(&mut vram, vec![cover(true)]);
+        p.complete_render(&mut vram);
+        p.end_field(&mut vram);
+        assert_eq!([vram[0x20000], vram[0x20001]], [0xe0, 7]);
+    }
+
+    #[test]
+    fn a_machine_that_takes_over_copies_screens_as_the_old_one_did() {
+        let mut old = Pvr::default();
+        old.copy_screens(false);
+        let mut fresh = Pvr::default();
+        fresh.inherit_host(&old);
+        assert!(!fresh.copies_screens);
+        assert!(!old.clone().copies_screens);
     }
 
     #[test]

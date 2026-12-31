@@ -14,7 +14,11 @@ sha256 = "cef171b09dc5e45f9780a05b89efbd8640058bbd408a7779fbfdfc9c2af915b6"
 presets = "suites/gameplay/presets/ntsc.json"
 player = "model"
 # The interpreter is what has to match. It is not the default.
-candidate_options = ["retroflux_dc_cpu=interpreter"]
+# Flycast runs without framebuffer emulation: it keeps screens out of VRAM.
+candidate_options = [
+    "retroflux_dc_cpu=interpreter",
+    "retroflux_dc_screen_copy=disabled",
+]
 
 [suites.shared-dc]
 mode = "ntsc"

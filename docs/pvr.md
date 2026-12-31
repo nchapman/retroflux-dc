@@ -216,6 +216,13 @@ sorted whole, by their farthest vertex, not per pixel. One departs from it: a
 user clip that excludes its rectangle applies to shadow volumes as it does to
 polygons, where Flycast leaves such volumes unclipped.
 
+`retroflux_dc_screen_copy` decides whether a rendered screen also goes to VRAM.
+It does by default, as on the console. Flycast only does that with framebuffer
+emulation, which the reference recordings leave off, so comparisons with them
+turn it off here as well. Games that show a buffer that they rendered to
+without writing it first, such as Ikaruga, look different. Rendered textures
+always go to VRAM.
+
 `framebuffer.rs` intersects region bounds with the framebuffer clip, scales
 display writes, packs guest formats and distinguishes the narrow framebuffer
 bus from bit-24 wide render-to-texture (RTT). A render samples memory as of

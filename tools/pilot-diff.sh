@@ -12,7 +12,7 @@ actual=$(shasum -a 256 "$core")
 [[ ${actual%% *} == "$expected" ]] || { echo 'wrong Mac reference digest' >&2; exit 1; }
 options=$(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["reference_options"], sep="\n")' "$trial/plan.json")
 # The recompiler is loose about time, so only the interpreter can match.
-args=(--candidate-option retroflux_dc_cpu=interpreter)
+args=(--candidate-option retroflux_dc_cpu=interpreter --candidate-option retroflux_dc_screen_copy=disabled)
 while IFS= read -r option; do
     args+=(--reference-option "$option")
 done <<< "$options"

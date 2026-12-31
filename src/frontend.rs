@@ -231,6 +231,7 @@ fn present(
 }
 
 pub(crate) const CPU: &str = "retroflux_dc_cpu";
+const SCREEN_COPY: &str = "retroflux_dc_screen_copy";
 
 impl Emulator for Core {
     const VIDEO: Video = DISPLAY.video();
@@ -250,6 +251,13 @@ impl Emulator for Core {
             &["recompiler", "interpreter"],
         )
         .labels(&["Recompiler", "Interpreter"])
+        .startup_only(),
+        CoreOption::new(
+            SCREEN_COPY,
+            "Copy screens to video memory (disabled = as Flycast, reload required)",
+            "enabled",
+            &["enabled", "disabled"],
+        )
         .startup_only(),
         #[cfg(feature = "timing-controls")]
         crate::system::controls::OPTION,
@@ -287,6 +295,7 @@ impl Emulator for Core {
         };
         // Hosts that forbid generated code get the interpreter anyway.
         dc.recompile(config.option(CPU) == Some("recompiler"));
+        dc.copy_screens(config.option(SCREEN_COPY) != Some("disabled"));
         #[cfg(feature = "timing-controls")]
         dc.configure_timing(config.options())?;
         Ok(Self(Mode::Console(Box::new(Console::new(dc)))))
