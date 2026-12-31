@@ -151,6 +151,10 @@ pub(crate) trait Bus {
     fn peek_code(&self, _addr: u32) -> Option<u16> {
         None
     }
+    /// The instruction at an address, if finding it changes nothing.
+    fn code_word(&self, _addr: u32) -> Option<u16> {
+        None
+    }
     /// A block starts at an address, or goes on there in another page.
     fn starts_block(&mut self, _pc: u32) {}
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
@@ -424,12 +428,11 @@ impl Cpu {
     }
 
     /// What the rest of a block costs from an instruction on, as `issue` will
-    /// charge it, and which instruction ends it.
+    /// charge it, and which instruction ends it. `None` if there is no code.
     pub(crate) fn rest_of_block(
         bus: &impl Bus,
         mut pc: u32,
         timing: &Timing,
-        word: impl Fn(u32) -> Option<u16>,
     ) -> Option<(u32, u16)> {
         let mut cpu = Self {
             timing: timing.clone(),
@@ -437,12 +440,12 @@ impl Cpu {
         };
         let mut total = 0;
         loop {
-            let op = word(pc)?;
+            let op = bus.code_word(pc)?;
             let mut cost = cpu.charge(bus, op);
             let after = pc.wrapping_add(2);
             let delayed = is_delayed(op);
             if delayed {
-                cost += cpu.charge(bus, word(after)?);
+                cost += cpu.charge(bus, bus.code_word(after)?);
             }
             total += cost;
             let last = if delayed || timing::ends_block(op) {
@@ -567,6 +570,8 @@ impl Cpu {
     #[inline(always)]
     fn retire<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let pc = self.pc;
+        // Issuing an instruction charges for it before it can fault.
+        let before = self.timing.clone();
         match self.issue::<BLOCK>(bus) {
             Ok(cycles) => Ok(cycles),
             Err(fault)
@@ -576,13 +581,18 @@ impl Cpu {
                 Err(fault)
             }
             Err(fault) => {
-                if BLOCK {
+                // Flycast has charged for all of the block by then, but has
+                // none if there is no code.
+                let cost = if BLOCK {
                     self.timing = Timing::default();
-                }
+                    Self::rest_of_block(bus, pc, &before).map_or(0, |(cost, _)| cost)
+                } else {
+                    5
+                };
                 bus.event(0x24, fault as u32);
                 let miss = matches!(fault, Fault::TlbRead | Fault::TlbWrite);
                 self.enter(bus, pc, if miss { 0x400 } else { 0x100 });
-                Ok(5)
+                Ok(cost)
             }
         }
     }

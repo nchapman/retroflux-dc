@@ -64,8 +64,9 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
   whatever it writes. Pages are 16 KiB on the Mac that made the recordings, so
   they are here, on any host. Checkpoints keep which pages were written to.
 - The interpreter charges on successful return from an instruction handler,
-  so a nested delay slot is charged **before** its branch. Faults, exception
-  pipeline drain, cache and external access costs are separate. A missing
+  so a nested delay slot is charged **before** its branch. The decoder charges
+  a block that faults in full, and nothing if there is no code to fetch, as when
+  Windows CE makes a system call. Exception pipeline drain, cache and external access costs are separate. A missing
   descriptor's zero issue cost is not permission to execute a reserved word.
 - Once a guest maps an ordinary page with translation on, as Windows CE does,
   the first three memory operations of a block add five cycles each and blocks

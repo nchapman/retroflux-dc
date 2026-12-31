@@ -1037,6 +1037,26 @@ fn call_latches_target_and_publishes_link_after_slot() {
 }
 
 #[test]
+fn a_fault_costs_the_whole_block_and_nothing_without_one() {
+    // MOV.L @R1,R2; ADD #1,R3; ADD #1,R3; RTS; NOP
+    let words = [0x6212, 0x7301, 0x7301, 0x000b, 9];
+    let cost = |threaded, at, address| {
+        let (mut cpu, mut board) = program_at(CODE, &words);
+        cpu.vbr = CODE + 0x1000;
+        (cpu.r[1], cpu.pr) = (address, CODE);
+        let cost = block_at(at, threaded, &mut cpu, &mut board);
+        (cost, cpu.pc == cpu.vbr + 0x100)
+    };
+    for threaded in [false, true] {
+        let (whole, faults) = cost(threaded, CODE, CODE);
+        assert!(!faults);
+        assert_eq!(cost(threaded, CODE, CODE + 1), (whole, true));
+    }
+    // As Windows CE makes its system calls.
+    assert_eq!(cost(false, 0xffff_fd1f, CODE), (0, true));
+}
+
+#[test]
 fn slot_fault_saves_branch_pc_and_switches_banks() {
     let (mut cpu, mut board) = program(&[0xa001, 0xffff]);
     cpu.r[0] = 42;

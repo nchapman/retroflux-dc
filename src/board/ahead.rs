@@ -4,7 +4,6 @@
 //! down, so any number of them can be made at once, later, as long as the CPU
 //! observes nothing in between. An access that could, or that could start or
 //! finish something, stops with `Fault::Clock` before it has any effect.
-use super::ram::{AREA, RAM_AREA};
 use super::{Access, Board, Bus, Fault};
 use crate::sh4::{Cpu, Still, Timing, reios};
 
@@ -202,7 +201,7 @@ impl Board {
             }
             Block::Ends(end) => *end,
             Block::Goes(pc, timing, start) => {
-                let rest = self.rest_of_block(*pc, timing);
+                let rest = Cpu::rest_of_block(self, *pc, timing);
                 start + rest.map_or(0, |(cycles, _)| cycles)
             }
         };
@@ -241,21 +240,11 @@ impl Board {
         Ok(())
     }
 
-    /// What the rest of a block costs from an instruction on, and which one
-    /// ends it. `None` for code outside RAM and behind the MMU.
-    fn rest_of_block(&self, pc: u32, timing: &Timing) -> Option<(u32, u16)> {
-        Cpu::rest_of_block(self, pc, timing, |addr| {
-            let plain = addr & AREA == RAM_AREA && self.direct_mapping(addr);
-            plain.then(|| self.ram_opcode(addr))
-        })
-    }
-
     /// Whether Flycast drops the rest of a slice when a frame ends before the
     /// block at `pc`. It does if the CPU has to look for that block anew.
     pub(crate) fn drops_slice_at(&self, pc: u32) -> bool {
         self.mmu.translating()
-            || self
-                .rest_of_block(pc, &Timing::default())
+            || Cpu::rest_of_block(self, pc, &Timing::default())
                 .is_some_and(|(_, last)| Cpu::loads_status(last))
     }
 

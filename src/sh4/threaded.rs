@@ -603,10 +603,12 @@ impl BlockCache {
             return Err((fault, (budget - left + partial) as u32));
         }
         cpu.timing = Timing::default();
+        let rest = Cpu::rest_of_block(board, fault_pc, &rows[limit].timing);
+        let cost = partial + rest.map_or(0, |(cost, _)| cost as i32);
         board.event(0x24, fault as u32);
         let miss = matches!(fault, Fault::TlbRead | Fault::TlbWrite);
         cpu.enter(board, fault_pc, if miss { 0x400 } else { 0x100 });
-        Ok(left - (partial + 5))
+        Ok(left - cost)
     }
 
     /// Replace runs of a new block that have fused code, longest first.

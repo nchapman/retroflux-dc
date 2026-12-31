@@ -557,6 +557,10 @@ impl Bus for Board {
         }
         Some(self.ram_opcode(phys))
     }
+    fn code_word(&self, addr: u32) -> Option<u16> {
+        let phys = self.code_phys(addr)?;
+        (phys & 0x1c00_0001 == RAM_AREA).then(|| self.ram_opcode(phys))
+    }
     fn starts_block(&mut self, pc: u32) {
         self.note_block(pc);
     }
