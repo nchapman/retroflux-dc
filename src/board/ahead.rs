@@ -173,7 +173,7 @@ impl Board {
         if matches!(self.timer.block, Block::Untimed) {
             return self.read32(addr);
         }
-        let end = Block::Ends(self.time(left));
+        let end = Block::Ends(self.time(left) + self.walks);
         let known = std::mem::replace(&mut self.timer.block, end);
         let value = self.read32(addr);
         self.timer.block = known;

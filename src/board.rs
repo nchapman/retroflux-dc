@@ -57,9 +57,9 @@ pub(crate) struct Board {
     slots: slots::Slots,
     /// While the BIOS runs, what the kernel of Windows CE keeps in R4 of the
     /// other bank.
-    bios_thread: Option<u32>,
+    walks_for: Option<u32>,
     /// What table walks for the BIOS cost. Never kept between instructions.
-    bios_walks: u32,
+    walks: u32,
     chip: OnChip,
     holly: Holly,
     pub(crate) pvr: crate::pvr::Pvr,
@@ -76,7 +76,7 @@ pub(crate) struct Board {
 }
 
 crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,slots,chip,holly,pvr,drive,maple,maple_delay,maple_wait,modem,clock}
- skip {boot,ahead,timer,bios_thread,bios_walks}
+ skip {boot,ahead,timer,walks_for,walks}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
 
@@ -104,8 +104,8 @@ impl Board {
             caches: vec![ram::CacheLine::default(); ram::CACHE_LINES].into_boxed_slice(),
             mmu: Mmu::default(),
             slots: slots::Slots::default(),
-            bios_thread: None,
-            bios_walks: 0,
+            walks_for: None,
+            walks: 0,
             chip: OnChip::default(),
             holly: Holly::default(),
             pvr: crate::pvr::Pvr::default(),
@@ -445,12 +445,17 @@ impl Board {
         if addr as usize & (size - 1) == 0 && self.direct_mapping(addr) {
             return Ok(addr & 0x1fff_ffff);
         }
+        self.translate_or_walk(addr, size, access)
+    }
+
+    /// Translate an address. The BIOS and decoded blocks go on after a miss that
+    /// the guest's tables resolve: they could not start again.
+    fn translate_or_walk(&mut self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
         let found = self.mmu.translate(addr, size, access);
-        // The BIOS goes on after a miss. It could not start again.
-        if let (Err(Fault::TlbRead | Fault::TlbWrite), Some(thread)) = (&found, self.bios_thread)
+        if let (Err(Fault::TlbRead | Fault::TlbWrite), Some(thread)) = (&found, self.walks_for)
             && self.resolve_miss(thread).is_some()
         {
-            self.bios_walks += crate::sh4::TABLE_WALK;
+            self.walks += crate::sh4::TABLE_WALK;
             return self.mmu.translate(addr, size, access);
         }
         found
@@ -612,7 +617,7 @@ impl Bus for Board {
         Some(addr)
     }
     fn take_walks(&mut self) -> u32 {
-        std::mem::take(&mut self.bios_walks)
+        std::mem::take(&mut self.walks)
     }
     fn compiled_slot(&self) -> Option<u16> {
         self.slot()
@@ -631,6 +636,13 @@ impl Bus for Board {
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
         if self.direct_ram(addr, 2).is_some() {
             return Ok(self.ram_opcode(addr));
+        }
+        // Flycast has fetched all of a block that it runs. Only looking for the
+        // block counts as finding its page.
+        if self.mmu.mapped()
+            && let Some(phys) = self.code_ram_phys(addr)
+        {
+            return Ok(self.ram_opcode(phys));
         }
         Ok(self.read(addr, 2, Access::Fetch)? as u16)
     }
@@ -659,7 +671,7 @@ impl Bus for Board {
         match op & 0xf0ff {
             0x38 if op == 0x38 => self.map_with(Mmu::ldtlb)?,
             0x83 if addr >> 26 == 0x38 => {
-                let dst = self.mmu.translate(addr & !31, 4, Access::Flush)?;
+                let dst = self.translate_or_walk(addr & !31, 4, Access::Flush)?;
                 self.flush_queue(dst)?;
             }
             // Fetching a line has no effect without a cache. Maintaining one

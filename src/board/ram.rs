@@ -410,15 +410,20 @@ fn low_bits(size: usize) -> u32 {
     allow(dead_code, reason = "profile builds step single instructions")
 )]
 impl Board {
-    /// The physical address of code that can be decoded into blocks: main RAM,
-    /// untranslated. A guest that maps pages has other rules for blocks.
+    /// The physical address of code that can be decoded into blocks: main RAM.
+    /// Translated code has to belong to a guest that maps ordinary pages, whose
+    /// blocks are looked up by where they are and end with their page.
     #[inline(always)]
     pub(crate) fn code_ram_phys(&self, addr: u32) -> Option<u32> {
         if addr & 1 != 0 || addr >= 0xc000_0000 {
             return None;
         }
-        if self.mmu.translating() && (addr < 0x8000_0000 || self.mmu.mapped()) {
-            return None;
+        if self.mmu.translating() && addr < 0x8000_0000 {
+            if !self.mmu.mapped() {
+                return None;
+            }
+            let phys = self.mmu.code_page(addr)?;
+            return (phys >> 26 == RAM_AREA >> 26).then_some(phys);
         }
         // Only a fetch can raise the address error. Changing mode drops every
         // block, so none decoded with privilege outlives it.
@@ -433,6 +438,20 @@ impl Board {
         let phys = self.code_ram_phys(addr)?;
         self.mark_code_word(phys);
         Some(self.ram_opcode(phys))
+    }
+
+    /// Decoded code depends on the instruction at an address, if it is in RAM.
+    pub(crate) fn depend_on_code(&mut self, addr: u32) {
+        if let Some(phys) = self.code_ram_phys(addr) {
+            self.mark_code_word(phys);
+        }
+    }
+
+    /// From now on, have misses resolved at once for a thread of Windows CE, or
+    /// raised.
+    #[inline(always)]
+    pub(crate) fn walk_for(&mut self, thread: Option<u32>) {
+        self.walks_for = thread;
     }
 
     /// Where a constant is that can become part of generated code. That takes

@@ -46,6 +46,8 @@ const PR: u32 = 1 << 19;
 const SZ: u32 = 1 << 20;
 const DN: u32 = 1 << 18;
 const FPSCR_KEY_MASK: u32 = PR | SZ | 3;
+/// In SR, that the FPU is off. FPSCR has nothing there that a block depends on.
+const FD: u32 = 1 << 15;
 
 type Arena = [Op; ARENA_CAP];
 type Handler = fn(&mut Cpu, &mut Board, &Arena, usize, i32, u64) -> i32;
@@ -161,6 +163,7 @@ struct Boundary {
 struct Suspended {
     timing: Timing,
     pc: u32,
+    place: u32,
     fpscr_key: u32,
     slot: usize,
     op_start: u32,
@@ -170,6 +173,8 @@ struct Suspended {
 #[derive(Clone)]
 struct BlockEntry {
     pc: u32,
+    // Where that is in RAM for a guest that maps pages, zero for others.
+    place: u32,
     fpscr_key: u32,
     // Issue state on entry. A block that stops mid-group, at an instruction
     // left to single steps, is continued by one that starts mid-group.
@@ -191,6 +196,7 @@ impl Default for BlockEntry {
     fn default() -> Self {
         Self {
             pc: u32::MAX,
+            place: 0,
             fpscr_key: 0,
             timing: Timing::default(),
             generation: 0,
@@ -217,7 +223,7 @@ pub(crate) struct BlockCache {
     // one whose slot has been reused.
     decoded: Vec<BlockEntry>,
     // Which of those a block is, by all that identifies one.
-    places: HashMap<(u32, u32, Timing), usize>,
+    places: HashMap<(u32, u32, u32, Timing), usize>,
     suspended: Option<Suspended>,
     arena_len: usize,
     cached_epoch: u32,
@@ -335,46 +341,53 @@ impl BlockCache {
             && board.is_ahead() == ahead
             && !board.has_asked()
         {
-            if cpu.sr & 0x8000 != 0 {
-                if ahead {
-                    break;
-                }
+            // Without a page, looking for it is up to a single step.
+            let place = if board.mapped() {
+                board.code_ram_phys(cpu.pc)
+            } else {
+                Some(0)
+            };
+            let Some(place) = place else {
                 prev_chain = 0;
                 left -= self.step(cpu, board, budget as i32, left)?;
                 continue;
-            }
+            };
             let timing = std::mem::take(&mut cpu.timing);
             // Credit the cycles already issued: the block's end, and any
             // fault, charge from the start of the issue group.
             let credit = left + timing.elapsed() as i32;
             if timing != Timing::default()
-                && let Some((slot, index)) = self.resume_point(cpu, &timing)
+                && let Some((slot, index)) = self.resume_point(cpu, place, &timing)
             {
-                (left, prev_chain) = self.enter(cpu, board, slot, index, credit, budget as i32)?;
+                (left, prev_chain) =
+                    self.enter_any(cpu, board, slot, index, credit, budget as i32)?;
                 continue;
             }
             let pc = cpu.pc;
-            let fkey = cpu.fpscr & FPSCR_KEY_MASK;
+            let fkey = mode_key(cpu);
             let slot_idx = slot_index(pc, fkey, &timing);
             let hit = {
                 let s = &self.slots[slot_idx];
                 s.generation == self.generation
                     && s.pc == pc
+                    && s.place == place
                     && s.fpscr_key == fkey
                     && s.timing == timing
             };
             if !hit {
                 let len_before = self.arena_len;
                 let rows = self.boundaries.len();
-                if !self.find_or_compile(slot_idx, pc, fkey, &timing, board) {
+                if !self.find_or_compile(slot_idx, (pc, place), fkey, &timing, board) {
                     self.boundaries.truncate(rows.min(self.boundaries.len()));
                     // Remember code that must be stepped. Both words count as
                     // decoded, so replacing either one drops this entry.
+                    let ends_page = pc & 4095 == 4094 && board.mapped();
                     if board.fetch_ram_word(pc).is_some()
-                        && board.fetch_ram_word(pc.wrapping_add(2)).is_some()
+                        && (ends_page || board.fetch_ram_word(pc.wrapping_add(2)).is_some())
                     {
                         self.slots[slot_idx] = BlockEntry {
                             pc,
+                            place,
                             fpscr_key: fkey,
                             timing: timing.clone(),
                             generation: self.generation,
@@ -421,7 +434,7 @@ impl BlockCache {
                     self.arena[row + 1].data = chain;
                 }
             }
-            (left, prev_chain) = self.enter(cpu, board, slot_idx, 0, credit, budget as i32)?;
+            (left, prev_chain) = self.enter_any(cpu, board, slot_idx, 0, credit, budget as i32)?;
         }
         Ok((budget as i32 - left) as u32)
     }
@@ -447,15 +460,60 @@ impl BlockCache {
 
     /// Match the CPU against the boundary where an access last had to wait.
     #[inline(always)]
-    fn resume_point(&self, cpu: &Cpu, timing: &Timing) -> Option<(usize, usize)> {
+    fn resume_point(&self, cpu: &Cpu, place: u32, timing: &Timing) -> Option<(usize, usize)> {
         let s = self.suspended.as_ref()?;
         // Another block may have taken the slot since, but not the ops.
         (s.op_start == self.slots[s.slot].op_start
             && s.pc == cpu.pc
+            && s.place == place
             && s.timing == *timing
-            && s.fpscr_key == cpu.fpscr & FPSCR_KEY_MASK
-            && cpu.sr & 0x8000 == 0)
-            .then_some((s.slot, s.index))
+            && s.fpscr_key == mode_key(cpu))
+        .then_some((s.slot, s.index))
+    }
+
+    #[inline(always)]
+    fn enter_any(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        slot: usize,
+        index: usize,
+        left: i32,
+        budget: i32,
+    ) -> Result<(i32, usize), (Fault, u32)> {
+        if board.mapped() {
+            self.enter_mapped(cpu, board, slot, index, left, budget)
+        } else {
+            self.enter(cpu, board, slot, index, left, budget)
+        }
+    }
+
+    /// Run one block of a guest that maps pages, and look for the next one as
+    /// `Cpu::retire` does. That can take time or raise something, so there are
+    /// no chains.
+    #[inline(never)]
+    fn enter_mapped(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        slot: usize,
+        index: usize,
+        left: i32,
+        budget: i32,
+    ) -> Result<(i32, usize), (Fault, u32)> {
+        board.walk_for(Some(cpu.kernel_thread()));
+        let result = self.enter(cpu, board, slot, index, left, budget);
+        board.walk_for(None);
+        let walks = board.take_walks();
+        let (mut left, _) = result.map_err(|(fault, consumed)| (fault, consumed + walks))?;
+        left -= walks as i32;
+        if board.mapped() && cpu.timing == Timing::default() && !cpu.sleeping {
+            let cost = cpu
+                .find_block(board)
+                .map_err(|fault| (fault, (budget - left) as u32))?;
+            left -= cost as i32;
+        }
+        Ok((left, 0))
     }
 
     /// Execute from boundary `index` until a chain ends, which it does at the
@@ -544,7 +602,7 @@ impl BlockCache {
                 let pc = block.pc.wrapping_add(2 * idx as u32);
                 cpu.pc = pc.wrapping_add(2);
                 cpu.timing = rows[idx].timing.clone();
-                let issued = cpu.timing.elapsed() + cpu.timing.charge(slot);
+                let issued = cpu.timing.elapsed() + cpu.charge(board, slot);
                 let cycles = issued + cpu.fold_exits(board, pc, NEXT);
                 cpu.timing = Timing::default();
                 return Ok(left - cycles as i32);
@@ -554,7 +612,7 @@ impl BlockCache {
                 // Where this one leads stays the same.
                 cpu.timing = rows[idx - 1].timing.clone();
                 let issued = cpu.timing.elapsed();
-                let cycles = cpu.timing.charge(op) + cpu.timing.charge(slot);
+                let cycles = cpu.charge(board, op) + cpu.charge(board, slot);
                 let cycles = issued + cycles + cpu.fold_exits(board, pc, op);
                 cpu.timing = Timing::default();
                 return Ok(after + i32::from(block.cycles) - cycles as i32);
@@ -573,7 +631,7 @@ impl BlockCache {
             };
             cpu.timing = rows[idx - 1].timing.clone();
             let issued = cpu.timing.elapsed();
-            let cycles = cpu.timing.charge(op) + cpu.timing.charge(slot);
+            let cycles = cpu.charge(board, op) + cpu.charge(board, slot);
             let cycles = issued + cycles + cpu.fold_exits(board, pc, op);
             cpu.timing = Timing::default();
             return Ok(left - cycles as i32);
@@ -588,7 +646,11 @@ impl BlockCache {
             self.suspended = Some(Suspended {
                 timing,
                 pc: cpu.pc,
-                fpscr_key: cpu.fpscr & FPSCR_KEY_MASK,
+                place: match block.place {
+                    0 => 0,
+                    place => place + limit as u32 * 2,
+                },
+                fpscr_key: mode_key(cpu),
                 slot: slot_index(block.pc, block.fpscr_key, &block.timing),
                 op_start: block.op_start,
                 index: limit,
@@ -641,22 +703,23 @@ impl BlockCache {
     fn find_or_compile(
         &mut self,
         slot_idx: usize,
-        pc: u32,
+        (pc, place): (u32, u32),
         fpscr_key: u32,
         timing: &Timing,
         board: &mut Board,
     ) -> bool {
-        if let Some(&place) = self.places.get(&(pc, fpscr_key, timing.clone())) {
-            self.slots[slot_idx] = self.decoded[place].clone();
+        let key = (pc, place, fpscr_key, timing.clone());
+        if let Some(&known) = self.places.get(&key) {
+            self.slots[slot_idx] = self.decoded[known].clone();
             return true;
         }
-        self.compile(slot_idx, pc, fpscr_key, timing, board)
+        self.compile(slot_idx, (pc, place), fpscr_key, timing, board)
     }
 
     fn compile(
         &mut self,
         slot_idx: usize,
-        start_pc: u32,
+        (start_pc, place): (u32, u32),
         fpscr_key: u32,
         entry_timing: &Timing,
         board: &mut Board,
@@ -715,7 +778,7 @@ impl BlockCache {
             code.extend(decoded);
             len += 1;
             pc = pc.wrapping_add(2);
-            let cycles = timing.charge(op);
+            let cycles = charge(board, &mut timing, op);
             total_cycles += cycles;
             // Issue timing starts over after 224 cycles.
             if timing.reaches_limit(cycles) {
@@ -733,6 +796,14 @@ impl BlockCache {
                 break true;
             }
             timing.retire(cycles, false);
+            if pc & 4095 == 0 && board.mapped() {
+                timing = Timing::default();
+                code.push(Op {
+                    handler: op_end_plain,
+                    data: pack(0, 0, total_cycles as u16, pc),
+                });
+                break true;
+            }
         };
         if len == 0 {
             return false;
@@ -757,6 +828,7 @@ impl BlockCache {
         self.fuse(op_start, op_end);
         let block = BlockEntry {
             pc: start_pc,
+            place,
             fpscr_key,
             timing: entry_timing.clone(),
             generation: self.generation,
@@ -770,15 +842,22 @@ impl BlockCache {
             branch,
         };
         self.slots[slot_idx] = block.clone();
-        let key = (start_pc, fpscr_key, entry_timing.clone());
+        let key = (start_pc, place, fpscr_key, entry_timing.clone());
         self.places.insert(key, self.decoded.len());
         self.decoded.push(block);
         true
     }
 }
 
-/// The FPSCR fields that decide what an instruction does.
+/// What of FPSCR and SR a block depends on.
+#[inline(always)]
+fn mode_key(cpu: &Cpu) -> u32 {
+    cpu.fpscr & FPSCR_KEY_MASK | cpu.sr & FD
+}
+
+/// The fields of `mode_key`, which decide what an instruction does.
 struct Mode {
+    off: bool,
     double: bool,
     chop: bool,
     pairs: bool,
@@ -787,6 +866,7 @@ struct Mode {
 impl Mode {
     fn new(fpscr_key: u32) -> Self {
         Self {
+            off: fpscr_key & FD != 0,
             double: fpscr_key & PR != 0,
             chop: fpscr_key & 3 == 1,
             pairs: fpscr_key & SZ != 0,
@@ -797,6 +877,17 @@ impl Mode {
 const RTS: u16 = 0x000b;
 const RTE: u16 = 0x002b;
 const LDS_FPSCR: u16 = 0x406a;
+
+/// Whether an instruction raises an exception while the FPU is off: its own, and
+/// those that move FPUL or FPSCR.
+fn needs_fpu(op: u16) -> bool {
+    match op >> 12 {
+        0x0 => matches!(op & 0xff, 0x5a | 0x6a),
+        0x4 => matches!(op & 0xff, 0x52 | 0x62 | 0x56 | 0x66 | 0x5a | 0x6a),
+        0xf => true,
+        _ => false,
+    }
+}
 
 /// Whether an instruction ends its block, whatever it then does.
 fn is_exit(op: u16) -> bool {
@@ -866,13 +957,23 @@ fn decode_exit(
     pc: u32,
     idx: usize,
 ) -> Option<(usize, u32)> {
+    if mode.off && needs_fpu(op) {
+        return None;
+    }
     let delayed = is_delayed(op);
     let mut slot = None;
     let mut writes = Writes::of(0x0009);
     let mut slot_word = None;
     if delayed {
+        // Finding the next page can take time, or fail.
+        if pc & 4095 == 4094 && board.mapped() {
+            return None;
+        }
         let word = board.fetch_ram_word(pc.wrapping_add(2))?;
         let conditional = op & 0xfd00 == 0x8d00;
+        if mode.off && needs_fpu(word) {
+            return None;
+        }
         if op != RTE && !conditional && word & 0xf0ff == LDS_FPSCR {
             return decode_mode_branch(board, code, timing, op, word, pc);
         }
@@ -897,7 +998,8 @@ fn decode_exit(
     let base = pc.wrapping_add(4);
     let n = (op >> 8 & 15) as u8;
     let start = timing.clone();
-    let mut cycles = timing.charge(op) + slot_word.map_or(0, |word| timing.charge(word));
+    let mut cycles =
+        charge(board, timing, op) + slot_word.map_or(0, |word| charge(board, timing, word));
     // What a block would fall through to counts if nothing else is known.
     if op >> 13 != 5 && op & 0xf900 != 0x8900 {
         let (next, extra, _) = fold_trampoline(board, timing, pc, after, true);
@@ -1014,7 +1116,7 @@ fn decode_mode_branch(
     let direct = op >> 13 == 5;
     let base = pc.wrapping_add(4);
     let mut target = base.wrapping_add_signed(i32::from((op << 4) as i16) >> 3);
-    let mut cycles = timing.charge(op) + timing.charge(slot);
+    let mut cycles = charge(board, timing, op) + charge(board, timing, slot);
     if direct {
         let (end, extra, _) = fold_trampoline(board, timing, pc, target, true);
         target = end;
@@ -1049,6 +1151,15 @@ fn decode_mode_branch(
     Some((2, cycles))
 }
 
+/// Charge for an instruction as `Cpu::charge` does.
+fn charge(board: &Board, timing: &mut Timing, op: u16) -> u32 {
+    if board.mapped() {
+        timing.charge_mapped(op)
+    } else {
+        timing.charge(op)
+    }
+}
+
 /// What a block has issued in all, once its exit has.
 fn cycles_at(start: &Timing, cycles: u32) -> u16 {
     (start.elapsed() + cycles) as u16
@@ -1071,11 +1182,11 @@ fn fold_trampoline(
             break;
         };
         // Even a rejected fold depends on the opcode that stopped it.
-        board.mark_code_word(addr);
+        board.depend_on_code(addr);
         if branch >> 12 != 10 || branch == 0xaffe {
             break;
         }
-        board.mark_code_word(addr + 2);
+        board.depend_on_code(addr + 2);
         let Some(slot @ (0 | 9)) = board.peek_code(addr + 2) else {
             break;
         };
@@ -1093,6 +1204,13 @@ fn fold_trampoline(
 /// that does nothing, and `None` one a block cannot hold. `idx` is what a
 /// fault reports: the place in the block, with the top bit set in a slot.
 fn decode(board: &mut Board, op: u16, pc: u32, idx: u16, mode: &mut Mode) -> Option<Option<Op>> {
+    if mode.off && needs_fpu(op) {
+        return None;
+    }
+    // LDC to R4_BANK, where Windows CE has the thread that `enter_mapped` notes.
+    if matches!(op & 0xf0ff, 0x40ce | 0x40c7) && board.mapped() {
+        return None;
+    }
     macro_rules! at {
         ($handler:ident, $data:expr) => {
             (alone::<fused::$handler> as Handler, $data)
@@ -1590,11 +1708,7 @@ fn find_target(
     target: u32,
 ) -> i32 {
     let row = target_row(target);
-    let key = target_key(
-        target,
-        cpu.fpscr & FPSCR_KEY_MASK,
-        board.global_code_epoch(),
-    );
+    let key = target_key(target, mode_key(cpu), board.global_code_epoch());
     if arena[row].data == key {
         let chain = arena[row + 1].data;
         if left > (chain >> 32) as i32 {
@@ -1690,7 +1804,8 @@ const fn unpack_mode_cycles(d: u64) -> i32 {
 }
 
 /// Go on after a write to SR, which may have unmasked an interrupt, changed
-/// what may be accessed or turned off the FPU.
+/// what may be accessed or turned the FPU on or off. That is part of what
+/// identifies a block, so the exit's own link is no use.
 #[inline(always)]
 fn follow_status(
     cpu: &mut Cpu,
@@ -1702,11 +1817,11 @@ fn follow_status(
 ) -> i32 {
     cpu.pc = pc;
     cpu.poll_interrupt(board);
-    if cpu.sr & 0x8000 != 0 || board.global_code_epoch() != cpu.scratch_epoch {
+    if board.global_code_epoch() != cpu.scratch_epoch {
         return left;
     }
     let target = cpu.pc;
-    follow_target(cpu, board, arena, ip, left, target)
+    find_target(cpu, board, arena, ip, left, target)
 }
 
 #[inline(always)]

@@ -641,7 +641,7 @@ impl Cpu {
     /// looks at the time, so no interrupt comes between a jump and what that
     /// raises. Returns what it costs.
     #[inline(never)]
-    fn find_block(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
+    pub(super) fn find_block(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let mut cost = 0;
         if self.pc & 1 != 0 {
             let args = [self.r[4], self.r[5]];

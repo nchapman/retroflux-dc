@@ -101,7 +101,7 @@ impl Pair {
 
     /// Run `op` both ways. Returns whether it completed.
     fn check(&mut self, op: u16, cpu: &Cpu) -> bool {
-        let mut mode = Mode::new(cpu.fpscr & FPSCR_KEY_MASK);
+        let mut mode = Mode::new(mode_key(cpu));
         let Some(decoded) = decode(&mut self.decoded, op, PC, 7, &mut mode) else {
             assert!(!timing::defined(op), "{op:04x} is left out");
             return false;
@@ -221,10 +221,10 @@ fn common_runs_and_divisions_are_found_in_decoded_code() {
     }
     board.refresh_direct_ram();
     let mut cache = BlockCache::default();
-    assert!(cache.compile(0, 0x8c01_0000, 0, &Timing::default(), &mut board));
+    assert!(cache.compile(0, (0x8c01_0000, 0), 0, &Timing::default(), &mut board));
     assert!(!cache.fused.is_empty(), "no run");
     let runs = cache.fused.len();
-    assert!(cache.compile(0, 0x8c01_0008, 0, &Timing::default(), &mut board));
+    assert!(cache.compile(0, (0x8c01_0008, 0), 0, &Timing::default(), &mut board));
     assert_eq!(cache.fused[runs], 8, "no division");
 }
 

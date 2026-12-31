@@ -85,10 +85,10 @@ impl Board {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::BiosTraps, 1);
         self.mmu.interprets = true;
-        self.bios_thread = Some(cpu.kernel_thread());
+        self.walks_for = Some(cpu.kernel_thread());
         let result = self.with_bios(|bios, bus| bios.trap(cpu, bus));
         self.mmu.interprets = false;
-        self.bios_thread = None;
+        self.walks_for = None;
         result
     }
     pub(super) fn bios_answer(&self, cpu: &Cpu) -> Option<Answer> {

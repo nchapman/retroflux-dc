@@ -1480,6 +1480,114 @@ fn mapping_an_ordinary_page_drops_blocks_that_cost_less() {
     assert_eq!(blocks.run(&mut cpu, &mut board, 1), Ok(usual + 3));
 }
 
+/// A guest as Windows CE makes one: code and data in pages that its tables
+/// list, some of which only the first access finds there.
+fn windows_ce_guest(pc: u32, words: &[u16]) -> (Cpu, Board) {
+    let (mut cpu, mut board) = program_at(CODE, words);
+    cpu.vbr = CODE + 0x1000;
+    return_from_interrupts(&mut board, cpu.vbr);
+    // The handler for misses and faults skips the instruction:
+    // STC SPC,R0; ADD #2,R0; LDC R0,SPC; RTE; NOP.
+    for vector in [0x100, 0x400] {
+        for (i, word) in [0x0042, 0x7002, 0x404e, 0x002b, 9].into_iter().enumerate() {
+            board
+                .write16(cpu.vbr + vector + 2 * i as u32, word)
+                .unwrap();
+        }
+    }
+    map_page_to(&mut board, 0x0040_0000, CODE & 0x1fff_ffff);
+    windows_ce_tables(&mut cpu, &mut board, 0x0c02_1000 | 0x17f);
+    cpu.pc = pc;
+    (cpu, board)
+}
+
+#[test]
+fn code_of_a_guest_that_maps_pages_runs_in_blocks() {
+    // Loads and stores through a page that is not there at first, a literal,
+    // a call, a load that misses for good, and one in the slot of the last
+    // branch.
+    let words = [
+        0x6186, // MOV.L @R8+,R1
+        0x6292, // MOV.L @R9,R2
+        0x321c, // ADD R1,R2
+        0x2922, // MOV.L R2,@R9
+        0xd303, // MOV.L literal,R3
+        0xb007, // BSR
+        0x2a32, // MOV.L R3,@R10
+        0x64b2, // MOV.L @R11,R4
+        0x78fc, // ADD #-4,R8
+        0xaff5, // BRA back
+        0x6c92, // MOV.L @R9,R12
+        9, 0x1234, 0x5678, // literal
+        9, 0x000b, // RTS
+        0x7d01, // ADD #1,R13
+    ];
+    // By way of a mapped page, and where nothing is translated.
+    for pc in [0x0040_0000, CODE] {
+        let (mut cpu, mut board) = windows_ce_guest(pc, &words);
+        cpu.r[8] = START + 0x2_1000;
+        cpu.r[9] = 0x0041_3010;
+        cpu.r[10] = 0x0041_3020;
+        cpu.r[11] = 0x0050_0000;
+        board.write32(START + 0x2_1000, 3).unwrap();
+        assert_lockstep_at_all_deadlines(&cpu, &board, 5);
+
+        let mut blocks = BlockCache::default();
+        board.refresh_direct_ram();
+        blocks.run(&mut cpu, &mut board, 5000).unwrap();
+        assert_ne!(blocks.boundary_rows(), 0, "{pc:x}");
+        assert!(board.read32(START + 0x2_1010).unwrap() > 3);
+        assert_eq!(board.read32(START + 0x2_1020), Ok(0x5678_1234));
+    }
+}
+
+#[test]
+fn blocks_of_a_guest_that_maps_pages_end_with_the_page() {
+    // Two loads on either side of the end of a page, with a branch before it,
+    // or whose slot is behind it.
+    let page = CODE + 0x1000;
+    for (at, words) in [
+        (page - 4, &[0x6186, 0x6286, 0x6386, 0x78f4, 0x000b, 9][..]),
+        (page - 4, &[0x6186, 0x000b, 0x6286, 9]),
+        (page - 2, &[0x000b, 0x6286, 9]),
+        (page - 4, &[0x000b, 0x6286, 9]),
+    ] {
+        for segment in [0x0040_0000, CODE] {
+            let (mut cpu, mut board) = program_at(at, words);
+            board.write32(CODE, 0x0009_432b).unwrap(); // JMP @R3; NOP
+            map_page_to(&mut board, 0x0040_0000, CODE & 0x1fff_ffff);
+            map_page_to(&mut board, 0x0040_1000, page & 0x1fff_ffff);
+            cpu.vbr = CODE + 0x5000;
+            return_from_interrupts(&mut board, cpu.vbr);
+            cpu.r[8] = START + 0x2_0000;
+            (cpu.r[3], cpu.pr, cpu.pc) = (segment + (at - CODE), segment, segment);
+            // R8 goes up without end in some, but not far.
+            assert_lockstep_at_all_deadlines(&cpu, &board, 7);
+        }
+    }
+}
+
+#[test]
+fn a_block_goes_with_the_page_that_an_address_leads_to() {
+    // ADD #1,R1 or ADD #2,R1; BRA back; NOP
+    let (mut cpu, mut board) = program_at(CODE, &[0x7101, 0xaffd, 9]);
+    for (at, word) in [(0, 0x7102), (2, 0xaffd), (4, 9)] {
+        board.write16(CODE + 0x4000 + at, word).unwrap();
+    }
+    let mut blocks = BlockCache::default();
+    let mut run = |board: &mut Board, phys: u32| {
+        map_page_to(board, 0x0040_0000, phys & 0x1fff_ffff);
+        r1_after(Some(&mut blocks), (&mut cpu, board), 0x0040_0000, 1)
+    };
+    for _ in 0..2 {
+        assert_eq!(run(&mut board, CODE), 1);
+        assert_eq!(run(&mut board, CODE + 0x4000), 2);
+    }
+    // Writing to it replaces the code there.
+    board.write16(CODE + 0x4000, 0x7103).unwrap();
+    assert_eq!(run(&mut board, CODE + 0x4000), 3);
+}
+
 /// Every slice length, and a few that differ from one to the next.
 fn assert_lockstep_at_all_deadlines(cpu: &Cpu, board: &Board, interrupt_every: usize) {
     let mut blocks = BlockCache::default();
@@ -1565,6 +1673,56 @@ fn blocks_continue_past_writes_to_the_status_register() {
         board.write16(cpu.vbr + 0x102, 0x002b).unwrap();
         board.write16(cpu.vbr + 0x104, 9).unwrap();
         assert_lockstep(&mut BlockCache::default(), &cpu, &board, &[40, 7], 0);
+    }
+}
+
+#[test]
+fn code_runs_in_blocks_while_the_fpu_is_off() {
+    // ADD #1,R1; FADD FR1,FR2; ADD #1,R3; LDC.L @R8+,SR; ADD #1,R4; BRA back; NOP.
+    // The FPU goes on and off, with the same exits taken either way.
+    let words = [0x7101, 0xf210, 0x7301, 0x4807, 0x7401, 0xaff9, 9];
+    let (mut cpu, mut board) = program_at(CODE, &words);
+    cpu.vbr = CODE + 0x1000;
+    return_from_interrupts(&mut board, cpu.vbr);
+    // FADD raises: STC SPC,R0; ADD #2,R0; LDC R0,SPC; RTE; NOP.
+    for (i, word) in [0x0042, 0x7002, 0x404e, 0x002b, 9].into_iter().enumerate() {
+        board.write16(cpu.vbr + 0x100 + 2 * i as u32, word).unwrap();
+    }
+    cpu.r[8] = START + 0x2_0000;
+    cpu.fr[1] = 0x3f80_0000;
+    for (i, off) in (0..4096).zip([0, 0x8000, 0x8000, 0].into_iter().cycle()) {
+        board.write32(cpu.r[8] + 4 * i, 0x4000_0000 | off).unwrap();
+    }
+    assert_lockstep_at_all_deadlines(&cpu, &board, 0);
+    assert_lockstep_at_all_deadlines(&cpu, &board, 5);
+
+    cpu.set_sr(0x4000_8000);
+    let mut blocks = BlockCache::default();
+    board.refresh_direct_ram();
+    blocks.run(&mut cpu, &mut board, 1).unwrap();
+    assert_ne!(blocks.boundary_rows(), 0);
+}
+
+#[test]
+fn everything_that_needs_the_fpu_raises_an_exception_while_it_is_off() {
+    // FADD, then STS, STS.L, LDS.L and LDS of FPUL and FPSCR.
+    for op in [
+        0xf210, 0x025a, 0x026a, 0x4852, 0x4862, 0x4856, 0x4866, 0x425a, 0x426a,
+    ] {
+        // On its own, and in the slot of BRA, which leads to the same place.
+        for words in [[0x7101, op, 0x7301, 9], [0x7101, 0xa000, op, 0x7301]] {
+            let (mut cpu, mut board) = program_at(CODE, &words);
+            cpu.vbr = CODE + 0x1000;
+            cpu.r[8] = START + 0x2_0010;
+            cpu.set_sr(0x4000_8000);
+            board.refresh_direct_ram();
+            let mut blocks = BlockCache::default();
+            while cpu.pc < cpu.vbr && cpu.pc < CODE + 8 {
+                blocks.run(&mut cpu, &mut board, 1).unwrap();
+            }
+            let at = (cpu.pc, cpu.spc, cpu.r[3]);
+            assert_eq!(at, (CODE + 0x1100, CODE + 2, 0), "{op:04x} {words:04x?}");
+        }
     }
 }
 

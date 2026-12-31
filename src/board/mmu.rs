@@ -84,7 +84,56 @@ struct Pages {
     last: Option<Entry>,
     /// Where data was found, by page number. Generated code looks here first,
     /// whatever the address space and what it may do there.
-    data: BTreeMap<u32, u32>,
+    data: DataPages,
+}
+
+/// Physical pages by page number, for the lower half of the address space.
+#[derive(Clone, Default)]
+struct DataPages {
+    /// Empty until there is one. The lowest bit tells that a page is there.
+    table: Vec<u32>,
+    /// Which ones are, in no order.
+    used: Vec<u32>,
+}
+
+impl DataPages {
+    const COUNT: usize = 1 << 19;
+
+    #[inline(always)]
+    fn get(&self, page: u32) -> Option<u32> {
+        let &phys = self.table.get(page as usize)?;
+        (phys != 0).then_some(phys & !1)
+    }
+
+    fn insert(&mut self, page: u32, phys: u32) {
+        if self.table.is_empty() {
+            self.table = vec![0; Self::COUNT];
+        }
+        let entry = &mut self.table[page as usize];
+        if *entry == 0 {
+            self.used.push(page);
+        }
+        *entry = phys | 1;
+    }
+
+    /// Forget all pages below one.
+    fn forget_below(&mut self, end: u32) {
+        let table = &mut self.table;
+        self.used.retain(|&page| {
+            let stays = page >= end;
+            if !stays {
+                table[page as usize] = 0;
+            }
+            stays
+        });
+    }
+
+    fn sorted(&self) -> Vec<(u32, u32)> {
+        let mut used = self.used.clone();
+        used.sort_unstable();
+        let entry = |page: u32| (page, self.table[page as usize] & !1);
+        used.into_iter().map(entry).collect()
+    }
 }
 
 impl Pages {
@@ -131,16 +180,17 @@ impl Pages {
 
 impl crate::snapshot::Field for Pages {
     fn size(&self) -> usize {
-        12 + self.last.size() + 8 * (self.known.len() + self.data.len())
+        12 + self.last.size() + 8 * (self.known.len() + self.data.used.len())
     }
     fn save(&self, w: &mut retroflux_state::Writer<'_>) -> retroflux_state::Result<()> {
         self.last.save(w)?;
         w.write(&self.count)?;
         w.write(&(self.known.len() as u32))?;
-        w.write(&(self.data.len() as u32))?;
-        for (key, value) in self.known.iter().chain(&self.data) {
-            w.write(key)?;
-            w.write(value)?;
+        w.write(&(self.data.used.len() as u32))?;
+        let known = self.known.iter().map(|(&key, &data)| (key, data));
+        for (key, value) in known.chain(self.data.sorted()) {
+            w.write(&key)?;
+            w.write(&value)?;
         }
         Ok(())
     }
@@ -164,13 +214,10 @@ impl crate::snapshot::Field for Pages {
             }
             self.known.insert(key, data);
         }
-        self.data.clear();
+        self.data = DataPages::default();
         for _ in 0..found {
             let (page, phys) = (r.read()?, r.read::<u32>()?);
-            let ordered = self
-                .data
-                .last_key_value()
-                .is_none_or(|(&last, _)| last < page);
+            let ordered = self.data.used.last().is_none_or(|&last| last < page);
             if !ordered || page >> 19 != 0 || phys & 0xfff != 0 {
                 return Err(crate::snapshot::invalid("data page"));
             }
@@ -227,7 +274,12 @@ impl Mmu {
                     for slot in self.unified.iter_mut().chain(&mut self.instruction) {
                         slot.data &= !0x100;
                     }
-                    self.pages = Pages::default();
+                    let mut data = std::mem::take(&mut self.pages.data);
+                    data.forget_below(u32::MAX);
+                    self.pages = Pages {
+                        data,
+                        ..Pages::default()
+                    };
                 }
                 0xfcfc_ff01
             }
@@ -242,7 +294,7 @@ impl Mmu {
         let mut value = value & mask;
         if offset == 0 && (value ^ self.registers[PTEH]) & 255 != 0 {
             // Below 32 MiB, each address space has its own pages.
-            self.pages.data = self.pages.data.split_off(&(32 << 8));
+            self.pages.data.forget_below(32 << 8);
         }
         if offset == 0x10 && value & 1 != 0 {
             value |= self.registers[MMUCR] & MAPPED;
@@ -480,7 +532,7 @@ impl Mmu {
             && addr as usize & (size - 1) == 0
             && self.mapped()
             && !self.interprets;
-        if data && let Some(page) = self.pages.data.get(&(addr >> 12)) {
+        if data && let Some(page) = self.pages.data.get(addr >> 12) {
             return Ok(page | (addr & 0xfff));
         }
         let result = self.resolve(addr, size, access);
