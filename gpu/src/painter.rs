@@ -130,6 +130,12 @@ impl Painter {
         self.api() == Api::Gles
     }
 
+    /// Whether it can do what [`Frame::dithers`](crate::Frame::dithers) asks for.
+    #[must_use]
+    pub fn dithers(&self) -> bool {
+        matches!(&self.0, Kind::Vulkan(painter) if painter.dithers())
+    }
+
     /// Replace part of video memory, from byte `at`.
     ///
     /// # Panics

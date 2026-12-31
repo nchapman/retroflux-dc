@@ -1367,6 +1367,7 @@ mod tests {
         globals[..2].copy_from_slice(&[32f32.to_bits(); 2]);
         globals[SHADOW_SCALE / 4] = 0.5f32.to_bits();
         let frame = Frame {
+            dithers: false,
             size: [32, 32],
             globals: bytemuck::cast_slice(&globals),
             tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),
@@ -1437,6 +1438,7 @@ mod tests {
         let context = own.context();
         let nothing = bytemuck::cast_slice(&[0u32; 0]);
         let frame = Frame {
+            dithers: false,
             size: [32, 32],
             globals: bytemuck::cast_slice(&[0u32; GLOBALS / 4]),
             tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),

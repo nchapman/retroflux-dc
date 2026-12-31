@@ -102,6 +102,7 @@ impl Drawer {
         fog.copy_from_slice(&p.regs[0x200 / 4..][..128]);
         palette.copy_from_slice(&p.regs[0x1000 / 4..][..1024]);
         let globals = globals(p, size);
+        let dithers = painter.dithers() && !p.copies_screens && target.is_565_texture();
         let frame = Frame {
             size: size.map(|n| n as u32),
             globals: bytemuck::cast_slice(&globals),
@@ -114,6 +115,7 @@ impl Drawer {
             items: &self.items,
             decoded,
             steps: &scene.steps,
+            dithers,
         };
         painter.draw(context, &frame)?;
         preparing.end();
@@ -122,6 +124,9 @@ impl Drawer {
         drawing.end();
         let _span = span(Span::RenderCopy);
         target.pixels = painter.read(context)?;
+        if dithers {
+            target.set_dithered();
+        }
         Ok(())
     }
 }

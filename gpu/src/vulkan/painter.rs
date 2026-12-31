@@ -20,6 +20,8 @@ use vk::BufferUsageFlags as Usage;
 
 /// Reads back as 0xAARRGGBB words.
 const COLOR: vk::Format = vk::Format::B8G8R8A8_UNORM;
+/// Deep enough to dither from. It clamps after every blend, unlike floats.
+const DEEP: vk::Format = vk::Format::R16G16B16A16_UNORM;
 pub(crate) const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 /// How long to wait for the GPU before calling it stuck.
 const PATIENT: Duration = Duration::from_secs(10);
@@ -29,6 +31,8 @@ const PATIENT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Target {
     size: [u32; 2],
+    /// Its colors are `DEEP`.
+    deep: bool,
     colors: [Image; 2],
     /// What a draw reads while the secondary buffer may itself be drawn to.
     copy: Image,
@@ -54,12 +58,14 @@ pub struct Painter {
     layout: vk::PipelineLayout,
     decoder_layout: vk::PipelineLayout,
     decoder: vk::Pipeline,
-    /// By whether to clear the color, then the depth.
-    passes: [[vk::RenderPass; 2]; 2],
+    /// By whether the target is deep, then whether to clear the color, then the
+    /// depth.
+    passes: [[[vk::RenderPass; 2]; 2]; 2],
     vertex: vk::ShaderModule,
     fragments: HashMap<[u32; 5], vk::ShaderModule>,
-    /// By fixed state and whether every texture is decoded in advance.
-    pipelines: HashMap<(State, bool), vk::Pipeline>,
+    /// By fixed state, whether every texture is decoded in advance and whether
+    /// the target is deep.
+    pipelines: HashMap<(State, bool, bool), vk::Pipeline>,
     commands: vk::CommandPool,
     drawing: Work,
     waking: Work,
@@ -78,6 +84,8 @@ pub struct Painter {
     /// Something to write to when there is nothing to draw.
     idle: Buffer,
     target: Target,
+    /// The device can blend in `DEEP`.
+    deepens: bool,
     failed: bool,
 }
 
@@ -179,6 +187,7 @@ impl Painter {
             picture: Buffer::new(Usage::TRANSFER_DST, Access::Read),
             idle: Buffer::new(Usage::TRANSFER_DST, Access::None),
             target: Target::default(),
+            deepens: deepens(context),
             failed: false,
         };
         if let Err(e) = painter.create(context, texels) {
@@ -209,9 +218,14 @@ impl Painter {
             buffer.allocate(device, &kinds, size)?;
         }
         self.create_sets(device)?;
-        for (color, passes) in self.passes.iter_mut().enumerate() {
-            for (depth, pass) in passes.iter_mut().enumerate() {
-                *pass = create_pass(device, color == 1, depth == 1)?;
+        let formats = [COLOR, DEEP]
+            .into_iter()
+            .take(1 + usize::from(self.deepens));
+        for (format, passes) in formats.zip(&mut self.passes) {
+            for (color, passes) in passes.iter_mut().enumerate() {
+                for (depth, pass) in passes.iter_mut().enumerate() {
+                    *pass = create_pass(device, format, color == 1, depth == 1)?;
+                }
             }
         }
         let vertex = shaders::compile(&DRAW, ShaderStage::Vertex, "vertex", &[])?;
@@ -316,6 +330,12 @@ impl Painter {
         Ok(())
     }
 
+    /// Whether it can do what [`Frame::dithers`] asks for.
+    #[must_use]
+    pub fn dithers(&self) -> bool {
+        self.deepens
+    }
+
     /// Replace part of video memory, from byte `at`.
     ///
     /// # Panics
@@ -345,6 +365,7 @@ impl Painter {
 
     fn start(&mut self, context: &VkContext, frame: &Frame<'_>) -> Result<()> {
         frame.check();
+        assert!(!frame.dithers || self.deepens, "ask `dithers` first");
         let device = self.device(context);
         let commands = self.drawing.begin(device)?;
         self.globals.write(0, frame.globals);
@@ -362,8 +383,8 @@ impl Painter {
             }
             buffer.write(0, bytes);
         }
-        if self.target.size != frame.size {
-            self.create_target(context, frame.size)?;
+        if (self.target.size, self.target.deep) != (frame.size, frame.dithers) {
+            self.create_target(context, frame.size, frame.dithers)?;
         }
         if !self.bound {
             self.bind(device);
@@ -396,9 +417,16 @@ impl Painter {
     pub fn read(&self, out: &mut Vec<u32>) {
         assert!(!self.drawing.pending, "the picture is not finished");
         let [width, height] = self.target.size;
-        let bytes = width as usize * height as usize * 4;
+        let pixels = width as usize * height as usize;
         out.clear();
-        out.extend_from_slice(bytemuck::cast_slice(&self.picture.bytes()[..bytes]));
+        if self.target.deep {
+            let deep: &[[u16; 4]] = bytemuck::cast_slice(&self.picture.bytes()[..pixels * 8]);
+            for (y, row) in deep.chunks_exact(width as usize).enumerate() {
+                out.extend(row.iter().enumerate().map(|(x, &c)| dithered(c, x, y)));
+            }
+        } else {
+            out.extend_from_slice(bytemuck::cast_slice(&self.picture.bytes()[..pixels * 4]));
+        }
     }
 
     /// Give the device a little to do, so that it does not power down.
@@ -486,7 +514,7 @@ impl Painter {
             for &module in self.fragments.values().chain([&self.vertex]) {
                 device.destroy_shader_module(module, None);
             }
-            for pass in self.passes.into_iter().flatten() {
+            for pass in self.passes.into_iter().flatten().flatten() {
                 device.destroy_render_pass(pass, None);
             }
             for layout in [self.layout, self.decoder_layout] {
@@ -500,24 +528,25 @@ impl Painter {
         true
     }
 
-    fn create_target(&mut self, context: &VkContext, size: [u32; 2]) -> Result<()> {
+    fn create_target(&mut self, context: &VkContext, size: [u32; 2], deep: bool) -> Result<()> {
         use vk::ImageUsageFlags as Use;
         let device = context.device();
         self.bound = false;
         self.target.release(device);
         let target = &mut self.target;
+        let format = if deep { DEEP } else { COLOR };
         let source = Use::COLOR_ATTACHMENT | Use::TRANSFER_SRC;
         for color in &mut target.colors {
-            color.allocate(context, size, COLOR, source)?;
+            color.allocate(context, size, format, source)?;
         }
         let copied = Use::SAMPLED | Use::TRANSFER_DST;
-        target.copy.allocate(context, size, COLOR, copied)?;
+        target.copy.allocate(context, size, format, copied)?;
         let depth = Use::DEPTH_STENCIL_ATTACHMENT;
         target.depth.allocate(context, size, DEPTH, depth)?;
         for (framebuffer, color) in target.framebuffers.iter_mut().zip(&target.colors) {
             let views = [color.view, target.depth.view];
             let info = vk::FramebufferCreateInfo::default()
-                .render_pass(self.passes[0][0])
+                .render_pass(self.passes[usize::from(deep)][0][0])
                 .attachments(&views)
                 .width(size[0])
                 .height(size[1])
@@ -525,10 +554,10 @@ impl Painter {
             // SAFETY: the views have the formats of the pass, and this size.
             *framebuffer = unsafe { device.create_framebuffer(&info, None)? };
         }
-        let bytes = size[0] as usize * size[1] as usize * 4;
+        let bytes = size[0] as usize * size[1] as usize * if deep { 8 } else { 4 };
         self.picture.allocate(device, &kinds(context), bytes)?;
         // Set last, so that a failure is not taken for a usable target.
-        self.target.size = size;
+        (self.target.size, self.target.deep) = (size, deep);
         Ok(())
     }
 
@@ -584,7 +613,8 @@ impl Painter {
 
     /// Have a pipeline for this state.
     fn prepare(&mut self, device: &Device, state: State, decoded: bool) -> Result<()> {
-        if self.pipelines.contains_key(&(state, decoded)) {
+        let deep = self.target.deep;
+        if self.pipelines.contains_key(&(state, decoded, deep)) {
             return Ok(());
         }
         let fixed = constants(state, decoded);
@@ -629,10 +659,10 @@ impl Painter {
             // order. The guest numbers the comparisons as Vulkan does.
             .depth_compare_op(vk::CompareOp::from_raw(i32::from(state.depth & 7)));
         self.pipelines.insert(
-            (state, decoded),
+            (state, decoded, deep),
             create_pipeline(
                 device,
-                (self.layout, self.passes[0][0]),
+                (self.layout, self.passes[usize::from(deep)][0][0]),
                 &stages,
                 &input,
                 &depth,
@@ -714,7 +744,7 @@ impl Painter {
                 }
                 _ => false,
             }) {
-                let pipeline = self.pipelines[&(*state, frame.decoded)];
+                let pipeline = self.pipelines[&(*state, frame.decoded, target.deep)];
                 let count = range.end - range.start;
                 // SAFETY: a pass is open that suits the pipeline, whose
                 // inputs `begin_pass` bound. `draw` checked the range.
@@ -759,7 +789,7 @@ impl Painter {
         let zeros = [vk::ClearValue::default(); 2];
         let [color, depth] = clear.map(usize::from);
         let info = vk::RenderPassBeginInfo::default()
-            .render_pass(self.passes[color][depth])
+            .render_pass(self.passes[usize::from(self.target.deep)][color][depth])
             .framebuffer(self.target.framebuffers[into])
             .render_area(area)
             .clear_values(&zeros);
@@ -867,6 +897,23 @@ impl Target {
     }
 }
 
+/// What Apple's OpenGL driver stores in a 565 target, widened to an 0xAARRGGBB
+/// word. Measured with GL 4.1 on an M4 Max: it adds these sixteenths of a step
+/// to what a pass ends with, and rounds down.
+fn dithered(color: [u16; 4], x: usize, y: usize) -> u32 {
+    const RED: [[u8; 4]; 4] = [[15, 7, 13, 5], [3, 11, 1, 9], [13, 5, 15, 7], [1, 9, 3, 11]];
+    const GREEN: [[u8; 2]; 2] = [[6, 14], [10, 2]];
+    let [r, g, b, a] = color.map(|n| f32::from(n) / 65535.);
+    let step = |value: f32, most: f32, sixteenths: u8| {
+        (value * most + f32::from(sixteenths) / 16.).min(most) as u32
+    };
+    let r = step(r, 31., RED[y % 4][x % 4]);
+    let g = step(g, 63., GREEN[y % 2][x % 2]);
+    let b = step(b, 31., RED[(y % 4) ^ 1][x % 4]);
+    let a = step(a, 255., 8);
+    a << 24 | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2)
+}
+
 /// When, and how, something is used.
 #[derive(Clone, Copy)]
 struct Moment(vk::PipelineStageFlags, vk::AccessFlags);
@@ -960,13 +1007,31 @@ fn check_limits(context: &VkContext, texels: u32) -> Result<()> {
     Ok(())
 }
 
-/// Color, then depth. Every one of these goes with the same framebuffers and
+/// Vulkan does not guarantee this of `DEEP`.
+fn deepens(context: &VkContext) -> bool {
+    use vk::FormatFeatureFlags as Can;
+    // SAFETY: the physical device belongs to the live instance.
+    let can = unsafe {
+        context
+            .instance()
+            .get_physical_device_format_properties(context.physical(), DEEP)
+            .optimal_tiling_features
+    };
+    can.contains(Can::COLOR_ATTACHMENT_BLEND | Can::SAMPLED_IMAGE)
+}
+
+/// Color, then depth. All with one format go with the same framebuffers and
 /// pipelines.
-fn create_pass(device: &Device, clear_color: bool, clear_depth: bool) -> Result<vk::RenderPass> {
+fn create_pass(
+    device: &Device,
+    format: vk::Format,
+    clear_color: bool,
+    clear_depth: bool,
+) -> Result<vk::RenderPass> {
     use vk::{AccessFlags as Flags, ImageLayout as Layout, PipelineStageFlags as Stage};
     let color = Layout::COLOR_ATTACHMENT_OPTIMAL;
     let depth = Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    let attachments = [(COLOR, color, clear_color), (DEPTH, depth, clear_depth)].map(
+    let attachments = [(format, color, clear_color), (DEPTH, depth, clear_depth)].map(
         |(format, layout, clear)| {
             let (load, before) = if clear {
                 (vk::AttachmentLoadOp::CLEAR, Layout::UNDEFINED)

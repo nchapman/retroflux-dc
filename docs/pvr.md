@@ -231,6 +231,15 @@ turn it off here as well. Games that show a buffer that they rendered to
 without writing it first, such as Ikaruga, look different. Rendered textures
 always go to VRAM.
 
+With that option off, 565 textures are also dithered as in the reference
+recordings. Flycast draws them to a 565 OpenGL target, which Apple's driver
+dithers whatever the guest's own bit says. Measured with GL 4.1 on an M4 Max: it
+blends at more than 8 bits, then adds an ordered pattern and rounds down once
+per pass. We blend in 16 bits a channel and do the same on the CPU. That takes
+Vulkan with a blendable RGBA16 format, so OpenGL ES leaves it out. Tennis 2K2
+went from 119,132 wrong pixels at frame 293 to 56, and Virtua Tennis from 9,638
+at frame 309 to 65, each one step of a 565 channel off.
+
 `framebuffer.rs` intersects region bounds with the framebuffer clip, scales
 display writes, packs guest formats and distinguishes the narrow framebuffer
 bus from bit-24 wide render-to-texture (RTT). A render samples memory as of

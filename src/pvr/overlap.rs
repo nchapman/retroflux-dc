@@ -312,6 +312,7 @@ impl Pvr {
             // stepping thread to swap against its original display state.
             let mut renderer = Pvr {
                 regs,
+                copies_screens,
                 ..Pvr::default()
             };
             let mut surface = Surface::new(&renderer);
@@ -506,6 +507,78 @@ mod tests {
         p.complete_render(&mut vram);
         p.end_field(&mut vram);
         assert_eq!([vram[0x20000], vram[0x20001]], [0xe0, 7]);
+    }
+
+    /// Flycast draws these to a 565 texture, which its driver dithers whatever
+    /// the guest's own dithering bit says.
+    #[test]
+    fn a_rendered_565_texture_is_dithered_as_in_flycast_if_screens_are_not_copied() {
+        if with_gpu().gpu().api() == retroflux_dc_gpu::Api::Gles {
+            return; // Its painter leaves that out.
+        }
+        let red = |copies, control| {
+            let mut p = Pvr::default();
+            let mut vram = Vram::default();
+            p.copy_screens(copies);
+            aim(&mut p, &mut vram);
+            p.write(0x48, control, &mut vram);
+            p.write(0x60, 0x100_0000 | 0x20000, &mut vram);
+            let mut pass = cover(true);
+            let mut triangles = pass.triangles.to_vec();
+            for v in &mut triangles[0].v {
+                // Half way between 16 and 17 of 31.
+                v.attr[0].color = Color([136, 0, 0, 255]);
+            }
+            pass.triangles = triangles.into();
+            p.begin_field();
+            p.submit(&mut vram, vec![pass]);
+            p.complete_render(&mut vram);
+            p.end_field(&mut vram);
+            [0, 1, 2, 3].map(|y| [0, 1, 2, 3].map(|x| vram[0x20000 + y * 128 + x * 2 + 1] >> 3))
+        };
+        let dithered = [
+            [17, 16, 17, 16],
+            [16, 17, 16, 17],
+            [17, 16, 17, 16],
+            [16, 17, 16, 17],
+        ];
+        assert_eq!(red(false, 1), dithered);
+        assert_eq!(red(false, 9), dithered);
+        assert_eq!(red(true, 1), [[17; 4]; 4]);
+    }
+
+    #[test]
+    fn colors_that_add_up_to_more_than_white_are_white_before_the_next_blend() {
+        if with_gpu().gpu().api() == retroflux_dc_gpu::Api::Gles {
+            return;
+        }
+        let mut p = Pvr::default();
+        let mut vram = Vram::default();
+        p.copy_screens(false);
+        aim(&mut p, &mut vram);
+        p.write(0x60, 0x100_0000 | 0x20000, &mut vram);
+        let mut pass = Pass::default();
+        // Add 0.8 twice, then halve it. Alpha comes from the vertex.
+        let (add, mix) = (1 << 29 | 1 << 26, 4 << 29 | 5 << 26);
+        for (blend, color) in [
+            (add, [204, 204, 204, 255]),
+            (add, [204, 204, 204, 255]),
+            (mix, [0, 0, 0, 128]),
+        ] {
+            let mut t = cover(true).triangles[0].clone();
+            t.m.list = 2;
+            t.m.tsp[0] = blend | 1 << 20;
+            for v in &mut t.v {
+                v.attr[0].color = Color(color);
+            }
+            pass.triangles.push(t);
+        }
+        p.begin_field();
+        p.submit(&mut vram, vec![pass]);
+        p.complete_render(&mut vram);
+        p.end_field(&mut vram);
+        let red = vram[0x20001] >> 3;
+        assert!([15, 16].contains(&red), "{red}");
     }
 
     #[test]

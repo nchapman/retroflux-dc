@@ -151,6 +151,10 @@ pub struct Frame<'a> {
     pub decoded: bool,
     /// What to draw.
     pub steps: &'a [Step],
+    /// Leave the picture as Apple's OpenGL driver does in a 565 target: drawn
+    /// with more than 8 bits a channel, then dithered. Only a painter that
+    /// [`dithers`](Painter::dithers) does.
+    pub dithers: bool,
 }
 
 /// A finished picture, for whoever shows it.

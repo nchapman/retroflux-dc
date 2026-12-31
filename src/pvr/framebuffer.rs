@@ -703,6 +703,17 @@ impl Surface {
         }
     }
 
+    /// Whether Flycast would draw this to a 565 texture, which its driver
+    /// dithers whatever the guest asked for.
+    pub(super) fn is_565_texture(&self) -> bool {
+        self.is_texture() && self.control & 7 == 1
+    }
+
+    /// The pixels are dithered already, so do not do what the guest asked for.
+    pub(super) fn set_dithered(&mut self) {
+        self.control &= !8;
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "monomorphized 16/32-bit narrow/wide framebuffer commit fast paths"
