@@ -337,6 +337,9 @@ impl Board {
                 let translating = self.mmu.translating();
                 self.mmu.write(addr & 0xffff, value);
                 if self.mmu.translating() != translating {
+                    if !translating && self.runs_windows_ce() {
+                        self.mmu.set_mapped();
+                    }
                     self.code.invalidate();
                     self.refresh_direct_ram();
                 }
@@ -345,6 +348,14 @@ impl Board {
             0xff => self.chip.write(addr, value),
             _ => (),
         }
+    }
+
+    /// Whether the kernel of Windows CE is in RAM, where Flycast looks for it.
+    fn runs_windows_ce(&self) -> bool {
+        let name = "SH-4 Kernel".encode_utf16().flat_map(u16::to_le_bytes);
+        [0x1_10a8, 0x1_1118]
+            .into_iter()
+            .any(|at| self.ram[at..].iter().copied().take(22).eq(name.clone()))
     }
 
     /// Store longwords from an aligned physical address on.
@@ -384,6 +395,15 @@ impl Board {
             4 | 5 => self.mmu.privileged,
             0..=3 => addr < 0x7c00_0000 && !self.mmu.translating(),
             _ => false,
+        }
+    }
+
+    /// Where code at an address is, if a fetch there would find it.
+    fn code_phys(&self, addr: u32) -> Option<u32> {
+        if self.direct_mapping(addr) {
+            Some(addr & 0x1fff_ffff)
+        } else {
+            self.mmu.code_page(addr)
         }
     }
 
@@ -527,12 +547,10 @@ impl Bus for Board {
         self.mmu.mapped()
     }
     fn peek_code(&self, addr: u32) -> Option<u16> {
-        // Never speculate through an MMIO read or a TLB walk.
-        let phys = addr & 0x1fff_ffff;
+        // Never speculate through an MMIO read, nor leave a trace in the TLB.
+        let phys = self.code_phys(addr)?;
         if phys & 0x1c00_0001 != 0x0c00_0000
             || phys >> 16 == 0x0c00 // boot RAM isn't write-protected
-            || self.mmu.translating()
-            || addr >> 29 >= 6
             || self.is_rewritten(phys)
         {
             return None;

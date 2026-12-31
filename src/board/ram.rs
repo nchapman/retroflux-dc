@@ -225,8 +225,9 @@ impl Board {
 
     /// A block starts at an address, or goes on there in another page.
     pub(crate) fn note_block(&mut self, pc: u32) {
-        let Some(phys) = self.code_ram_phys(pc) else {
-            return;
+        let phys = match self.code_phys(pc) {
+            Some(phys) if phys & 0x1c00_0001 == RAM_AREA => phys,
+            _ => return,
         };
         let page = (phys as usize & MASK) / PAGE;
         // Boot RAM is not write-protected.

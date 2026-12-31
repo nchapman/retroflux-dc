@@ -77,7 +77,8 @@ const TEA: usize = 3;
 const MMUCR: usize = 4;
 const CCR: usize = 7;
 /// Kept in a bit of MMUCR that hardware reserves, which the guest never sees:
-/// an ordinary page has been mapped since translation was turned on.
+/// an ordinary page has been mapped since translation was turned on, or
+/// Windows CE turned it on.
 const MAPPED: u32 = 2;
 
 impl Mmu {
@@ -237,14 +238,32 @@ impl Mmu {
         Ok(self.instruction[index])
     }
 
+    /// Translate the address of code without a trace. `None` if that faults,
+    /// or needs no TLB.
+    pub(super) fn code_page(&self, addr: u32) -> Option<u32> {
+        let mapped = addr < 0x7c00_0000 || addr >> 29 == 6 && self.privileged;
+        if !mapped || !self.translating() {
+            return None;
+        }
+        let asid = self.asid();
+        let mut entries = self.instruction.iter().chain(&self.unified);
+        let entry = entries.find(|e| e.matches(addr, asid))?;
+        let mask = entry.offset_mask();
+        (self.privileged || entry.data & 64 != 0).then_some((entry.data & !mask) | (addr & mask))
+    }
+
     /// Flycast takes a guest to use translation once it maps a page other than
     /// a store queue's, or two that some games map without needing them.
     fn note_mapping(&mut self, index: usize) {
         let Entry { tag, data, .. } = self.unified[index];
         let ordinary = tag >> 26 != 0x38 && !matches!(tag >> 10, 0x3_0000 | 0x3_0040);
         if self.translating() && data & 0x100 != 0 && ordinary {
-            self.registers[MMUCR] |= MAPPED;
+            self.set_mapped();
         }
+    }
+
+    pub(super) fn set_mapped(&mut self) {
+        self.registers[MMUCR] |= MAPPED;
     }
 
     /// Whether memory operations take longer, for the pages they go through.

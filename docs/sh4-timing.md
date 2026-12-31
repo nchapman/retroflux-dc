@@ -57,8 +57,8 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
   without going there. Blocks that end with a status load or at the cycle
   limit do go there. A source probe on the Mac pilot measured 8 cycles for a
   five-word copy loop including its folded exit, versus 7 without it. We
-  inspect instructions without MMIO side effects or TLB walks, and don't fold
-  across pages spanned by a block.
+  inspect instructions without MMIO side effects or changes to the TLB, and
+  don't fold across pages spanned by a block. Translated code folds too.
 - Flycast only folds while the host page that holds the code is write-protected.
   The first write to it after a block has started there ends that for good,
   whatever it writes. Pages are 16 KiB on the Mac that made the recordings, so
@@ -69,8 +69,10 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
   descriptor's zero issue cost is not permission to execute a reserved word.
 - Once a guest maps an ordinary page with translation on, as Windows CE does,
   the first three memory operations of a block add five cycles each and blocks
-  end with their page. Mapping only store queues, or turning translation on
-  without mapping anything, costs nothing.
+  end with their page. That starts as soon as translation is on if the kernel's
+  name is in RAM where Flycast looks for it. For any other guest, mapping only
+  store queues, or turning translation on without mapping anything, costs
+  nothing.
 - This does not model Flycast's shortcuts for Windows CE calls, data dependencies, latency stalls,
   other dynamic recompiler transformations or device scheduling.
 

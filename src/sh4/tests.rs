@@ -837,7 +837,11 @@ fn decoded_branch_chain_is_bounded_and_excludes_boot_ram() {
 
 /// What it costs to get from `CODE` to the end of the first block.
 fn first_block(threaded: bool, cpu: &mut Cpu, board: &mut Board) -> u32 {
-    cpu.pc = CODE;
+    block_at(CODE, threaded, cpu, board)
+}
+
+fn block_at(pc: u32, threaded: bool, cpu: &mut Cpu, board: &mut Board) -> u32 {
+    cpu.pc = pc;
     cpu.timing = Timing::default();
     board.refresh_direct_ram();
     if threaded {
@@ -908,6 +912,25 @@ fn blocks_no_longer_include_jumps_once_their_page_is_written() {
 }
 
 #[test]
+fn blocks_include_jumps_with_translation_on() {
+    // At a mapped address, and at one that never is.
+    for at in [0x0040_0000, CODE] {
+        let (mut cpu, mut board) = program_at(CODE, &[0xa000, 9, 0xa001, 9]);
+        map_page_to(&mut board, 0x0040_0000, CODE & 0x1fff_ffff);
+        let mut run = |board: &mut Board| {
+            let cost = block_at(at, false, &mut cpu, board);
+            (cost, cpu.pc - at)
+        };
+        let (folded, end) = run(&mut board);
+        assert_eq!(end, 10, "{at:x}");
+        // Writing to the page ends that, whatever address it goes by.
+        board.write16(CODE + 0x100, 0).unwrap();
+        let (plain, end) = run(&mut board);
+        assert!(plain < folded && end == 4, "{at:x}");
+    }
+}
+
+#[test]
 fn a_page_written_before_it_runs_can_still_include_jumps() {
     let (mut cpu, mut board) = program_at(CODE, &[0xa000, 9, 0xa001, 9]);
     board.write32(CODE + 0x100, 1).unwrap();
@@ -944,10 +967,14 @@ fn decoder_block_cycles_match_the_pinned_counter() {
 
 /// Turn translation on and load a TLB entry for the page at `addr`.
 fn map_page(board: &mut Board, addr: u32) {
+    map_page_to(board, addr, 0x0c10_0000);
+}
+
+fn map_page_to(board: &mut Board, addr: u32, phys: u32) {
     for (register, value) in [
         (0xff00_0010, 1),
         (0xff00_0000, addr),
-        (0xff00_0004, 0x0c10_0000 | 0x17e),
+        (0xff00_0004, phys | 0x17e),
     ] {
         board.write32(register, value).unwrap();
     }
@@ -976,6 +1003,26 @@ fn memory_operations_take_longer_once_an_ordinary_page_is_mapped() {
         b.write32(0xff00_0010, 1).unwrap();
     };
     assert_eq!(cost(off), usual);
+}
+
+#[test]
+fn memory_operations_take_longer_at_once_under_windows_ce() {
+    for at in [0x8c01_10a8, 0x8c01_1118] {
+        let (mut cpu, mut board) = program(&[0x6212]);
+        cpu.r[1] = START;
+        for (i, c) in (0..).zip("SH-4 Kernel".encode_utf16()) {
+            board.write16(at + 2 * i, c).unwrap();
+        }
+        let mut cost = |translate| {
+            board.write32(0xff00_0010, translate).unwrap();
+            cpu.pc = START;
+            cpu.timing = Default::default();
+            cpu.step_decoded(&mut board).unwrap()
+        };
+        let usual = cost(0);
+        assert_eq!(cost(1), usual + 3);
+        assert_eq!(cost(0), usual);
+    }
 }
 
 #[test]
