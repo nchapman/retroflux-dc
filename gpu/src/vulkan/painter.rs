@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     Features, Frame, GLOBALS, Result, State, Step, TABLES, Texture, VERTEX,
+    rect::Rect,
     shaders::{DRAW, constants},
     textures::{Color, Palette, Store, Textures, Want},
 };
@@ -23,8 +24,15 @@ use vk::BufferUsageFlags as Usage;
 
 /// Reads back as 0xAARRGGBB words.
 const COLOR: vk::Format = vk::Format::B8G8R8A8_UNORM;
-/// Deep enough to dither from. It clamps after every blend, unlike floats.
-const DEEP: vk::Format = vk::Format::R16G16B16A16_UNORM;
+/// What Apple's OpenGL driver blends in for a 565 target.
+const DEEP: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// The factors that replace what is there, in the top bits of a TSP word.
+const REPLACE: u8 = 1 << 5;
+/// `BLEND` in the shader, if not a pair of factors.
+const BY_DEVICE: u32 = 256;
+const ONLY_ROUND: u32 = 257;
+/// How many triangles to compare each with, at most.
+const MOST_APART: usize = 64;
 pub(crate) const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 /// How long to wait for the GPU before calling it stuck.
 const PATIENT: Duration = Duration::from_secs(10);
@@ -37,7 +45,7 @@ struct Target {
     /// Its colors are `DEEP`.
     deep: bool,
     colors: [Image; 2],
-    /// What a draw reads while the secondary buffer may itself be drawn to.
+    /// What a draw reads of a color that may itself be drawn to.
     copy: Image,
     depth: Image,
     framebuffers: [vk::Framebuffer; 2],
@@ -85,7 +93,7 @@ pub struct Painter {
     /// depth.
     passes: [[[vk::RenderPass; 2]; 2]; 2],
     vertex: vk::ShaderModule,
-    fragments: HashMap<[u32; 4], vk::ShaderModule>,
+    fragments: HashMap<[u32; 5], vk::ShaderModule>,
     /// By fixed state, and whether the target is deep.
     pipelines: HashMap<(State, bool), vk::Pipeline>,
     commands: vk::CommandPool,
@@ -717,7 +725,13 @@ impl Painter {
         if self.pipelines.contains_key(&(state, deep)) {
             return Ok(());
         }
-        let fixed = constants(state);
+        let [a, b, c, d] = constants(state);
+        let how = match state.blend & !3 {
+            _ if !deep || state.uses_secondary() => BY_DEVICE,
+            REPLACE => ONLY_ROUND,
+            factors => u32::from(factors),
+        };
+        let fixed = [a, b, c, d, ("BLEND", how)];
         let fragment = match self.fragments.entry(fixed.map(|(_, on)| on)) {
             Entry::Occupied(module) => *module.get(),
             Entry::Vacant(place) => {
@@ -766,7 +780,11 @@ impl Painter {
                 &stages,
                 &input,
                 &depth,
-                blend(state.blend),
+                blend(if how == BY_DEVICE {
+                    state.blend
+                } else {
+                    REPLACE
+                }),
             )?,
         );
         Ok(())
@@ -802,15 +820,30 @@ impl Painter {
                 usize::from(first.writes_secondary()),
                 first.reads_secondary(),
             );
+            if target.deep && blends_itself(*first) {
+                let (at, _) = steps.next().expect("just seen");
+                let clears = [std::mem::take(&mut fresh), std::mem::take(&mut clear_depth)];
+                if clears.contains(&true) {
+                    self.begin_pass(device, commands, 0, clears);
+                    // SAFETY: that pass is open.
+                    unsafe { device.cmd_end_render_pass(commands) };
+                }
+                while let Some(piece) = pieces.next_if(|p| p.step == at) {
+                    self.draw_blended(device, commands, frame, *first, piece);
+                }
+                continue;
+            }
             if from {
-                self.copy_secondary(device, commands);
+                self.copy_color(device, commands, 1, target.whole());
             }
             let clear = into == 0 && std::mem::take(&mut fresh);
             let clears = [clear, std::mem::take(&mut clear_depth)];
             self.begin_pass(device, commands, into, clears);
             while let Some((at, Step::Draw(state, _))) = steps.next_if(|(_, s)| match s {
                 Step::Draw(s, _) => {
-                    usize::from(s.writes_secondary()) == into && s.reads_secondary() == from
+                    usize::from(s.writes_secondary()) == into
+                        && s.reads_secondary() == from
+                        && !(target.deep && blends_itself(*s))
                 }
                 _ => false,
             }) {
@@ -850,6 +883,62 @@ impl Painter {
             unsafe { device.cmd_end_render_pass(commands) };
         }
         self.copy_out(device, commands);
+    }
+
+    /// Draw triangles whose shader reads what is behind them. Those that share
+    /// no pixel can go together.
+    fn draw_blended(
+        &self,
+        device: &Device,
+        commands: vk::CommandBuffer,
+        frame: &Frame<'_>,
+        state: State,
+        piece: &Piece,
+    ) {
+        let vertices: &[[u32; VERTEX / 4]] = bytemuck::cast_slice(frame.vertices);
+        let corners = |start: u32| {
+            [0, 1, 2].map(|i| {
+                let [x, y, ..] = vertices[start as usize + i];
+                [x, y].map(f32::from_bits)
+            })
+        };
+        let mut start = piece.range.start;
+        while start < piece.range.end {
+            let mut group = vec![corners(start)];
+            let mut end = start + 3;
+            while end < piece.range.end && group.len() < MOST_APART {
+                let next = corners(end);
+                if !group.iter().all(|other| are_apart(other, &next)) {
+                    break;
+                }
+                group.push(next);
+                end += 3;
+            }
+            let mut place = around(&group[0]);
+            group.iter().for_each(|t| place.cover(around(t)));
+            if let Some(area) = self.target.within(place) {
+                self.copy_color(device, commands, 0, area);
+                self.begin_pass(device, commands, 0, [false; 2]);
+                let graphics = vk::PipelineBindPoint::GRAPHICS;
+                // SAFETY: as in `record`, and the pass was just opened.
+                unsafe {
+                    let pipeline = self.pipelines[&(state, true)];
+                    device.cmd_bind_pipeline(commands, graphics, pipeline);
+                    let (first, sets) = (TEXTURES as u32, [piece.set]);
+                    device.cmd_bind_descriptor_sets(
+                        commands,
+                        graphics,
+                        self.layout,
+                        first,
+                        &sets,
+                        &[],
+                    );
+                    device.cmd_draw(commands, end - start, 1, start, 0);
+                    device.cmd_end_render_pass(commands);
+                }
+            }
+            start = end;
+        }
     }
 
     /// Open a pass that draws to one of the colors, with all that any draw
@@ -896,21 +985,31 @@ impl Painter {
         }
     }
 
-    /// Let the next draws read what is in the secondary buffer now.
-    fn copy_secondary(&self, device: &Device, commands: vk::CommandBuffer) {
-        let (from, to) = (self.target.colors[1].handle, self.target.copy.handle);
+    /// Let the next draws read what is in this part of a color now.
+    fn copy_color(
+        &self,
+        device: &Device,
+        commands: vk::CommandBuffer,
+        which: usize,
+        area: vk::Rect2D,
+    ) {
+        let (from, to) = (self.target.colors[which].handle, self.target.copy.handle);
         transition(device, commands, from, DRAWN, COPIED_FROM);
         let unread = (vk::ImageLayout::UNDEFINED, SAMPLED.1);
         transition(device, commands, to, unread, COPIED_TO);
         let layers = vk::ImageSubresourceLayers::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .layer_count(1);
+        let vk::Offset2D { x, y } = area.offset;
+        let offset = vk::Offset3D { x, y, z: 0 };
         let region = vk::ImageCopy::default()
             .src_subresource(layers)
+            .src_offset(offset)
             .dst_subresource(layers)
-            .extent(self.target.extent());
-        // SAFETY: both have this size and were just put in these layouts, and
-        // no pass is open.
+            .dst_offset(offset)
+            .extent(area.extent.into());
+        // SAFETY: the area is inside of both, which were just put in these
+        // layouts, and no pass is open.
         unsafe {
             device.cmd_copy_image(commands, from, COPIED_FROM.0, to, COPIED_TO.0, &[region]);
         }
@@ -955,7 +1054,73 @@ impl Painter {
     }
 }
 
+/// Whether the shader blends, given that the target is deep. It can only read
+/// one color, so whatever has to do with the secondary buffer is left to the
+/// device.
+fn blends_itself(state: State) -> bool {
+    !state.uses_secondary() && state.blend & !3 != REPLACE
+}
+
+type Corners = [[f32; 2]; 3];
+
+fn around(t: &Corners) -> Rect {
+    let bound = |axis: usize, of: fn(f32, f32) -> f32| of(of(t[0][axis], t[1][axis]), t[2][axis]);
+    Rect::around([
+        bound(0, f32::min),
+        bound(1, f32::min),
+        bound(0, f32::max),
+        bound(1, f32::max),
+    ])
+}
+
+/// Whether two triangles are known to share no pixel: they are far apart, or on
+/// either side of an edge that both have, as in a strip.
+fn are_apart(a: &Corners, b: &Corners) -> bool {
+    if !around(a).meets(around(b)) {
+        return true;
+    }
+    let lone = |t: &Corners, other: &Corners| {
+        let mut own = t.iter().filter(|v| !other.contains(v));
+        own.next().filter(|_| own.next().is_none()).copied()
+    };
+    let (Some(p), Some(q)) = (lone(a, b), lone(b, a)) else {
+        return false;
+    };
+    let mut edge = a.iter().filter(|v| **v != p);
+    let (Some(&from), Some(&to)) = (edge.next(), edge.next()) else {
+        return false;
+    };
+    let side = |v: [f32; 2]| {
+        let [from, to, v] = [from, to, v].map(|v| v.map(f64::from));
+        (to[0] - from[0]) * (v[1] - from[1]) - (to[1] - from[1]) * (v[0] - from[0])
+    };
+    side(p) * side(q) < 0.
+}
+
 impl Target {
+    fn whole(&self) -> vk::Rect2D {
+        let [width, height] = self.size;
+        vk::Rect2D::default().extent(vk::Extent2D { width, height })
+    }
+
+    /// The part of a place that is in the picture, if any is.
+    fn within(&self, place: Rect) -> Option<vk::Rect2D> {
+        let [(x, width), (y, height)] = [0, 1].map(|axis| {
+            let low = place.low[axis].max(0);
+            let end = place.high[axis]
+                .saturating_add(1)
+                .min(self.size[axis] as i32);
+            (low, end.saturating_sub(low))
+        });
+        (width > 0 && height > 0).then_some(vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D {
+                width: width as u32,
+                height: height as u32,
+            },
+        })
+    }
+
     fn extent(&self) -> vk::Extent3D {
         let [width, height] = self.size;
         vk::Extent3D {
@@ -987,7 +1152,7 @@ impl Target {
 fn dithered(color: [u16; 4], x: usize, y: usize) -> u32 {
     const RED: [[u8; 4]; 4] = [[15, 7, 13, 5], [3, 11, 1, 9], [13, 5, 15, 7], [1, 9, 3, 11]];
     const GREEN: [[u8; 2]; 2] = [[6, 14], [10, 2]];
-    let [r, g, b, a] = color.map(|n| f32::from(n) / 65535.);
+    let [r, g, b, a] = color.map(widened);
     let step = |value: f32, most: f32, sixteenths: u8| {
         (value * most + f32::from(sixteenths) / 16.).min(most) as u32
     };
@@ -996,6 +1161,16 @@ fn dithered(color: [u16; 4], x: usize, y: usize) -> u32 {
     let b = step(b, 31., RED[(y % 4) ^ 1][x % 4]);
     let a = step(a, 255., 8);
     a << 24 | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2)
+}
+
+/// A half float that is finite and not negative.
+fn widened(half: u16) -> f32 {
+    let (exponent, fraction) = (i32::from(half >> 10), f32::from(half & 1023));
+    if exponent == 0 {
+        fraction * 2f32.powi(-24)
+    } else {
+        (1024. + fraction) * 2f32.powi(exponent - 25)
+    }
 }
 
 /// When, and how, something is used.
@@ -1216,4 +1391,41 @@ fn blend(tsp: u8) -> vk::PipelineColorBlendAttachmentState {
         .src_alpha_blend_factor(from)
         .dst_alpha_blend_factor(to)
         .color_write_mask(vk::ColorComponentFlags::RGBA)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SQUARE: [[f32; 2]; 4] = [[0., 0.], [0., 9.], [9., 0.], [9., 9.]];
+
+    fn corners(of: [usize; 3]) -> Corners {
+        of.map(|i| SQUARE[i])
+    }
+
+    #[test]
+    fn the_halves_of_a_square_are_apart() {
+        assert!(are_apart(&corners([0, 1, 2]), &corners([2, 1, 3])));
+        assert!(are_apart(&corners([3, 2, 1]), &corners([0, 1, 2])));
+    }
+
+    #[test]
+    fn triangles_on_the_same_side_of_an_edge_are_not_apart() {
+        assert!(!are_apart(&corners([0, 1, 2]), &corners([0, 1, 3])));
+        assert!(!are_apart(&corners([0, 1, 2]), &corners([0, 1, 2])));
+    }
+
+    #[test]
+    fn triangles_without_a_common_edge_are_apart_if_their_bounds_are() {
+        let moved = |by: f32| corners([0, 1, 2]).map(|[x, y]| [x + by, y]);
+        assert!(are_apart(&corners([0, 1, 2]), &moved(20.)));
+        assert!(!are_apart(&corners([0, 1, 2]), &moved(5.)));
+    }
+
+    #[test]
+    fn half_floats_widen_exactly() {
+        for (half, value) in [(0, 0.), (1, 2f32.powi(-24)), (0x3800, 0.5), (0x3c00, 1.)] {
+            assert_eq!(widened(half).to_bits(), value.to_bits());
+        }
+    }
 }

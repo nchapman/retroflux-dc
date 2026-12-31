@@ -96,6 +96,10 @@ mod tests {
                 check(&compile(&DRAW, stage, entry, &constants).unwrap());
             }
         }
+        for how in (0..256).step_by(4).chain([256, 257]) {
+            let constants = [("BLEND", how)];
+            check(&compile(&DRAW, ShaderStage::Fragment, "fragment", &constants).unwrap());
+        }
         check(&compile(&PRESENT, ShaderStage::Vertex, "vertex", &[]).unwrap());
         check(&compile(&PRESENT, ShaderStage::Fragment, "fragment", &[]).unwrap());
     }

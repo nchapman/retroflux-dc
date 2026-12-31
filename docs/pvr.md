@@ -248,11 +248,14 @@ always go to VRAM.
 With that option off, 565 textures are also dithered as in the reference
 recordings. Flycast draws them to a 565 OpenGL target, which Apple's driver
 dithers whatever the guest's own bit says. Measured with GL 4.1 on an M4 Max: it
-blends at more than 8 bits, then adds an ordered pattern and rounds down once
-per pass. We blend in 16 bits a channel and do the same on the CPU. That takes
-Vulkan with a blendable RGBA16 format, so OpenGL ES leaves it out. Tennis 2K2
-went from 119,132 wrong pixels at frame 293 to 56, and Virtua Tennis from 9,638
-at frame 309 to 65, each one step of a 565 channel off.
+blends in half floats, rounding both colors, each factor, each product and the
+sum to nearest, then adds an ordered pattern and rounds down once per pass.
+MoltenVK's own blending into RGBA16F rounds differently, so the shader blends,
+reading a copy of what is behind each group of triangles that share no pixel.
+The pattern is added on the CPU. That takes Vulkan with a blendable RGBA16F
+format, so OpenGL ES leaves it out. Draws that involve the secondary buffer
+still blend on the device. Tennis 2K2 at frame 293 and Virtua Tennis at frame
+309, once 119,132 and 9,638 pixels off, are exact.
 
 `framebuffer.rs` intersects region bounds with the framebuffer clip, scales
 display writes, packs guest formats and distinguishes the narrow framebuffer

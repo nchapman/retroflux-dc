@@ -15,6 +15,7 @@
 mod gles;
 mod painter;
 mod pixels;
+mod rect;
 mod shaders;
 mod texture;
 mod textures;

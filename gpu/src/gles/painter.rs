@@ -1,7 +1,7 @@
 //! Draws one scene at a time and leaves it where the CPU can read it.
 use super::{
     check,
-    order::{Order, Rect},
+    order::Order,
     own::function,
     rows::{Fence, Pool, Rows, Slot},
     shaders,
@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     Cast, Frame, Pixels, RAM, Result, Run, State, Step, Texture, VERTEX,
+    rect::Rect,
     shaders::{ROWS, TEXTURED as TEXTURED_DRAW},
     textures::{Palette, Textures, Want, first_color},
 };

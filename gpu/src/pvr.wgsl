@@ -25,6 +25,11 @@ override REJECTS: bool = false;
 override SHADOWED: bool = false;
 override TWO_VOLUME: bool = false;
 override SECONDARY: bool = false;
+// How to blend with what `accumulation` then holds, as in the top byte of the
+// TSP word, or one of these.
+override BLEND: u32 = 256u;
+const BY_DEVICE = 256u;
+const ONLY_ROUND = 257u;
 
 const PALETTE = 128u;
 
@@ -93,7 +98,40 @@ fn log_depth(z: f32) -> f32 {
 
 @fragment
 fn fragment(in: Varying) -> Pixel {
-    return Pixel(pixel(in), log_depth(in.z));
+    return Pixel(blended(pixel(in), vec2u(in.pos.xy)), log_depth(in.z));
+}
+
+// Apple's OpenGL driver blends for a 565 target in half floats, and rounds each
+// operand and product. Devices need not round like that when they blend.
+fn blended(color: vec4f, at: vec2u) -> vec4f {
+    if BLEND == BY_DEVICE { return color; }
+    let s = half(saturate(color));
+    if BLEND == ONLY_ROUND { return s; }
+    let d = textureLoad(accumulation, at, 0);
+    let source = half(s * half(factor(BLEND >> 5u & 7u, s, d, d)));
+    let under = half(d * half(factor(BLEND >> 2u & 7u, s, d, s)));
+    return saturate(half(source + under));
+}
+
+fn factor(n: u32, s: vec4f, d: vec4f, other: vec4f) -> vec4f {
+    switch n {
+        case 0u: { return vec4f(); }
+        case 1u: { return vec4f(1.0); }
+        case 2u: { return other; }
+        case 3u: { return 1.0 - other; }
+        case 4u: { return vec4f(s.a); }
+        case 5u: { return vec4f(1.0 - s.a); }
+        case 6u: { return vec4f(d.a); }
+        default: { return vec4f(1.0 - d.a); }
+    }
+}
+
+// To the nearest number with 11 significant bits, or the even one of two.
+// `pack2x16float` may round down instead.
+fn half(c: vec4f) -> vec4f {
+    let bits = bitcast<vec4u>(c);
+    let even = bits >> vec4u(13u) & vec4u(1u);
+    return bitcast<vec4f>((bits + 0xfffu + even) & vec4u(0xffffe000u));
 }
 
 fn pixel(in: Varying) -> vec4f {
