@@ -127,6 +127,14 @@ Folding ARM7 idle loops is not worth building: a review found nothing to fold in
 
 The threaded interpreter beats Flycast as recorded in most of these games. Three expert reviews did not expect it to beat threaded Flycast; so far it does in one.
 
+### Refresh rates that still differ
+
+Four routes stop on `av` for the refresh rate alone. The size is always 640x480 now, as in Flycast.
+
+- Gunbird 2 (508), Street Fighter Alpha 3 (220) and KOF Dream Match 1999 (161) differ in the last bit. Flycast divides when the guest writes `SPG_LOAD`, `SPG_CONTROL` or the pixel divider, and the values fit the guest's FPSCR rounding mode being in force on the host then: toward zero gives `59.82662841352045` and `59.94529991382863`, to nearest `…046` and `…8634`. `Pvr::field_rate` uses a reciprocal, which gives a fixed mix of the two. The rate would have to be worked out at the write, with that mode, and saved in states. This is inferred from the values, not traced for these three.
+- The Last Blade 2 (797) is traced. Flycast looks at the rate again when a render changes the size of the picture, so it reports the new one on a repeated frame, before the picture is shown. We report it with the picture.
+- Changing the rate only when the shown size or PAL changes, with Flycast's `1e-5` tolerance, moved none of the four.
+
 ## Reproduction and gates
 
 Use Retroflux Lab first. With authorized local inputs and a **new** output directory for each run:
