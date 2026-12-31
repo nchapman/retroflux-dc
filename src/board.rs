@@ -63,8 +63,8 @@ pub(crate) struct Board {
     timer: ahead::Timer,
 }
 
-crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
- skip {boot,code,ahead,timer}
+crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
+ skip {boot,ahead,timer}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
 
@@ -522,10 +522,14 @@ impl Bus for Board {
             || phys >> 16 == 0x0c00 // boot RAM isn't write-protected
             || self.mmu.translating()
             || addr >> 29 >= 6
+            || self.is_rewritten(phys)
         {
             return None;
         }
         Some(self.ram_opcode(phys))
+    }
+    fn starts_block(&mut self, pc: u32) {
+        self.note_block(pc);
     }
     #[inline(always)]
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {

@@ -23,7 +23,7 @@ use super::control::Flow;
 use super::division::Division;
 use super::lap::is_long_load;
 use super::timing::{self, Handler as Class, Timing};
-use super::{BLOCKED, Bus, Cpu, Fault};
+use super::{BLOCKED, Bus, CODE_PAGE, Cpu, Fault, NEXT, is_delayed};
 use crate::board::Board;
 use std::collections::HashMap;
 
@@ -188,8 +188,8 @@ struct BlockEntry {
     boundary_end: u32,
     can_chain_in: bool,
     end_timing: Timing,
-    /// The branch that ends the block and its slot, if decoding it followed
-    /// where it leads.
+    /// The branch that ends the block and its slot, or `NEXT` and the
+    /// instruction before that. Decoding it followed where that leads.
     branch: Option<[u16; 2]>,
 }
 
@@ -594,13 +594,31 @@ impl BlockCache {
             }
             // Only the block's exit remains. Take it, but not into old code.
             let after = next(cpu, board, &self.arena, ip, left - NO_CHAIN) + NO_CHAIN;
-            let Some([op, slot]) = block.branch.filter(|_| in_slot) else {
+            let Some([op, slot]) = block.branch else {
                 cpu.timing = block.end_timing.clone();
                 return Ok(after);
             };
-            // The slot may have replaced a branch that this one was folded
-            // with, so find out again where it leads.
+            // The store may have replaced a branch that this exit was folded
+            // with, or ended that for its page, so find out again.
+            if op == NEXT && !in_slot {
+                let pc = block.pc.wrapping_add(2 * idx as u32);
+                cpu.pc = pc.wrapping_add(2);
+                cpu.timing = rows[idx].timing.clone();
+                let issued = cpu.timing.elapsed() + cpu.timing.charge(slot);
+                let cycles = issued + cpu.fold_exits(board, pc, NEXT);
+                cpu.timing = Timing::default();
+                return Ok(left - cycles as i32);
+            }
             let pc = block.pc.wrapping_add(2 * (idx as u32 - 1));
+            if op >> 13 != 5 && op >> 12 != 8 {
+                // Where this one leads stays the same.
+                cpu.timing = rows[idx - 1].timing.clone();
+                let issued = cpu.timing.elapsed();
+                let cycles = cpu.timing.charge(op) + cpu.timing.charge(slot);
+                let cycles = issued + cycles + cpu.fold_exits(board, pc, op);
+                cpu.timing = Timing::default();
+                return Ok(after + i32::from(block.cycles) - cycles as i32);
+            }
             let t = if Writes::of(slot).t {
                 cpu.scratch_t != 0
             } else {
@@ -722,6 +740,9 @@ impl BlockCache {
             if len >= MAX_BLOCK_OPS - 2 {
                 break false;
             }
+            if timing == Timing::default() || pc.is_multiple_of(CODE_PAGE) {
+                board.note_block(pc);
+            }
             let Some(op) = board.fetch_ram_word(pc) else {
                 break false;
             };
@@ -730,7 +751,7 @@ impl BlockCache {
                 let Some((instructions, cycles)) = exit else {
                     break false;
                 };
-                if op >> 13 == 5 || op & 0xfd00 == 0x8d00 {
+                if is_delayed(op) {
                     branch = board
                         .fetch_ram_word(pc.wrapping_add(2))
                         .map(|slot| [op, slot]);
@@ -750,11 +771,15 @@ impl BlockCache {
             len += 1;
             pc = pc.wrapping_add(2);
             let cycles = timing.charge(op);
-            timing.retire(cycles, false);
             total_cycles += cycles;
             // Issue timing starts over after 224 cycles.
-            if timing == Timing::default() {
-                let data = pack(0, 0, total_cycles as u16, pc);
+            if timing.reaches_limit(cycles) {
+                let last = pc.wrapping_sub(2);
+                let (target, extra, _) = fold_trampoline(board, &mut timing, last, pc, true);
+                total_cycles += extra;
+                branch = Some([NEXT, op]);
+                timing = Timing::default();
+                let data = pack(0, 0, total_cycles as u16, target);
                 code.push(Op {
                     handler: alone::<fused::op_end_chain>,
                     data,
@@ -762,6 +787,7 @@ impl BlockCache {
                 code.push(LINK);
                 break true;
             }
+            timing.retire(cycles, false);
         };
         if len == 0 {
             return false;
@@ -822,13 +848,6 @@ impl Mode {
 const RTS: u16 = 0x000b;
 const RTE: u16 = 0x002b;
 const LDS_FPSCR: u16 = 0x406a;
-
-fn is_delayed(op: u16) -> bool {
-    op >> 13 == 5
-        || op & 0xfd00 == 0x8d00
-        || matches!(op, RTS | RTE)
-        || matches!(op & 0xf0df, 0x400b | 0x0003)
-}
 
 /// Whether an instruction ends its block, whatever it then does.
 fn is_exit(op: u16) -> bool {
@@ -925,11 +944,17 @@ fn decode_exit(
         writes = Writes::of(word);
         slot_word = Some(word);
     }
-    let after = pc.wrapping_add(if delayed { 4 } else { 2 });
+    let mut after = pc.wrapping_add(if delayed { 4 } else { 2 });
     let base = pc.wrapping_add(4);
     let n = (op >> 8 & 15) as u8;
     let start = timing.clone();
     let mut cycles = timing.charge(op) + slot_word.map_or(0, |word| timing.charge(word));
+    // What a block would fall through to counts if nothing else is known.
+    if op >> 13 != 5 && op & 0xf900 != 0x8900 {
+        let (next, extra, _) = fold_trampoline(board, timing, pc, after, true);
+        after = next;
+        cycles += extra;
+    }
     let at = |handler: Handler, data: u64| Op { handler, data };
 
     match op {
@@ -1045,6 +1070,8 @@ fn decode_mode_branch(
         let (end, extra, _) = fold_trampoline(board, timing, pc, target, true);
         target = end;
         cycles += extra;
+    } else {
+        cycles += fold_trampoline(board, timing, pc, base, true).1;
     }
     let Ok(total) = u8::try_from(cycles_at(&start, cycles)) else {
         *timing = start;

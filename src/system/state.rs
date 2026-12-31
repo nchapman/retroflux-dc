@@ -44,7 +44,7 @@ fn restore_drains_caches_that_an_older_version_saved() {
 }
 
 const MAGIC: &[u8; 4] = b"RFDC";
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
 const HEADER: usize = 4 + 2 + 32;
 const DIGEST: usize = 32;
 

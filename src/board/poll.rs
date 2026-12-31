@@ -21,6 +21,10 @@ impl Still for Board {
             return Err(Fault::Unsupported);
         }
         let offset = addr as usize & 0xff_ffff;
+        // Laps are not to change what code costs. Running this once does.
+        if !self.is_page_settled(offset, access) {
+            return Err(Fault::Unsupported);
+        }
         Ok((offset as u32, get(&self.ram[..], offset, size)))
     }
     fn look_ahead(&self, addr: u32) -> Option<u16> {

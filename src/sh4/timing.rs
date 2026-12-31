@@ -163,9 +163,14 @@ impl Timing {
     // The cap is checked before decoding the next non-slot instruction.
     pub(super) fn retire(&mut self, cost: u32, end: bool) {
         self.block_cycles += cost;
-        if end || self.block_cycles >= 224 {
+        if end || self.reaches_limit(0) {
             *self = Self::default();
         }
+    }
+
+    /// Whether the block ends once it has issued `cost` more.
+    pub(super) fn reaches_limit(&self, cost: u32) -> bool {
+        self.block_cycles + cost >= 224
     }
 
     /// Cycles issued since the block started, always below the 224 cap.

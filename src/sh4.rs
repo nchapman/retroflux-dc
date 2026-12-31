@@ -52,6 +52,21 @@ crate::snapshot::record!(Registers {pc,r,bank,sr,ssr,spc,sgr,gbr,vbr,dbr,pr,mach
 crate::snapshot::record!(Cpu {regs,timing,sleeping}
  skip {fault,scratch_t,scratch_target,scratch_link,scratch_chain,scratch_epoch});
 
+/// The size of the pages that `Bus::starts_block` is about.
+pub(crate) const CODE_PAGE: u32 = 1 << 14;
+
+/// Stands for the end of a block that just goes on with the next instruction,
+/// as if by a jump there.
+const NEXT: u16 = 0xa000;
+
+/// Whether an instruction is a branch with a slot.
+fn is_delayed(op: u16) -> bool {
+    op >> 13 == 5
+        || op & 0xfd00 == 0x8d00
+        || matches!(op, 0x000b | 0x002b)
+        || matches!(op & 0xf0df, 0x400b | 0x0003)
+}
+
 impl Fault {
     fn in_slot(self) -> Self {
         match self {
@@ -135,6 +150,8 @@ pub(crate) trait Bus {
     fn peek_code(&self, _addr: u32) -> Option<u16> {
         None
     }
+    /// A block starts at an address, or goes on there in another page.
+    fn starts_block(&mut self, _pc: u32) {}
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
         self.read16(addr)
     }
@@ -334,12 +351,13 @@ impl Cpu {
     // The pinned block optimizer includes up to five local BRA/NOP
     // trampolines in the issuing block. It charges the branch path first,
     // or the sequential path if the branch path had no trampoline, even
-    // when execution follows the other edge.
+    // when execution follows the other edge. Behind a call, a return or a
+    // trap it charges what the block would fall through to. A block that
+    // reaches its cycle limit ends in `NEXT`.
     fn fold_exits(&mut self, bus: &impl Bus, pc: u32, op: u16) -> u32 {
         let mut cycles = 0;
         let selected_pc = self.pc;
         let mut follow = |mut addr: u32, charge: bool| {
-            let selected = addr == selected_pc;
             let mut folded = false;
             for _ in 0..5 {
                 if addr >> 12 != pc >> 12 || addr & 4095 > 4092 {
@@ -361,20 +379,28 @@ impl Cpu {
                 let displacement = i32::from((branch << 4) as i16) >> 3;
                 addr = addr.wrapping_add_signed(4 + displacement);
             }
-            if selected {
-                self.pc = addr;
-            }
-            folded
+            (addr, folded)
         };
         if op & 0xf900 == 0x8900 {
             let target = pc.wrapping_add_signed(4 + i32::from(op as i8) * 2);
-            let folded = follow(target, true);
-            follow(
-                pc.wrapping_add(if op & 0x400 == 0 { 2 } else { 4 }),
-                !folded,
-            );
-        } else if op >> 13 == 5 {
-            follow(selected_pc, true);
+            let after = pc.wrapping_add(if op & 0x400 == 0 { 2 } else { 4 });
+            let (taken, folded) = follow(target, true);
+            let (fall, _) = follow(after, !folded);
+            // Both can be the same place.
+            self.pc = if selected_pc == after { fall } else { taken };
+        } else if op >> 13 == 5 || matches!(op & 0xf0ff, 0x406a | 0x4066) {
+            self.pc = follow(selected_pc, true).0;
+        } else if matches!(op & 0xf0ff, 0x400e | 0x4007) {
+            let after = pc.wrapping_add(2);
+            let next = follow(after, true).0;
+            if selected_pc == after {
+                self.pc = next;
+            } else {
+                // An interrupt came first, and returns there.
+                self.spc = next;
+            }
+        } else {
+            follow(pc.wrapping_add(if is_delayed(op) { 4 } else { 2 }), true);
         }
         cycles
     }
@@ -393,6 +419,9 @@ impl Cpu {
     #[inline(always)]
     fn issue<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let pc = self.pc;
+        if BLOCK && (self.timing == Timing::default() || pc.is_multiple_of(CODE_PAGE)) {
+            bus.starts_block(pc);
+        }
         let op = self.fetch(bus)?;
         let mut cycles = if BLOCK { self.charge(bus, op) } else { 0 };
         let mut flow = self.execute(bus, op)?;
@@ -453,6 +482,8 @@ impl Cpu {
             let end = delayed || timing::ends_block(op);
             if end {
                 cycles += self.fold_exits(bus, pc, op);
+            } else if self.timing.reaches_limit(cycles) {
+                cycles += self.fold_exits(bus, pc, NEXT);
             }
             // A translated block stays within its page.
             let end = end || self.pc & 4095 == 0 && bus.mapped();

@@ -528,6 +528,7 @@ fn a_wait_keeps_what_it_stores_before_it_reads_the_timer() {
         next: 135,
         every: 448,
     };
+    board.note_block(CODE);
     assert!(check_lap(&cpu, &board, deadlines).is_some_and(|laps| laps > 100));
 }
 
@@ -776,6 +777,8 @@ fn polling_must_not_change_devices() {
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x6012]);
     cpu.r[1] = CODE + 64;
     bus.write32(0xff00_001c, 0x101).unwrap();
+    assert_eq!(bus.fold_poll(&mut cpu, 448), 0, "its page has yet to run");
+    cpu.step_decoded(&mut bus).unwrap();
     assert!(bus.fold_poll(&mut cpu, 448) > 0);
     cpu.r[1] = 0xa05f_810c;
     assert!(bus.fold_poll(&mut cpu, 448) > 0);
@@ -787,6 +790,12 @@ fn polling_must_not_change_devices() {
     // MOV.L R0,@R1 stores the same each time, but that can matter to a device.
     let (mut cpu, mut bus) = program_at(CODE, &[0xaffe, 0x2102]);
     cpu.r[1] = CODE + 64;
+    assert_eq!(
+        bus.fold_poll(&mut cpu, 448),
+        0,
+        "it has yet to write to its page"
+    );
+    cpu.step_decoded(&mut bus).unwrap();
     assert!(fold(&mut cpu, &mut bus, 448) > 0);
     for device in [0xa05f_810c, 0xa500_0000, 0xe000_0000] {
         cpu.r[1] = device;
@@ -843,6 +852,86 @@ fn decoded_branch_chain_is_bounded_and_excludes_boot_ram() {
         cpu.step_decoded(&mut board).unwrap();
         assert_eq!(cpu.pc, pc + distance);
     }
+}
+
+/// What it costs to get from `CODE` to the end of the first block.
+fn first_block(threaded: bool, cpu: &mut Cpu, board: &mut Board) -> u32 {
+    cpu.pc = CODE;
+    cpu.timing = Timing::default();
+    board.refresh_direct_ram();
+    if threaded {
+        return BlockCache::default().run(cpu, board, 1).unwrap();
+    }
+    let mut cost = 0;
+    loop {
+        cost += cpu.step_decoded(board).unwrap();
+        if cpu.timing == Timing::default() {
+            return cost;
+        }
+    }
+}
+
+#[test]
+fn a_block_also_pays_for_a_jump_behind_a_call_a_return_or_a_mode_change() {
+    // Each is followed by BRA; NOP, or by NOPs. Only a mode change goes there.
+    for (ends, goes_on) in [
+        (&[0x410b, 9][..], false), // JSR @R1
+        (&[0x412b, 9][..], false), // JMP @R1
+        (&[0x0103, 9][..], false), // BSRF R1
+        (&[0x000b, 9][..], false), // RTS
+        (&[0x002b, 9][..], false), // RTE
+        (&[0x420e][..], true),     // LDC R2,SR
+        (&[0x436a][..], true),     // LDS R3,FPSCR
+    ] {
+        for threaded in [false, true] {
+            let cost = |jump: u16| {
+                let words = [ends, &[jump, 9, 9, 9]].concat();
+                let (mut cpu, mut board) = program_at(CODE, &words);
+                cpu.r[1] = if ends[0] == 0x0103 {
+                    0x100
+                } else {
+                    CODE + 0x104
+                };
+                (cpu.r[2], cpu.r[3]) = (cpu.sr, cpu.fpscr);
+                (cpu.pr, cpu.spc, cpu.ssr) = (cpu.r[1], cpu.r[1], cpu.sr);
+                let cost = first_block(threaded, &mut cpu, &mut board);
+                (cost, cpu.pc)
+            };
+            let ((plain, _), (folded, pc)) = (cost(9), cost(0xa001));
+            assert!(folded > plain, "{ends:x?}, threaded: {threaded}");
+            let target = CODE + 2 * ends.len() as u32 + 6;
+            assert_eq!(pc == target, goes_on, "{ends:x?}, threaded: {threaded}");
+        }
+    }
+}
+
+#[test]
+fn blocks_no_longer_include_jumps_once_their_page_is_written() {
+    // BRA to +4, which holds BRA to +10.
+    let words = [0xa000, 9, 0xa001, 9, 9, 9];
+    for threaded in [false, true] {
+        let (mut cpu, mut board) = program_at(CODE, &words);
+        let mut run = |board: &mut Board| {
+            let cost = first_block(threaded, &mut cpu, board);
+            (cost, cpu.pc - CODE)
+        };
+        let (folded, end) = run(&mut board);
+        assert_eq!(end, 10);
+        // Another page, then the same one with what is there already.
+        board.write32(CODE + 0x4000, 1).unwrap();
+        assert_eq!(run(&mut board), (folded, 10));
+        board.write16(CODE + 0x3ffe, 0).unwrap();
+        let (plain, end) = run(&mut board);
+        assert!(plain < folded && end == 4, "threaded: {threaded}");
+    }
+}
+
+#[test]
+fn a_page_written_before_it_runs_can_still_include_jumps() {
+    let (mut cpu, mut board) = program_at(CODE, &[0xa000, 9, 0xa001, 9]);
+    board.write32(CODE + 0x100, 1).unwrap();
+    first_block(false, &mut cpu, &mut board);
+    assert_eq!(cpu.pc, CODE + 10);
 }
 
 #[test]
@@ -1339,13 +1428,14 @@ fn a_loop_that_turns_to_another_timer_is_left_to_stepping() {
 }
 
 #[test]
-fn a_loop_that_rewrites_a_word_it_looks_ahead_at_is_left_to_stepping() {
+fn a_loop_that_writes_to_its_page_no_longer_looks_ahead() {
     // CLRT; MOV.W R3,@R1; BT 12; MOV.W R4,@R1; BRA 0; NOP; 12: BRA 0; NOP
     let words = [8, 0x2131, 0x8902, 0x2141, 0xaffa, 9, 0xaff8, 9];
     let (mut cpu, mut board) = program_at(CODE, &words);
-    // The branch is never taken, but what it leads to decides its cost.
+    // The branch is never taken, but what it leads to would decide its cost.
     (cpu.r[1], cpu.r[3], cpu.r[4]) = (CODE + 12, 9, 0xaff8);
-    assert!(lap_of(&mut cpu, &mut board, 10).is_none());
+    assert!(lap_of(&mut cpu, &mut board, 10).is_some());
+    assert!(check_lap(&cpu, &board, Deadlines::NEVER).is_some());
 }
 
 #[test]

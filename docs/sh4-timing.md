@@ -43,15 +43,19 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
   Execution is still interpreted: the scheduler can interrupt within a
   block, and the dynamic compiler's IR-size cutoff isn't modeled.
 - On direct RAM outside the boot region, the decoder follows up to five
-  same-page BRA/NOP exits, including zero-word slots. The taken chain sets
-  the extra issue cost if present, otherwise the fallthrough chain does.
-  This matters even when the condition selects the other path. A source
-  probe on the Mac pilot measured 8 cycles for a five-word copy loop
-  including its folded exit, versus 7 without it. That single-cycle
-  difference accumulated across iterations before the sound driver polled
-  the playback cursor. We inspect instructions without MMIO side effects
-  or TLB walks; we don't track host page write protection or fold across
-  pages spanned by a block.
+  same-page BRA/NOP exits, including zero-word slots. Behind a conditional
+  branch the taken chain sets the extra issue cost if present, otherwise the
+  fallthrough chain does, whichever path execution takes. Behind a call, a
+  return or a trap it charges the chain that the block would fall through to,
+  without going there. Blocks that end with a status load or at the cycle
+  limit do go there. A source probe on the Mac pilot measured 8 cycles for a
+  five-word copy loop including its folded exit, versus 7 without it. We
+  inspect instructions without MMIO side effects or TLB walks, and don't fold
+  across pages spanned by a block.
+- Flycast only folds while the host page that holds the code is write-protected.
+  The first write to it after a block has started there ends that for good,
+  whatever it writes. Pages are 16 KiB on the Mac that made the recordings, so
+  they are here, on any host. Checkpoints keep which pages were written to.
 - The interpreter charges on successful return from an instruction handler,
   so a nested delay slot is charged **before** its branch. Faults, exception
   pipeline drain, cache and external access costs are separate. A missing

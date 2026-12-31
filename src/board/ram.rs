@@ -4,7 +4,7 @@
 //! caches hold nothing, so an access reaches RAM whatever CCR says and OCBI,
 //! OCBP and OCBWB write nothing back. On-chip RAM and store queues remain.
 use super::{Board, Bus, Fault};
-use crate::sh4::FOLLOWS;
+use crate::sh4::{CODE_PAGE, FOLLOWS};
 use std::collections::HashSet;
 
 pub(super) const RAM_SIZE: usize = 16 << 20;
@@ -20,13 +20,26 @@ pub(super) const CACHE_LINES: usize = 512 + 256;
 pub(super) const AREA: u32 = 0x5c00_0000;
 pub(super) const RAM_AREA: u32 = 0x0c00_0000;
 
-/// Decoded code and the shortcut to RAM, both derived from the machine.
+/// Flycast write-protects the host pages that its blocks come from, of 16 KiB
+/// on the machine that made our recordings. The first write to one ends that
+/// for good, and with it what `peek_code` allows (blockmanager.cpp).
+const PAGE: usize = CODE_PAGE as usize;
+/// A block has started in the page.
+const RUN: u8 = 1;
+/// The page was written to after that.
+const WRITTEN: u8 = 2;
+
+/// Decoded code and the shortcut to RAM, both derived from the machine, and
+/// which pages of code were written to.
 pub(super) struct CodeMap {
     epoch: u32,
     // `RAM_AREA` while P0, P1 and P2 map directly to memory, otherwise a value
     // that no masked address equals.
     direct: u32,
-    // One bit per aligned longword that decoded code depends on.
+    // `RUN` and `WRITTEN`.
+    pages: Box<[u8; RAM_SIZE / PAGE]>,
+    // One bit per aligned longword that decoded code depends on, and all of
+    // those in pages whose first write is still to come.
     words: Box<[u8; RAM_SIZE / 32]>,
     // Longwords that changed after code came to depend on them. They are
     // likely to change again, so code that could copy one reads it instead.
@@ -54,6 +67,28 @@ impl CodeMap {
     pub(super) fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.words.fill(0);
+        for page in 0..self.pages.len() {
+            if self.pages[page] == RUN {
+                self.watch(page);
+            }
+        }
+    }
+
+    /// Have the next write to any of a page noticed.
+    fn watch(&mut self, page: usize) {
+        self.words.as_chunks_mut::<{ PAGE / 32 }>().0[page].fill(u8::MAX);
+    }
+
+    /// Note a write to a page. Returns whether that is the first since a block
+    /// started there, so that decoded code no longer costs the same.
+    #[inline(always)]
+    fn open_page(&mut self, at: usize) -> bool {
+        let page = &mut self.pages[(at & MASK) / PAGE];
+        let first = *page == RUN;
+        if first {
+            *page |= WRITTEN;
+        }
+        first
     }
 
     /// Stop keeping track for anyone. Whoever compiles or decodes starts over.
@@ -93,7 +128,13 @@ impl CodeMap {
 
     /// Forget decoded code if a device writes over any of it.
     pub(super) fn device_wrote(&mut self, start: u32, len: u32) {
-        if self.covers(start, len) {
+        let known = self.covers(start, len);
+        if start & AREA == RAM_AREA {
+            for at in (start & !(CODE_PAGE - 1)..start + len).step_by(PAGE) {
+                self.open_page(at as usize);
+            }
+        }
+        if known {
             self.invalidate();
         }
         if start & AREA != RAM_AREA {
@@ -126,6 +167,7 @@ impl Default for CodeMap {
         Self {
             epoch: 1,
             direct: Self::INDIRECT,
+            pages: Box::new([0; RAM_SIZE / PAGE]),
             words: vec![0; RAM_SIZE / 32].try_into().unwrap(),
             changing: HashSet::new(),
             compiled: None,
@@ -137,7 +179,30 @@ impl Default for CodeMap {
 // State restore loads into a clone, which has no decoded code.
 impl Clone for CodeMap {
     fn clone(&self) -> Self {
-        Self::default()
+        let mut map = Self {
+            pages: self.pages.clone(),
+            ..Self::default()
+        };
+        map.invalidate();
+        map
+    }
+}
+
+// Only the pages are part of the machine: they decide what blocks cost.
+impl crate::snapshot::Field for CodeMap {
+    fn size(&self) -> usize {
+        self.pages.size()
+    }
+    fn save(&self, w: &mut retroflux_state::Writer<'_>) -> retroflux_state::Result<()> {
+        self.pages.save(w)
+    }
+    fn load(&mut self, r: &mut retroflux_state::Reader<'_>) -> retroflux_state::Result<()> {
+        self.pages.load(r)?;
+        if self.pages.iter().any(|&page| page > RUN | WRITTEN) {
+            return Err(crate::snapshot::invalid("code pages"));
+        }
+        self.invalidate();
+        Ok(())
     }
 }
 
@@ -156,6 +221,35 @@ impl Board {
     pub(crate) fn mark_code_word(&mut self, addr: u32) {
         let offset = addr as usize & MASK;
         self.code.words[offset >> 5] |= 1 << (offset >> 2 & 7);
+    }
+
+    /// A block starts at an address, or goes on there in another page.
+    pub(crate) fn note_block(&mut self, pc: u32) {
+        let Some(phys) = self.code_ram_phys(pc) else {
+            return;
+        };
+        let page = (phys as usize & MASK) / PAGE;
+        // Boot RAM is not write-protected.
+        if phys >> 16 != 0x0c00 && self.code.pages[page] == 0 {
+            self.code.pages[page] = RUN;
+            self.code.watch(page);
+        }
+    }
+
+    /// Whether a page of code was written to since a block started there.
+    pub(super) fn is_rewritten(&self, phys: u32) -> bool {
+        self.code.pages[(phys as usize & MASK) / PAGE] & WRITTEN != 0
+    }
+
+    /// Whether what a write does to the page does not matter any more, and for
+    /// code whether starting a block there does not.
+    pub(super) fn is_page_settled(&self, at: usize, access: super::Access) -> bool {
+        let page = self.code.pages[(at & MASK) / PAGE];
+        match access {
+            super::Access::Fetch => page != 0 || at >> 16 == 0,
+            super::Access::Write => page != RUN,
+            _ => true,
+        }
     }
 
     #[inline(always)]
@@ -238,11 +332,17 @@ impl Board {
     #[inline]
     pub(super) fn store_ram(&mut self, addr: u32, size: usize, value: u32) {
         let at = addr as usize & MASK;
-        if super::get(&self.ram[..], at, size) != value & low_bits(size) {
-            if self.code.contains(at) {
+        let differs = super::get(&self.ram[..], at, size) != value & low_bits(size);
+        if self.code.contains(at) {
+            let first = self.code.open_page(at);
+            if differs {
                 self.code.note_change(at);
+            }
+            if differs || first {
                 self.code.invalidate();
             }
+        }
+        if differs {
             self.code.changed(at);
         }
         super::put(&mut self.ram[..], at, size, value);
