@@ -196,6 +196,50 @@ fn ranges_follow_a_whole_division() {
 }
 
 #[test]
+fn short_moves_need_only_the_registers_they_use() {
+    // MOV.B and MOV.W: @Rm,Rn and @Rm+,Rn; @(R0,Rm),Rn; Rm,@Rn and Rm,@-Rn;
+    // Rm,@(R0,Rn), with R2 for Rn and R1 for Rm; @(1,R1),R0; R0,@(1,R1).
+    let cases: [(&[u16], &[usize]); 6] = [
+        (&[0x6210, 0x6211, 0x6214, 0x6215], &[1]),
+        (&[0x021c, 0x021d], &[0, 1]),
+        (&[0x2210, 0x2211, 0x2214, 0x2215], &[1, 2]),
+        (&[0x0214, 0x0215], &[0, 1, 2]),
+        (&[0x8411, 0x8511], &[1]),
+        (&[0x8011, 0x8111], &[0, 1]),
+    ];
+    for (ops, used) in cases {
+        for (&op, varies) in ops.iter().flat_map(|op| (0..PLACES).map(move |i| (op, i))) {
+            let mut varied = Varied {
+                at: [None; PLACES],
+                memory: Vec::new(),
+            };
+            varied.at[varies] = Some(Range::new(0, 1, false));
+            let step = Step {
+                code: &[op],
+                loads: &[],
+                stores: &[],
+                before: Values([0; PLACES]),
+            };
+            let goes = varied.step(op, &step, Range::one(0)).is_some();
+            assert_eq!(goes, !used.contains(&varies), "{op:04x} {varies}");
+            // Only what it loads is replaced.
+            let loaded = match op >> 12 {
+                6 | 0 if op & 15 != 4 && op & 15 != 5 || op >> 12 == 6 => Some(2),
+                8 if op & 0x400 != 0 => Some(0),
+                _ => None,
+            };
+            if goes {
+                assert_eq!(
+                    varied.at[varies].is_none(),
+                    loaded == Some(varies),
+                    "{op:04x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn leftovers_only_matter_until_they_are_replaced() {
     let mut board = Board::default();
     let mut ranges = [Range::one(0); PLACES];

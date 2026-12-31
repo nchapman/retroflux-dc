@@ -398,7 +398,12 @@ impl Varied {
 
     /// Loads and stores of what does not depend on the count.
     fn plain_memory(&mut self, step: &Step<'_>) -> Option<()> {
-        if step.loads.iter().any(|&p| p == TIMER || self.holds(p)) {
+        // Also a part of a longword.
+        let varies = |&p: &u32| {
+            let mut held = self.memory.iter();
+            p == TIMER || held.any(|&(at, _)| p.wrapping_sub(at) < 4)
+        };
+        if step.loads.iter().any(varies) {
             return None;
         }
         self.memory.retain(|(at, _)| !step.stores.contains(at));
@@ -514,8 +519,37 @@ impl Varied {
                     self.put(MACH, high);
                     self.put(MACL, low);
                 }
+                0x2000 | 0x2001 | 0x2004 | 0x2005 | 0x6000 | 0x6001 | 0x6004 | 0x6005 => {
+                    return self.step_short(op, step);
+                }
+                0x0004 | 0x0005 | 0x000c | 0x000d => return self.step_short(op, step),
+                _ if matches!(op >> 8, 0x80 | 0x81 | 0x84 | 0x85) => {
+                    return self.step_short(op, step);
+                }
                 _ => return self.step_one(op, a, step),
             },
+        }
+        Some(())
+    }
+
+    /// MOV.B and MOV.W, which must not move anything that depends on the count.
+    fn step_short(&mut self, op: u16, step: &Step<'_>) -> Option<()> {
+        let (n, m) = (usize::from(op >> 8 & 15), usize::from(op >> 4 & 15));
+        let (used, loaded): (&[usize], _) = match (op >> 12, op & 15) {
+            // R0,@(disp,Rm) and @(disp,Rm),R0
+            (8, _) if n < 4 => (&[m, 0], None),
+            (8, _) => (&[m], Some(0)),
+            // Rm,@Rn, with predecrement, and at R0
+            (2, _) => (&[n, m], None),
+            (0, 4 | 5) => (&[n, m, 0], None),
+            // @Rm,Rn, with postincrement, and at R0
+            (6, _) => (&[m], Some(n)),
+            _ => (&[m, 0], Some(n)),
+        };
+        self.fixed(used)?;
+        self.plain_memory(step)?;
+        if let Some(loaded) = loaded {
+            self.at[loaded] = None;
         }
         Some(())
     }
@@ -567,6 +601,11 @@ impl Varied {
             0x4022 | 0x4026 => {
                 self.fixed(&[n])?;
                 self.plain_memory(step)?;
+            }
+            // LDC Rm,SR, which replaces T, Q and M
+            0x400e => {
+                self.fixed(&[n])?;
+                [self.at[T], self.at[QM]] = [None; 2];
             }
             // Any other uses none but these.
             _ => {

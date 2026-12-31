@@ -6,8 +6,9 @@ use super::{Access, Board, Bus, Fault, get, onchip::is_count};
 use crate::sh4::{Counter, Cpu, Lap, Place, Still, reios::Answer};
 use std::cell::Cell;
 
-// Only main and on-chip RAM, without a TLB walk. Nothing but the CPU touches
-// them between deadlines, and loads and stores there do nothing else.
+// Only main and on-chip RAM, without a TLB walk, or for code in the page found
+// last. Nothing but the CPU touches them between deadlines, and loads and
+// stores there do nothing else.
 impl Still for Board {
     fn look(&self, addr: u32, size: usize, access: Access) -> Result<(u32, u32), Fault> {
         if addr as usize & (size - 1) != 0 {
@@ -17,10 +18,17 @@ impl Still for Board {
             let offset = self.mmu.ocr_offset(addr);
             return Ok((0x7c00_0000 | offset as u32, get(&self.ocr, offset, size)));
         }
-        if addr & 0x1c00_0000 != 0x0c00_0000 || !self.direct_mapping(addr) {
+        let phys = if self.direct_mapping(addr) {
+            addr & 0x1fff_ffff
+        } else if access == Access::Fetch && self.mmu.is_last_page(addr) {
+            self.mmu.code_page(addr).ok_or(Fault::Unsupported)?
+        } else {
+            return Err(Fault::Unsupported);
+        };
+        if phys & 0x1c00_0000 != 0x0c00_0000 {
             return Err(Fault::Unsupported);
         }
-        let offset = addr as usize & 0xff_ffff;
+        let offset = phys as usize & 0xff_ffff;
         // Laps are not to change what code costs. Running this once does.
         if !self.is_page_settled(offset, access) {
             return Err(Fault::Unsupported);
@@ -130,7 +138,12 @@ impl Board {
         if cpu.sleeping {
             return None;
         }
-        Lap::find(cpu, &Watched::new(self, None), since)
+        Lap::find(cpu, &Watched::new(self, None), since).filter(|lap| self.lets_go_on(lap))
+    }
+
+    /// Whether no interrupt can come up inside of a lap.
+    pub(crate) fn lets_go_on(&self, lap: &Lap) -> bool {
+        !lap.loads_status() || self.interrupt().is_none()
     }
 
     /// The loop the CPU is in, if it is one to pass over. The sound hardware
@@ -149,7 +162,7 @@ impl Board {
             let lap = Lap::find(cpu, &board, since);
             let (asks, lags) = (board.asks.get() && line.is_none(), board.lags.get());
             if lap.is_some() || !(asks || lags) {
-                return lap;
+                return lap.filter(|lap| self.lets_go_on(lap));
             }
             if asks {
                 line = Some(self.sound.irq());
@@ -234,7 +247,10 @@ impl Board {
             .iter()
             .chain(stored)
             .all(|&(addr, size, value)| {
-                let now = self.look(addr, size, Access::Read);
+                // Code can be where the loop could not load from.
+                let now = self
+                    .look(addr, size, Access::Read)
+                    .or_else(|_| self.look(addr, size, Access::Fetch));
                 now.is_ok_and(|(_, now)| now == value)
             })
     }

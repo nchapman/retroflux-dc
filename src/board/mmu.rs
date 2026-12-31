@@ -161,13 +161,16 @@ impl Pages {
         }
     }
 
-    // Neither looks at whether the page is valid, nor at who may use it.
-    fn find(&self, addr: u32, asid: u8) -> Option<Entry> {
-        let is_last = |last: &Entry| {
+    fn find_last(&self, addr: u32, asid: u8) -> Option<Entry> {
+        self.last.filter(|last| {
             (last.tag ^ addr) & !last.offset_mask() == 0
                 && (last.data & 2 != 0 || last.tag as u8 == asid)
-        };
-        if let Some(last) = self.last.filter(is_last) {
+        })
+    }
+
+    // Neither looks at whether the page is valid, nor at who may use it.
+    fn find(&self, addr: u32, asid: u8) -> Option<Entry> {
+        if let Some(last) = self.find_last(addr, asid) {
             return Some(last);
         }
         [0x10, 0x80, 0x90].into_iter().find_map(|size| {
@@ -452,6 +455,16 @@ impl Mmu {
         let age = (age & !PAIRS[index]) | NEWEST[index];
         self.registers[MMUCR] = (self.registers[MMUCR] & 0x03ff_ffff) | (age << 26);
         Ok(self.instruction[index])
+    }
+
+    /// Whether code is in the page that was found last, so that looking for it
+    /// succeeds and changes nothing.
+    pub(super) fn is_last_page(&self, addr: u32) -> bool {
+        let asid = self.registers[PTEH] as u8;
+        addr < 0x7c00_0000
+            && self.translating()
+            && self.mapped()
+            && self.pages.find_last(addr, asid).is_some()
     }
 
     /// Translate the address of code without a trace. `None` if that faults,

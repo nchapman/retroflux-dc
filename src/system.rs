@@ -644,14 +644,16 @@ impl Dreamcast {
             };
             self.ticks = start + lap.elapsed(place);
             // Nothing sees what the loop has done before a device looks at
-            // memory or the CPU takes an interrupt. Its status register is
-            // the same throughout, save for the results of comparisons.
+            // memory or the CPU takes an interrupt. Unless `lets_go_on` looks
+            // after that, its status register is the same throughout, save for
+            // the results of comparisons.
             let stored = used.then(|| self.board.arrive(&mut self.cpu, lap, place));
             let ended = self
                 .catch_up(quiet)
                 .and_then(|()| self.reach_deadline(stop_at_field));
             let goes_on = ended == Ok(false)
                 && self.cpu.accepted(&self.board).is_none()
+                && self.board.lets_go_on(lap)
                 && self.board.undisturbed(lap, self.next_slice - updated)
                 && stored
                     .as_deref()

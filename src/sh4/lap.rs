@@ -18,7 +18,7 @@
 //! The ordinary interpreter supplies the results and costs, so this checks
 //! only the algebra (Flycast 6c97987, core/hw/sh4/interpr/sh4_opcodes.cpp,
 //! flyinghead and contributors, GPL v2).
-use super::{Bus, Cpu, Fault, reios::Answer};
+use super::{Bus, Cpu, Fault, PRIVILEGED_BANK, reios::Answer};
 use crate::board::Access;
 use range::{Values, Varied};
 use std::cell::RefCell;
@@ -84,6 +84,19 @@ struct Store {
     at: usize,
 }
 
+impl Store {
+    fn overlaps(&self, place: u32, size: usize) -> bool {
+        place < self.place + self.size as u32 && self.place < place + size as u32
+    }
+
+    /// The value of some bytes, if all of them are in here.
+    fn part(&self, place: u32, size: usize) -> Option<u32> {
+        let at = place.checked_sub(self.place)? as usize;
+        let mask = u32::MAX >> (32 - 8 * size);
+        (at + size <= self.size).then(|| self.value >> (8 * at) & mask)
+    }
+}
+
 struct Trial<'a, M> {
     memory: &'a M,
     /// Every store so far, over all laps.
@@ -107,6 +120,10 @@ struct Trial<'a, M> {
     /// What a timer reads, if not what it does now.
     count: Option<u32>,
     at: usize,
+    /// It loaded a part of what it had stored.
+    partly: bool,
+    /// The status register was loaded.
+    status: bool,
     changed: bool,
 }
 
@@ -125,15 +142,15 @@ impl<'a, M: Still> Trial<'a, M> {
             timers: Vec::new(),
             count: None,
             at: 0,
+            partly: false,
+            status: false,
             changed: false,
         }
     }
 
     fn read(&self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
         let (place, value) = self.memory.look(addr, size, access)?;
-        let overlaps =
-            |s: &&Store| place < s.place + s.size as u32 && s.place < place + size as u32;
-        if let Some(store) = self.stores.iter().rev().find(overlaps) {
+        if let Some(store) = self.stores.iter().rev().find(|s| s.overlaps(place, size)) {
             if store.place != place || store.size != size {
                 return Err(Fault::Unsupported);
             }
@@ -141,6 +158,13 @@ impl<'a, M: Still> Trial<'a, M> {
         }
         self.reads.borrow_mut().push((addr, size, value));
         Ok(value)
+    }
+
+    /// What is somewhere inside of the last store there. Stores themselves
+    /// never overlap others in part.
+    fn stored_part(&self, place: u32, size: usize) -> Option<u32> {
+        let store = self.stores.iter().rev().find(|s| s.overlaps(place, size))?;
+        store.part(place, size).filter(|_| size < store.size)
     }
 
     fn load(&mut self, addr: u32, size: usize) -> Result<u32, Fault> {
@@ -163,10 +187,15 @@ impl<'a, M: Still> Trial<'a, M> {
             self.places.push(DEVICE);
             return Ok(value);
         }
-        let value = self.read(addr, size, Access::Read)?;
+        let (place, _) = self.memory.look(addr, size, Access::Read)?;
+        let value = if let Some(value) = self.stored_part(place, size) {
+            self.partly = true;
+            value
+        } else {
+            self.read(addr, size, Access::Read)?
+        };
         self.loads.push(value);
-        self.places
-            .push(self.memory.look(addr, size, Access::Read)?.0);
+        self.places.push(place);
         Ok(value)
     }
 
@@ -238,8 +267,11 @@ impl<M: Still> Bus for Trial<'_, M> {
         cpu.pc = cpu.pr;
         Ok(())
     }
-    fn status(&mut self, _: u32) {
-        self.changed = true;
+    // Which interrupts to take may change, as long as there are none. The mode
+    // and the bank may not.
+    fn status(&mut self, value: u32) {
+        self.changed |= value & PRIVILEGED_BANK != 1 << 30;
+        self.status = true;
     }
     fn event(&mut self, _: u32, _: u32) {
         self.changed = true;
@@ -424,6 +456,8 @@ pub(crate) struct Lap {
     reads: Vec<(u32, usize, u32)>,
     devices: Vec<(u32, usize, u32)>,
     calls: Vec<(Cpu, Answer)>,
+    /// It loads the status register, and so may block interrupts for a while.
+    loads_status: bool,
     kind: Kind,
 }
 
@@ -497,20 +531,19 @@ fn gains(from: &[u32; 16], to: &[u32; 16]) -> [u32; 16] {
 }
 
 /// What the loop reads but never stores. `None` if it also stores to its own
-/// code, even what is there.
+/// code, even what is there, or reads a part of what it stores. `end` allows
+/// that where each lap leaves it as it was, whatever the count.
 fn only_read(
     memory: &impl Still,
     stores: &[Store],
     mut reads: Vec<(u32, usize, u32)>,
     words: &[u32],
+    end: Option<&Varied>,
 ) -> Option<Vec<(u32, usize, u32)>> {
-    let overlap = |s: &Store, place: u32, size: usize| {
-        place < s.place + s.size as u32 && s.place < place + size as u32
-    };
     if !stores.is_empty() {
         for &addr in words {
             let (place, _) = memory.look(addr, 2, Access::Fetch).ok()?;
-            if stores.iter().any(|s| overlap(s, place, 2)) {
+            if stores.iter().any(|s| s.overlaps(place, 2)) {
                 return None;
             }
         }
@@ -518,18 +551,21 @@ fn only_read(
     reads.sort_unstable();
     reads.dedup();
     let mut stored = false;
-    reads.retain(|&(addr, size, _)| {
+    reads.retain(|&(addr, size, value)| {
         let place = memory
             .look(addr, size, Access::Read)
             .map(|(place, _)| place);
         let Some(store) = stores
             .iter()
-            .find(|s| place.is_ok_and(|p| overlap(s, p, size)))
+            .rfind(|s| place.is_ok_and(|p| s.overlaps(p, size)))
         else {
             return true;
         };
         // Read in part, or with something else.
-        stored |= place != Ok(store.place) || size != store.size;
+        let whole = place == Ok(store.place) && size == store.size;
+        let stays = place.is_ok_and(|p| store.part(p, size) == Some(value))
+            && end.is_some_and(|end| !end.holds(store.place));
+        stored |= !whole && !stays;
         false
     });
     (!stored).then_some(reads)
@@ -580,6 +616,10 @@ impl Lap {
             return None;
         }
         let second = trace(next, &mut bus, true)?;
+        // A part can stay the same for two laps and still change later.
+        if bus.partly {
+            return None;
+        }
         if second.code != first.code || second.ends != first.ends || bus.stores.len() != 2 * half {
             return None;
         }
@@ -609,7 +649,7 @@ impl Lap {
         if !go_on(memory, &stores) {
             return None;
         }
-        let reads = only_read(memory, &stores, bus.reads.into_inner(), &words)?;
+        let reads = only_read(memory, &stores, bus.reads.into_inner(), &words, None)?;
         let mut devices = bus.devices;
         devices.sort_unstable();
         devices.dedup();
@@ -648,6 +688,7 @@ impl Lap {
             reads,
             devices,
             calls: bus.calls,
+            loads_status: bus.status,
             kind: Kind::Count(Count {
                 steps,
                 gain,
@@ -714,7 +755,7 @@ impl Lap {
 
         let rest = lap.steps[lap.exits[0]].0;
         let words = bus.words.into_inner();
-        let reads = only_read(memory, &stores, bus.reads.into_inner(), &words)?;
+        let reads = only_read(memory, &stores, bus.reads.into_inner(), &words, Some(&end))?;
         let values = |s: &Store| (s.addr, s.size, s.value);
         Some(Self {
             lead: before,
@@ -724,6 +765,7 @@ impl Lap {
             reads,
             devices: Vec::new(),
             calls: bus.calls,
+            loads_status: bus.status,
             kind: Kind::Wait(Box::new(Wait {
                 addr,
                 timer,
@@ -855,6 +897,12 @@ impl Lap {
     /// Everything the loop reads that it does not store.
     pub(crate) fn reads(&self) -> &[(u32, usize, u32)] {
         &self.reads
+    }
+
+    /// Whether it only goes on like this while no interrupt is pending, even
+    /// one that the CPU does not take where it is.
+    pub(crate) fn loads_status(&self) -> bool {
+        self.loads_status
     }
 
     /// What it reads from devices other than a timer.

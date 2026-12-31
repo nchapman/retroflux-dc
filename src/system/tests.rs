@@ -23,6 +23,8 @@ enum Loop {
     Critical,
     /// Log only when the polled value changes, with the time from TCNT0.
     Wait,
+    /// The same, with interrupts blocked for a part of each lap.
+    Guarded,
     /// Wait until the polled timer has counted for a while, then log it.
     Timeout,
     /// The same with calls, to get the time by a shift and a product.
@@ -146,6 +148,15 @@ fn program(setup: &[(u32, u32, usize)], polled: u32, shape: Loop) -> Vec<u8> {
             code.extend([0xec00, 0x6d92, 0x3dc0, 0x89fc]);
             code.extend([0x6cd3, 0x2ad2, 0x7a04, 0x61e3, 0x71fc]);
             code.extend([0x6112, 0x2a12, 0xaff4, 0x7a04]);
+        }
+        // MOV #0,R12; wait: LDC R6,SR; NOP, 40 times; MOV.L @R9,R13;
+        // LDC R7,SR; CMP/EQ R12,R13; BT wait; then as `Wait`
+        Loop::Guarded => {
+            code.extend([0xec00, 0x460e]);
+            code.extend([9; 40]);
+            code.extend([0x6d92, 0x470e, 0x3dc0, 0x8900 | (-46i8 as u8 as u16)]);
+            code.extend([0x6cd3, 0x2ad2, 0x7a04, 0x61e3, 0x71fc, 0x6112, 0x2a12]);
+            code.extend([0xa000 | (-54i16 as u16 & 0xfff), 0x7a04]);
         }
         // MOV.L @R9,R1; wait: MOV.L @R9,R2; MOV R1,R3; SUB R2,R3; MOV #100,R4;
         // SHLL2 R4; CMP/HI R4,R3; BF wait; MOV.L R3,@R10; ADD #4,R10; ADD R3,R12;
@@ -287,6 +298,15 @@ const PROGRAM: u32 = ENTRY;
 #[test]
 fn running_ahead_keeps_timer_interrupts_on_their_instruction() {
     compare("timer", &TIMER, PROGRAM, true);
+}
+
+#[test]
+fn a_wait_that_blocks_interrupts_for_a_while_takes_them_where_it_did() {
+    PASSED.set(0);
+    HELD.set(0);
+    let polled = 0x8c00_0000 | HANDLED as u32;
+    compare_shapes("guarded", &TIMER, polled, true, &[Loop::Guarded]);
+    assert!(cfg!(feature = "profile") || HELD.get() > 100);
 }
 
 #[test]

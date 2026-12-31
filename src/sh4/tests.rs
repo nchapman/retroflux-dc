@@ -1542,6 +1542,84 @@ fn code_of_a_guest_that_maps_pages_runs_in_blocks() {
 }
 
 #[test]
+fn a_wait_through_a_mapped_page_with_interrupts_blocked_is_passed_over() {
+    // LDC R8,SR; MOV.L @R7,R3; MUL.L R3,R3; LDC R9,SR; MOV.L literal,R0;
+    // JSR @R0; NOP; SUB R3,R2; CMP/HI R10,R2; BF back
+    let words = [
+        0x480e, 0x6372, 0x0337, 0x490e, 0xd002, 0x400b, 9, 0x3238, 0x32a6, 0x8bf5, 0x0100, 0x0040,
+    ];
+    let start = |words: &[u16]| {
+        let (mut cpu, mut board) = windows_ce_guest(CODE, words);
+        // MOV #-1,R2; RTS; NOP
+        for (at, word) in (CODE + 0x100..).step_by(2).zip([0xe2ffu16, 0x000b, 9]) {
+            board.write16(at, word).unwrap();
+        }
+        board.write8(TMU + 4, 1).unwrap();
+        board.write32(TMU + 12, 0x7000_0000).unwrap();
+        cpu.r[7..11].copy_from_slice(&[TMU + 12, 0x5000_0000, 0x4000_0000, 0xf000_0000]);
+        for at in [CODE, CODE + 0x100] {
+            board.note_block(at);
+        }
+        for _ in 0..40 {
+            cpu.step_decoded(&mut board).unwrap();
+        }
+        (cpu, board)
+    };
+    let (mut cpu, mut board) = start(&words);
+    for _ in 0..20 {
+        cpu.step_decoded(&mut board).unwrap();
+        assert!(check_lap(&cpu, &board, 313).is_some_and(|laps| laps > 100));
+    }
+    // Finding the page would leave a trace if it were not the last one.
+    map_page_to(&mut board, 0x0050_0000, CODE & 0x1fff_ffff);
+    assert!(board.lap(&cpu, 0).is_none());
+}
+
+#[test]
+fn a_wait_can_read_a_part_of_what_it_stores() {
+    // What a lap that reads the timer at R7 into R3 does besides, and whether
+    // that is the same for all counts.
+    let cases: [(&[u16], bool); 5] = [
+        // MOV.B @R5,R0; MOV.W R6,@R5
+        (&[0x6050, 0x2561], true),
+        // MOV.B @(1,R5),R0; MOV.W R6,@R5
+        (&[0x8451, 0x2561], true),
+        // MOV.W R6,@R5; MOV.B @(1,R5),R0
+        (&[0x2561, 0x8451], true),
+        // MOV.L R3,@R5; MOV.B @(1,R5),R0
+        (&[0x2532, 0x8451], false),
+        // MOV.B @(1,R5),R0; MOV.L R3,@R5
+        (&[0x8451, 0x2532], false),
+    ];
+    for (body, same) in cases {
+        // MOV.L @R7,R3; the body; CMP/HI R3,R2; BF
+        let mut words = vec![0x6372];
+        words.extend(body);
+        words.extend([0x3236, 0x8bfa]);
+        let mut board = board_with_timer(Some(0));
+        for (at, word) in (CODE..).step_by(2).zip(words) {
+            board.write16(at, word).unwrap();
+        }
+        board.write32(TMU + 12, 0x7000_0000).unwrap();
+        let mut cpu = Cpu::from(crate::sh4::Registers {
+            pc: CODE,
+            ..crate::sh4::Registers::default()
+        });
+        cpu.set_sr(0x4000_0000);
+        (cpu.r[2], cpu.r[5], cpu.r[7]) = (0x28, SCRATCH, TMU + 12);
+        board.note_block(CODE);
+        for _ in 0..12 {
+            cpu.step_decoded(&mut board).unwrap();
+            let laps = check_lap(&cpu, &board, 313).unwrap_or(0);
+            assert_eq!(laps > 100, same, "{body:04x?}: {laps}");
+        }
+        // Another value there is not what the lap leaves.
+        board.write8(SCRATCH + 1, 0x55).unwrap();
+        check_lap(&cpu, &board, 313);
+    }
+}
+
+#[test]
 fn blocks_of_a_guest_that_maps_pages_end_with_the_page() {
     // Two loads on either side of the end of a page, with a branch before it,
     // or whose slot is behind it.
