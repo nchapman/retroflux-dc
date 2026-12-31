@@ -618,10 +618,13 @@ impl Parser {
             p.attr[0].uv = uv16(w[13 + i]);
         }
         let [a, b, c, mut d] = v;
-        let det = |u: Vertex, t: Vertex| (u.x - a.x) * (t.y - a.y) - (u.y - a.y) * (t.x - a.x);
-        let s = det(d, c) / det(b, c);
-        let t = det(b, d) / det(b, c);
-        let plane = |x: f32, y: f32, z: f32| x + s * (y - x) + t * (z - x);
+        // Flycast's order of operations, fused where its compiler fuses them.
+        let [ab, ac, ad] = [b, c, d].map(|to| [to.x - a.x, to.y - a.y]);
+        let cross = |u: [f32; 2]| u[0].mul_add(ab[1], -(u[1] * ab[0]));
+        let t = cross(ad) / cross(ac);
+        let axis = usize::from(ab[0] == 0.);
+        let s = (-t).mul_add(ac[axis], ad[axis]) / ab[axis];
+        let plane = |x: f32, y: f32, z: f32| t.mul_add(z - x, s.mul_add(y - x, x));
         d.z = plane(a.z, b.z, c.z);
         d.attr[0] = self.face[0];
         d.attr[0].uv =
@@ -877,6 +880,43 @@ mod tests {
             }
         }
         bytes
+    }
+
+    /// A turned sprite from 18 Wheeler. Rounding each product by itself puts the
+    /// corner a little off the texture coordinates that Flycast draws with.
+    #[test]
+    fn the_last_corner_of_a_sprite_is_as_precise_as_flycasts() {
+        let z = 0x5bb1_a2bc;
+        let mut ta = open();
+        for packet in [
+            [0xa000_0009, 0, 0, 0, u32::MAX, 0, 0, 0],
+            [
+                0xf000_0000,
+                0xc195_fa40,
+                0x42cb_6b08,
+                z,
+                0x43b1_0820,
+                0xc329_1ef8,
+                z,
+                0x4424_afd2,
+            ],
+            [
+                0x437a_4a7c,
+                z,
+                0x438e_f7e1,
+                0x4402_47be,
+                0,
+                0x3f80,
+                0x3f80_3f80,
+                0x3f80_3ee0,
+            ],
+        ] {
+            ta.feed(&packet.map(u32::to_le_bytes).concat());
+        }
+        ta.parse();
+        let corner = ta.contexts[&0].triangles[0].v[0];
+        assert_eq!(corner.z.to_bits(), z);
+        assert_eq!(corner.attr[0].uv, [f32::EPSILON / 2., 0.4375]);
     }
 
     #[test]

@@ -167,7 +167,8 @@ probe below checks bit replication instead, a distinct conversion.
 parameter boundaries and assembles triangles with alternating strip winding.
 Headers and vertices cover packed, float, intensity, 16/32-bit UV, two-volume,
 sprite and modifier formats. Sprite vertex four is reconstructed on the plane
-of the first three. LIST_INIT and LIST_CONT mark object pointer blocks (OPBs)
+of the first three, with the multiply-adds that Flycast's compiler fuses, since
+filtering shows the difference. LIST_INIT and LIST_CONT mark object pointer blocks (OPBs)
 with their context address on the narrow bus. STARTRENDER follows region
 pointers, not simply the most recent FIFO, for up to ten linked passes. The
 background comes from PARAM_BASE and the ISP tag, not the video border color.
