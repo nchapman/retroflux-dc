@@ -266,7 +266,7 @@ impl Clone for BlockCache {
 
 impl BlockCache {
     #[cfg(test)]
-    pub(super) fn boundary_rows(&self) -> usize {
+    pub(crate) fn boundary_rows(&self) -> usize {
         self.boundaries.len()
     }
 

@@ -752,6 +752,80 @@ fn generated_code_is_charged_about_as_much_as_interpreted_code() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Direct,
+    Translates,
+    User,
+}
+
+/// Code that translates addresses or has no privilege runs in decoded blocks,
+/// all other in generated ones. Each has to see what the other has overwritten.
+#[test]
+fn code_that_the_other_engine_overwrites_runs_as_it_is_now() {
+    const ROUTINE: u32 = ENTRY + 0x4000;
+    const PATCH: u32 = ENTRY + 0x100;
+    // JSR @R3; NOP; MOV.L R1,@R0; BRA back; NOP
+    let calls = [0x430bu16, 9, 0x2012, 0xaffb, 9];
+    // MOV.W R2,@R4; BRA back; NOP
+    let patches = [0x2421u16, 0xaffd, 9];
+    // RTS; ADD #1,R1
+    let routine = [0x000bu16, 0x7101];
+    let mut dc = counter();
+    if !dc.recompile(true) {
+        return;
+    }
+    for (at, words) in [
+        (ENTRY, &calls[..]),
+        (PATCH, &patches[..]),
+        (ROUTINE, &routine[..]),
+    ] {
+        for (at, &word) in (at..).step_by(2).zip(words) {
+            dc.board.write16(at, word).unwrap();
+        }
+    }
+    let run = |dc: &mut Dreamcast, pc: u32, mode: Mode, add: u32| {
+        let translates = matches!(mode, Mode::Translates);
+        dc.board.write32(0xff00_0010, translates.into()).unwrap();
+        let user = matches!(mode, Mode::User);
+        let sr = if user { 0 } else { 0x4000_0000 };
+        dc.cpu.set_sr(sr);
+        dc.board.status(sr);
+        // Without privilege there is only the lower half.
+        let place = |at: u32| if user { at & 0x1fff_ffff } else { at };
+        dc.cpu.pc = place(pc);
+        dc.cpu.set_general([
+            (0, place(LOG)),
+            (1, 0),
+            (2, 0x7100 | add),
+            (3, place(ROUTINE)),
+            (4, place(ROUTINE + 2)),
+            (15, place(STACK)),
+        ]);
+        dc.run_cycles(20_000).unwrap();
+        // Registers and the log are out of reach without privilege.
+        dc.board.status(0x4000_0000);
+        dc.board.read32(LOG).unwrap()
+    };
+    let mut amounts = [1, 7, 11, 13, 17, 19, 23, 29, 31].into_iter();
+    let mut add = amounts.next().unwrap();
+    for (mode, other) in [
+        (Mode::Direct, Mode::Translates),
+        (Mode::Translates, Mode::Direct),
+        (Mode::Direct, Mode::User),
+        (Mode::User, Mode::Direct),
+    ] {
+        let count = run(&mut dc, ENTRY, mode, add);
+        assert!(count > 0 && count.is_multiple_of(add), "{count} by {add}");
+        add = amounts.next().unwrap();
+        run(&mut dc, PATCH, other, add);
+        let count = run(&mut dc, ENTRY, mode, add);
+        assert!(count > 0 && count.is_multiple_of(add), "{count} by {add}");
+    }
+    // Both had their turn.
+    assert!(cfg!(feature = "profile") || dc.blocks.boundary_rows() > 0);
+}
+
 #[test]
 fn generated_code_goes_when_a_state_replaces_it() {
     let mut dc = counter();

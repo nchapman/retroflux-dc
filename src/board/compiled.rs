@@ -53,6 +53,11 @@ impl Board {
         )
     }
 
+    /// Decoded code may have been overwritten unnoticed.
+    pub(crate) fn forget_decoded(&mut self) {
+        self.code.invalidate();
+    }
+
     /// Memory is about to be used by something that knows no code from it.
     pub(crate) fn forget_code(&mut self) {
         self.code.forget();

@@ -288,7 +288,7 @@ impl From<Registers> for Cpu {
 }
 
 impl Cpu {
-    fn set_sr(&mut self, value: u32) {
+    pub(crate) fn set_sr(&mut self, value: u32) {
         let old = self.sr;
         self.sr = value & SR_MASK;
         self.update_bank(old);

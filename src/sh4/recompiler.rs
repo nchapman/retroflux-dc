@@ -382,6 +382,11 @@ impl Recompiler {
         self.compiler.clear(board.parts().2);
     }
 
+    /// Whether everything is checked, which only covers what runs here.
+    pub(crate) fn is_followed(&self) -> bool {
+        self.follower.is_some()
+    }
+
     /// Check everything from now on. Returns what that covered until now, in
     /// runs of generated code and in instructions.
     pub(crate) fn follow(&mut self) -> (u64, u64) {

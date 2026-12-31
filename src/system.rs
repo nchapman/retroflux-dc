@@ -131,6 +131,8 @@ pub struct Dreamcast {
         allow(dead_code, reason = "profile builds step via step_decoded")
     )]
     blocks: crate::sh4::BlockCache,
+    /// Whether `blocks` ran last although code is generated.
+    decodes: bool,
     engine: Engine,
     #[cfg(feature = "timing-controls")]
     sh4_cost: controls::Clock,
@@ -200,6 +202,7 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
+            decodes: false,
             engine: Engine::default(),
             #[cfg(feature = "timing-controls")]
             sh4_cost: controls::Clock::default(),
@@ -234,6 +237,7 @@ impl Dreamcast {
             ticks: 0,
             next_slice: SLICE,
             blocks: crate::sh4::BlockCache::default(),
+            decodes: false,
             engine: Engine::default(),
             #[cfg(feature = "timing-controls")]
             sh4_cost: controls::Clock::default(),
@@ -498,11 +502,34 @@ impl Dreamcast {
         Ok(elapsed)
     }
 
+    /// Have decoded blocks run what cannot be generated: code that translates
+    /// addresses or has no privilege. Neither notices all that the other
+    /// stores, so both start over when it is their turn.
+    fn choose_engine(&mut self) {
+        let Engine::Recompiler(Some(recompiler)) = &mut self.engine else {
+            return;
+        };
+        let decodes =
+            !cfg!(feature = "profile") && !recompiler.is_followed() && !self.board.runs_directly();
+        if decodes == self.decodes {
+            return;
+        }
+        self.decodes = decodes;
+        if decodes {
+            self.board.forget_decoded();
+        } else {
+            recompiler.clear(&mut self.board);
+        }
+    }
+
     /// Run the CPU until about `horizon`, past `quiet` deadlines. Returns the
     /// cycles that took, also with a fault. Devices may have caught up with
     /// some of them. `None` if it has to be stepped, to count its work.
     fn run_engine(&mut self, quiet: &mut u32, horizon: u64) -> Option<Result<u32, (Fault, u32)>> {
-        if let Engine::Recompiler(Some(recompiler)) = &mut self.engine {
+        self.choose_engine();
+        if let Engine::Recompiler(Some(recompiler)) = &mut self.engine
+            && !self.decodes
+        {
             let mut ahead = Horizon {
                 next: self.next_slice,
                 quiet: *quiet,
@@ -588,7 +615,7 @@ impl Dreamcast {
             return 0;
         }
         let samples = match self.engine {
-            Engine::Recompiler(Some(_)) => 2,
+            Engine::Recompiler(Some(_)) if self.board.runs_directly() => 2,
             _ => 1,
         };
         self.board.quiet_slices(SLICE as u32, samples)

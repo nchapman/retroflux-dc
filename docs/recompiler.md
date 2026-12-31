@@ -100,6 +100,10 @@ digest, also after loading a state.
   to timers and status registers. Only what changes the next event stops it.
 - **Left to the interpreter:** address translation, `LDTLB`, `SLEEP`, REIOS
   traps, `RTE`, double precision at first, and any fault.
+- **Whole programs that translate addresses**, or run without privilege, go to
+  the interpreter's decoded blocks, with its exact timing. Each engine forgets
+  its code when the other has run, because neither sees all that it stores. Games
+  that use translation turn it on once and leave it on.
 - Loops that wait are still passed over by `src/sh4/lap.rs`, between runs. Where
   that finds no proof, `src/sh4/standstill.rs` runs the code on the side with the
   clock stopped. If it gets nowhere, up to 100,000 cycles pass at once before it
