@@ -68,7 +68,7 @@ pub(super) fn handler(op: u16) -> Handler {
     }
 }
 
-#[cfg(test)]
+/// Whether an instruction has a timing class. Reserved words have none.
 pub(super) fn defined(op: u16) -> bool {
     class(op) != 0
 }

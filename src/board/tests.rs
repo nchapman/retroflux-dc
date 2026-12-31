@@ -338,12 +338,12 @@ fn translation_hits_misses_permissions_and_invalidation() {
     b.write32(CCN + 16, 1).unwrap();
     assert_eq!(b.fetch(0x4006).unwrap(), 0x1234);
     assert!(matches!(b.write32(0x4004, 1), Err(Fault::InitialWrite)));
-    b.write32(0xf600_0080, 0x4305).unwrap();
-    b.write32(0x4004, 1).unwrap();
-    assert_eq!(b.read32(RAM + 4).unwrap(), 1);
     b.status(0);
     assert!(matches!(b.read8(0x4000), Err(Fault::ProtectionRead)));
     b.status(1 << 30);
+    b.write32(0xf600_0080, 0x4305).unwrap();
+    b.write32(0x4004, 1).unwrap();
+    assert_eq!(b.read32(RAM + 4).unwrap(), 1);
     b.write32(CCN, 6).unwrap();
     assert!(matches!(b.read8(0x4000), Err(Fault::TlbRead)));
     assert_eq!(b.read32(CCN).unwrap(), 0x4006);
@@ -873,6 +873,109 @@ fn equal_priority_timers_follow_interrupt_source_order() {
         b.write16(TMU + 16 + i * 12, 32).unwrap();
     }
     assert_eq!(b.interrupt(), None);
+}
+
+#[test]
+fn pages_stay_mapped_until_a_flush_once_translation_is_in_use() {
+    use crate::snapshot::Field;
+    let mut b = Board::default();
+    b.write32(CCN + 16, 1).unwrap();
+    let map = |b: &mut Board, page: u32, phys: u32, asid: u32| {
+        b.write32(CCN, 0x0040_0000 + (page << 12) + asid).unwrap();
+        b.write32(CCN + 4, phys | 0x17c).unwrap();
+        b.cache(0x38, 0).unwrap();
+    };
+    // More than the TLB holds, all in the same entry of it.
+    for page in 0..100 {
+        b.write32(RAM + (page << 12), page).unwrap();
+        map(&mut b, page, 0x0c00_0000 + (page << 12), 1);
+    }
+    let state = {
+        let mut bytes = vec![0; Field::size(&b.mmu)];
+        let mut w = retroflux_state::Writer::new(&mut bytes);
+        b.mmu.save(&mut w).unwrap();
+        w.finish().unwrap();
+        bytes
+    };
+    b.mmu = Mmu::default();
+    b.mmu
+        .load(&mut retroflux_state::Reader::new(&state))
+        .unwrap();
+    for page in 0..100 {
+        assert_eq!(b.read32(0x0040_0000 + (page << 12)), Ok(page));
+    }
+    // The last mapping counts, and only for its own address space.
+    map(&mut b, 3, 0x0c00_5000, 1);
+    assert_eq!(b.fetch(0x0040_3000), Ok(5));
+    assert_eq!(b.read32(0x0040_3000), Ok(3), "data was found there before");
+    b.write32(CCN, 2).unwrap();
+    assert_eq!(b.read32(0x0040_4000), Err(Fault::TlbRead));
+    b.write32(CCN, 1).unwrap();
+    b.write32(CCN + 16, 5).unwrap();
+    assert_eq!(b.read32(0x0040_4000), Err(Fault::TlbRead));
+}
+
+#[test]
+fn data_stays_reachable_in_another_address_space_above_32_mib() {
+    let mut b = Board::default();
+    b.write32(CCN + 16, 1).unwrap();
+    let (low, high) = (0x0040_0000, 0x0240_0000);
+    for (page, phys) in [(low, 0x0c00_1000), (high, 0x0c00_2000)] {
+        b.write32(CCN, page | 1).unwrap();
+        b.write32(CCN + 4, phys | 0x17c).unwrap();
+        b.cache(0x38, 0).unwrap();
+        b.write32(page + 8, phys).unwrap();
+    }
+    b.write32(CCN, 2).unwrap();
+    assert_eq!(b.read32(high + 8), Ok(0x0c00_2000));
+    assert_eq!(b.read32(low + 8), Err(Fault::TlbRead));
+    // Code is looked up anew.
+    assert_eq!(b.fetch(high + 8), Err(Fault::TlbRead));
+    b.write32(CCN + 16, 5).unwrap();
+    assert_eq!(b.read32(high + 8), Err(Fault::TlbRead));
+}
+
+#[test]
+fn a_guest_that_uses_translation_finds_pages_as_flycast_does() {
+    let mut b = Board::default();
+    b.write32(CCN + 16, 0x101).unwrap(); // one address space with privilege
+    let map = |b: &mut Board, tag: u32, data: u32| {
+        b.write32(CCN, tag).unwrap();
+        b.write32(CCN + 4, data).unwrap();
+        b.cache(0x38, 0).unwrap();
+    };
+    let page = 0x0040_0000;
+    map(&mut b, page | 1, 0x0c00_1110); // neither dirty nor writable
+    assert_eq!(b.fetch(page), Ok(0));
+    assert_eq!(b.write32(page, 7), Ok(()));
+    // The address space always counts, also right after a fetch.
+    b.write32(CCN, 2).unwrap();
+    assert_eq!(b.fetch(page), Err(Fault::TlbRead));
+    // The last page found is there for all if it is shared, others are not.
+    map(&mut b, page | 0x1000 | 1, 0x0c00_1112);
+    b.write32(CCN, 2).unwrap();
+    assert_eq!(b.fetch(page | 0x1000), Ok(7));
+    map(&mut b, page | 0x2000 | 1, 0x0c00_1110);
+    b.write32(CCN, 2).unwrap();
+    assert_eq!(b.fetch(page | 0x1000), Err(Fault::TlbRead));
+    // Filling a store queue needs no page.
+    assert_eq!(b.write32(0xe000_0000, 1), Ok(()));
+    assert_eq!(b.cache(0x83, 0xe000_0000), Err(Fault::TlbRead));
+    // Looking for pages does not move on where the next one goes.
+    assert_eq!(b.read32(CCN + 16), Ok(0x101));
+}
+
+#[test]
+fn maintaining_a_cache_line_needs_no_page_once_translation_is_in_use() {
+    let mut b = Board::default();
+    b.write32(CCN + 16, 1).unwrap();
+    assert_eq!(b.cache(0x93, 0x0050_0000), Err(Fault::TlbWrite));
+    b.write32(CCN, 0x0040_0000).unwrap();
+    b.write32(CCN + 4, 0x0c00_017c).unwrap();
+    b.cache(0x38, 0).unwrap();
+    for op in [0x93, 0xa3, 0xb3] {
+        assert_eq!(b.cache(op, 0x0050_0000), Ok(()));
+    }
 }
 
 #[test]

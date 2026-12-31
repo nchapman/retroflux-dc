@@ -56,6 +56,9 @@ crate::snapshot::record!(Cpu {regs,timing,sleeping}
 /// The size of the pages that `Bus::starts_block` is about.
 pub(crate) const CODE_PAGE: u32 = 1 << 14;
 
+/// What Flycast charges to find a page in the tables of Windows CE.
+pub(crate) const TABLE_WALK: u32 = 164;
+
 /// Stands for the end of a block that just goes on with the next instruction,
 /// as if by a jump there.
 const NEXT: u16 = 0xa000;
@@ -154,6 +157,21 @@ pub(crate) trait Bus {
     /// The instruction at an address, if finding it changes nothing.
     fn code_word(&self, _addr: u32) -> Option<u16> {
         None
+    }
+    /// Map the page that was just missed if the guest's own tables have it, as
+    /// Flycast does for Windows CE. `thread` is what its kernel keeps in R4 of
+    /// the other bank. Returns the address that was missed.
+    fn resolve_miss(&mut self, _thread: u32) -> Option<u32> {
+        None
+    }
+    /// Look up the page of a block that is about to start.
+    fn find_code(&mut self, _pc: u32) -> Result<(), Fault> {
+        Ok(())
+    }
+    /// Answer a system call of Windows CE in place of its kernel, if Flycast
+    /// does. Returns the result if so, and what looking cost.
+    fn windows_ce_call(&mut self, _call: u32, _args: [u32; 2], _thread: u32) -> (Option<u32>, u32) {
+        (None, 0)
     }
     /// A block starts at an address, or goes on there in another page.
     fn starts_block(&mut self, _pc: u32) {}
@@ -448,6 +466,11 @@ impl Cpu {
                 cost += cpu.charge(bus, bus.code_word(after)?);
             }
             total += cost;
+            if !timing::defined(op) {
+                // It ends the block, which costs something in any case.
+                let nothing = timing.elapsed() + total == 0;
+                return Some((total + u32::from(nothing), op));
+            }
             let last = if delayed || timing::ends_block(op) {
                 op
             } else if cpu.timing.reaches_limit(cost) {
@@ -567,32 +590,103 @@ impl Cpu {
         self.retire::<true>(bus)
     }
 
+    /// Find the next block of a guest that maps pages. Flycast does before it
+    /// looks at the time, so no interrupt comes between a jump and what that
+    /// raises. Returns what it costs.
+    #[inline(never)]
+    fn find_block(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
+        let mut cost = 0;
+        if self.pc & 1 != 0 {
+            let args = [self.r[4], self.r[5]];
+            let (result, cycles) = bus.windows_ce_call(self.pc, args, self.bank[4]);
+            cost += cycles;
+            if let Some(result) = result {
+                self.r[0] = result;
+                self.pc = self.pr;
+            } else {
+                self.raise(bus, self.pc, Fault::Read)?;
+            }
+        }
+        if self.pc & 1 == 0
+            && let Err(fault) = bus.find_code(self.pc)
+        {
+            let missed = matches!(fault, Fault::TlbRead);
+            if missed && bus.resolve_miss(self.bank[4]).is_some() {
+                cost += TABLE_WALK;
+            } else {
+                self.raise(bus, self.pc, fault)?;
+            }
+        }
+        Ok(cost)
+    }
+
+    /// Take an exception, unless that is impossible.
+    fn raise(&mut self, bus: &mut impl Bus, pc: u32, fault: Fault) -> Result<(), Fault> {
+        if self.sr & BLOCKED != 0 || matches!(fault, Fault::Unsupported | Fault::FatalReturnSlot) {
+            return Err(fault);
+        }
+        bus.event(0x24, fault as u32);
+        let miss = matches!(fault, Fault::TlbRead | Fault::TlbWrite);
+        self.enter(bus, pc, if miss { 0x400 } else { 0x100 });
+        Ok(())
+    }
+
     #[inline(always)]
     fn retire<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
+        if !BLOCK || !bus.mapped() {
+            return self.retire_found::<BLOCK>(bus);
+        }
+        if self.pc & 1 != 0 {
+            return self.find_block(bus);
+        }
+        let cycles = self.retire_found::<BLOCK>(bus)?;
+        if self.timing != Timing::default() || self.sleeping {
+            return Ok(cycles);
+        }
+        Ok(cycles + self.find_block(bus)?)
+    }
+
+    #[inline(always)]
+    fn retire_found<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let pc = self.pc;
         // Issuing an instruction charges for it before it can fault.
         let before = self.timing.clone();
-        match self.issue::<BLOCK>(bus) {
-            Ok(cycles) => Ok(cycles),
-            Err(fault)
-                if self.sr & BLOCKED != 0
-                    || matches!(fault, Fault::Unsupported | Fault::FatalReturnSlot) =>
-            {
-                Err(fault)
+        let mut walks = 0;
+        let result = loop {
+            let result = self.issue::<BLOCK>(bus);
+            // An instruction needs up to four pages. More misses than that are
+            // of pages that push each other out, or that are not valid.
+            let missed = matches!(result, Err(Fault::TlbRead | Fault::TlbWrite));
+            if !missed || walks == 4 * TABLE_WALK {
+                break result;
             }
+            let Some(missed) = bus.resolve_miss(self.bank[4]) else {
+                break result;
+            };
+            // As if there was no miss, but for the time.
+            self.pc = pc;
+            self.timing = before.clone();
+            walks += TABLE_WALK;
+            if BLOCK && missed == pc {
+                // Flycast looks for a block before it checks the time.
+                return Ok(walks);
+            }
+        };
+        match result {
+            Ok(cycles) => Ok(cycles + walks),
             Err(fault) => {
                 // Flycast has charged for all of the block by then, but has
                 // none if there is no code.
                 let cost = if BLOCK {
-                    self.timing = Timing::default();
                     Self::rest_of_block(bus, pc, &before).map_or(0, |(cost, _)| cost)
                 } else {
                     5
                 };
-                bus.event(0x24, fault as u32);
-                let miss = matches!(fault, Fault::TlbRead | Fault::TlbWrite);
-                self.enter(bus, pc, if miss { 0x400 } else { 0x100 });
-                Ok(cost)
+                self.raise(bus, pc, fault)?;
+                if BLOCK {
+                    self.timing = Timing::default();
+                }
+                Ok(cost + walks)
             }
         }
     }

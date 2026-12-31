@@ -22,6 +22,7 @@ mod poll;
 mod ram;
 #[cfg(test)]
 mod tests;
+mod windows_ce;
 
 use crate::sh4::{Bus, Fault};
 pub(crate) use compiled::Horizon;
@@ -58,12 +59,14 @@ pub(crate) struct Board {
     pub(crate) maple: crate::maple::Maple,
     maple_delay: u32,
     maple_wait: bool,
+    /// The cycles that the devices have seen since power-on.
+    clock: u64,
     // The CPU has passed deadlines that the devices have not.
     ahead: bool,
     timer: ahead::Timer,
 }
 
-crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait}
+crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait,clock}
  skip {boot,ahead,timer}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
@@ -98,6 +101,7 @@ impl Board {
             maple: crate::maple::Maple::default(),
             maple_delay: 0,
             maple_wait: false,
+            clock: 0,
             ahead: false,
             timer: ahead::Timer::default(),
         }
@@ -186,6 +190,7 @@ impl Board {
     }
 
     fn advance_devices(&mut self, cycles: u32, dispatch: bool) {
+        self.clock = self.clock.wrapping_add(cycles.into());
         let start = self.drive.dma_address();
         let complete = self.drive.advance(cycles, &mut self.ram[..]);
         let written = self.drive.dma_address().wrapping_sub(start);
@@ -348,14 +353,6 @@ impl Board {
             0xff => self.chip.write(addr, value),
             _ => (),
         }
-    }
-
-    /// Whether the kernel of Windows CE is in RAM, where Flycast looks for it.
-    fn runs_windows_ce(&self) -> bool {
-        let name = "SH-4 Kernel".encode_utf16().flat_map(u16::to_le_bytes);
-        [0x1_10a8, 0x1_1118]
-            .into_iter()
-            .any(|at| self.ram[at..].iter().copied().take(22).eq(name.clone()))
     }
 
     /// Store longwords from an aligned physical address on.
@@ -561,6 +558,21 @@ impl Bus for Board {
         let phys = self.code_phys(addr)?;
         (phys & 0x1c00_0001 == RAM_AREA).then(|| self.ram_opcode(phys))
     }
+    fn resolve_miss(&mut self, thread: u32) -> Option<u32> {
+        if !self.mmu.mapped() {
+            return None;
+        }
+        let addr = self.mmu.missed();
+        let data = self.windows_ce_page(addr, thread)?;
+        self.mmu.fill_missed(data);
+        Some(addr)
+    }
+    fn find_code(&mut self, pc: u32) -> Result<(), Fault> {
+        self.mmu.translate(pc, 2, Access::Fetch).map(|_| ())
+    }
+    fn windows_ce_call(&mut self, call: u32, args: [u32; 2], thread: u32) -> (Option<u32>, u32) {
+        self.answer_windows_ce(call, args, thread)
+    }
     fn starts_block(&mut self, pc: u32) {
         self.note_block(pc);
     }
@@ -601,7 +613,9 @@ impl Bus for Board {
             }
             // Fetching a line has no effect without a cache. Maintaining one
             // still checks its address, as hardware does and Flycast does not.
+            // With pages in use, that could cost a walk through the tables.
             0x83 => (),
+            0x93 | 0xa3 | 0xb3 if self.mmu.mapped() => (),
             0x93 | 0xa3 | 0xb3 => _ = self.mmu.translate(addr, 1, Access::Write)?,
             _ => return Err(Fault::Illegal),
         }

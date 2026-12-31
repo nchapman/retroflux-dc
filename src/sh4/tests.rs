@@ -1057,6 +1057,140 @@ fn a_fault_costs_the_whole_block_and_nothing_without_one() {
 }
 
 #[test]
+fn a_miss_that_the_tables_of_windows_ce_resolve_does_not_fault() {
+    const TABLES: u32 = START + 0x2_0000;
+    const PAGE: u32 = 0x0041_3000;
+    // MOV.L @R1+,R2, then the same in the slot of BRA.
+    for (words, loads) in [(&[0x6216, 9][..], CODE + 2), (&[0xa000, 0x6216], CODE + 4)] {
+        let run = |entry: u32| {
+            let (mut cpu, mut board) = program_at(CODE, words);
+            map_page(&mut board, 0x0100_0000);
+            cpu.vbr = CODE + 0x1000;
+            cpu.r[1] = PAGE + 4;
+            cpu.bank[4] = TABLES + 0x300;
+            for (at, value) in [
+                (TABLES, TABLES + 0x100),
+                (TABLES + 0x100 + 0x41 * 4, TABLES + 0x200),
+                (TABLES + 0x200, 1),
+                (TABLES + 0x20c + 3 * 4, entry),
+                (CODE + 0x4004, 1234),
+            ] {
+                board.write32(at, value).unwrap();
+            }
+            board.write32(0xff00_0008, TABLES).unwrap();
+            board.write32(0xff00_000c, 42).unwrap();
+            let cost = cpu.step_decoded(&mut board).unwrap();
+            (cost, cpu, board)
+        };
+        let phys = (CODE + 0x4000) & 0x1fff_ffff;
+        let (cost, mut cpu, mut board) = run((phys | 0x17e) + 1);
+        assert_eq!((cpu.pc, cpu.r[1], cpu.r[2]), (loads, PAGE + 8, 1234));
+        // As if there was no miss, but for the page.
+        assert_eq!(board.read32(0xff00_000c), Ok(42));
+        assert_eq!(board.read32(0xff00_0000), Ok(PAGE));
+        assert_eq!(board.read32(0xff00_0004), Ok(phys | 0x17e));
+        (cpu.pc, cpu.r[1]) = (CODE, PAGE + 4);
+        cpu.timing = Timing::default();
+        assert_eq!(cpu.step_decoded(&mut board).unwrap() + 164, cost);
+
+        let (_, cpu, mut board) = run(0);
+        assert_eq!((cpu.pc, cpu.spc), (cpu.vbr + 0x400, CODE));
+        assert_eq!(board.read32(0xff00_000c), Ok(PAGE + 4));
+    }
+}
+
+#[test]
+fn an_undefined_instruction_ends_its_block_which_costs_at_least_a_cycle() {
+    // Not the loads after it.
+    let (mut cpu, mut board) = program(&[0xffff, 0x6212, 0x6212]);
+    assert_eq!(cpu.step_decoded(&mut board), Ok(1));
+    let (mut cpu, mut board) = program(&[0x7101, 0xffff, 0x6212, 0x6212]);
+    let first = cpu.step_decoded(&mut board).unwrap();
+    assert_eq!((first, cpu.step_decoded(&mut board)), (1, Ok(0)));
+}
+
+/// A guest that calls Windows CE at an address, from code that returns to CODE.
+fn calling_windows_ce(call: u32) -> (Cpu, Board) {
+    let (mut cpu, mut board) = program_at(CODE, &[9]);
+    map_page(&mut board, 0x0040_0000);
+    for _ in 0..1000 {
+        board.advance_slice(448);
+    }
+    (cpu.pc, cpu.pr, cpu.vbr) = (call, CODE, CODE + 0x1000);
+    (cpu, board)
+}
+
+#[test]
+fn windows_ce_tells_the_time_without_a_system_call() {
+    let (mut cpu, mut board) = calling_windows_ce(0xffff_fde7);
+    assert_eq!(cpu.step_decoded(&mut board), Ok(100));
+    assert_eq!((cpu.pc, cpu.r[0]), (CODE, 2)); // milliseconds
+
+    let (mut cpu, mut board) = calling_windows_ce(0xffff_fd05);
+    cpu.r[4] = 0x0040_0010;
+    assert_eq!(cpu.step_decoded(&mut board), Ok(100));
+    assert_eq!((cpu.pc, cpu.r[0]), (CODE, 1));
+    assert_eq!(board.read64(0x8c10_0010), Ok(448_000 >> 4));
+
+    // It has to do that itself where there is no page, nor for other calls,
+    // nor before the guest maps any.
+    let (mut cpu, mut board) = calling_windows_ce(0xffff_fd05);
+    cpu.r[4] = 0x0050_0010;
+    assert_eq!(cpu.step_decoded(&mut board), Ok(0));
+    assert_eq!((cpu.pc, cpu.spc), (cpu.vbr + 0x100, 0xffff_fd05));
+    let (mut cpu, mut board) = calling_windows_ce(0xffff_fde9);
+    assert_eq!(cpu.step_decoded(&mut board), Ok(0));
+    assert_eq!(cpu.pc, cpu.vbr + 0x100);
+    let (mut cpu, mut board) = program(&[9]);
+    cpu.pc = 0xffff_fde7;
+    cpu.step_decoded(&mut board).unwrap();
+    assert_eq!(cpu.spc, 0xffff_fde7);
+}
+
+#[test]
+fn windows_ce_finds_a_stand_in_for_one_function_by_name() {
+    for (name, found) in [("UA_QueryD", true), ("UA_QueryDx", false), ("UA", false)] {
+        let (mut cpu, mut board) = calling_windows_ce(0xffff_fded);
+        for (at, unit) in (0..).step_by(2).zip(name.encode_utf16()) {
+            board.write16(0x8c10_0020 + at, unit).unwrap();
+        }
+        cpu.r[5] = 0x0040_0020;
+        assert_eq!(cpu.step_decoded(&mut board), Ok(0));
+        if found {
+            assert_eq!((cpu.pc, cpu.r[0]), (CODE, 0xffff_0001));
+            cpu.pc = cpu.r[0];
+            assert_eq!(cpu.step_decoded(&mut board), Ok(0));
+            assert_eq!((cpu.pc, cpu.r[0]), (CODE, 0));
+        } else {
+            assert_eq!((cpu.pc, cpu.spc), (cpu.vbr + 0x100, 0xffff_fded), "{name}");
+        }
+    }
+}
+
+#[test]
+fn looking_at_a_name_can_take_a_walk_through_the_tables() {
+    const TABLES: u32 = START + 0x2_0000;
+    let (mut cpu, mut board) = calling_windows_ce(0xffff_fded);
+    cpu.r[5] = 0x0041_3000;
+    cpu.bank[4] = TABLES + 0x300;
+    for (at, value) in [
+        (TABLES, TABLES + 0x100),
+        (TABLES + 0x100 + 0x41 * 4, TABLES + 0x200),
+        (TABLES + 0x200, 1),
+        (TABLES + 0x20c + 3 * 4, 0x0c10_417f),
+        (0xff00_0008, TABLES),
+        (0xff00_000c, 42),
+    ] {
+        board.write32(at, value).unwrap();
+    }
+    assert_eq!(cpu.step_decoded(&mut board), Ok(164));
+    assert_eq!((cpu.pc, cpu.spc), (cpu.vbr + 0x100, 0xffff_fded));
+    assert_eq!(board.read32(0xff00_000c), Ok(42));
+    // The page is there from then on.
+    assert_eq!(board.read32(0x0041_3000), Ok(0));
+}
+
+#[test]
 fn slot_fault_saves_branch_pc_and_switches_banks() {
     let (mut cpu, mut board) = program(&[0xa001, 0xffff]);
     cpu.r[0] = 42;

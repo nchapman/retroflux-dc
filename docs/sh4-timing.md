@@ -74,8 +74,17 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
   name is in RAM where Flycast looks for it. For any other guest, mapping only
   store queues, or turning translation on without mapping anything, costs
   nothing.
-- This does not model Flycast's shortcuts for Windows CE calls, data dependencies, latency stalls,
-  other dynamic recompiler transformations or device scheduling.
+- Such a guest finds a page as Flycast does: among all that were mapped since
+  the last flush, not only those still in the TLB, and without checking its
+  protection. Where there is none, Flycast looks in the tables of Windows CE
+  itself. That costs 164 cycles and raises nothing if the page is there.
+- It looks for the next block before it checks the time, so what a jump raises
+  comes before an interrupt. An undefined instruction ends its block, and a
+  block costs at least one cycle.
+- Two system calls of Windows CE that tell the time cost 100 cycles, as Flycast
+  answers them. It also has a stand-in for `UA_QueryD`, looked up by name.
+- This does not model data dependencies, latency stalls, other dynamic
+  recompiler transformations or device scheduling.
 
 ## Source and notices
 
@@ -85,5 +94,6 @@ contains GNU GPL version 2. `core/hw/sh4/sh4_cycles.cpp` and `sh4_cycles.h`
 carry **Copyright 2023 flyinghead**, GPL-2.0-or-later, without warranty.
 `sh4_opcode_list.cpp`, `sh4_opcode_list.h`, `sh4_interpreter.h`,
 `interpr/sh4_interpreter.cpp`, `dyna/blockmanager.cpp`, `dyna/decoder.cpp` under `core/hw/sh4/` and
-`core/reios/reios.h` have no separate license notice. `dyna/ssa.h` and `dyna/ssa.cpp` carry **Copyright 2019 flyinghead**, GPL-2.0-or-later, without warranty. The generated table
+`core/reios/reios.h` have no separate license notice. `modules/fastmmu.cpp` and
+`modules/wince.h` carry **Copyright 2019 flyinghead**, GPL-2.0-or-later, without warranty. `dyna/ssa.h` and `dyna/ssa.cpp` carry **Copyright 2019 flyinghead**, GPL-2.0-or-later, without warranty. The generated table
 contains numeric observations, not upstream handlers or disassembly text.

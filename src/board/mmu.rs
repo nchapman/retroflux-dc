@@ -1,5 +1,6 @@
 //! SH7091 cache controller registers, address spaces and translation arrays.
 use super::Fault;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Access {
@@ -25,7 +26,10 @@ crate::snapshot::record!(Mmu {
     privileged,
     registers,
     unified,
-    instruction
+    instruction,
+    pages
+} skip {
+    tea_before
 });
 
 impl Entry {
@@ -57,6 +61,119 @@ pub(super) struct Mmu {
     registers: [u32; 16],
     unified: [Entry; 64],
     instruction: [Entry; 4],
+    pages: Pages,
+    // TEA before the last fault, in case that is resolved.
+    tea_before: u32,
+}
+
+// Flycast core/hw/sh4/modules/fastmmu.cpp, Copyright 2019 flyinghead,
+// GPL-2.0-or-later.
+/// Every page that went into the TLB since the last flush. Flycast looks there
+/// once a guest uses translation, whatever the TLB itself still holds.
+#[derive(Clone, Default)]
+struct Pages {
+    /// By address, size and address space. The last one counts.
+    known: BTreeMap<u32, u32>,
+    /// How many there were, repeated ones too. No more fit at some point.
+    count: u32,
+    /// The last page that was found or went in, of any size.
+    last: Option<Entry>,
+    /// Where data was found, by page number. Generated code looks here first,
+    /// whatever the address space and what it may do there.
+    data: BTreeMap<u32, u32>,
+}
+
+impl Pages {
+    const MOST: u32 = 65536;
+
+    fn key(addr: u32, data: u32, asid: u8) -> u32 {
+        let entry = Entry {
+            data,
+            ..Entry::default()
+        };
+        let size = (data >> 6 & 2) | (data >> 4 & 1);
+        (addr & !entry.offset_mask()) | size << 8 | u32::from(asid)
+    }
+
+    fn add(&mut self, entry: Entry) {
+        self.last = Some(entry);
+        // It leaves pages of 1 KiB to the TLB.
+        if entry.data & 0x90 != 0 && self.count < Self::MOST {
+            let key = Self::key(entry.tag, entry.data, entry.tag as u8);
+            self.known.insert(key, entry.data);
+            self.count += 1;
+        }
+    }
+
+    // Neither looks at whether the page is valid, nor at who may use it.
+    fn find(&self, addr: u32, asid: u8) -> Option<Entry> {
+        let is_last = |last: &Entry| {
+            (last.tag ^ addr) & !last.offset_mask() == 0
+                && (last.data & 2 != 0 || last.tag as u8 == asid)
+        };
+        if let Some(last) = self.last.filter(is_last) {
+            return Some(last);
+        }
+        [0x10, 0x80, 0x90].into_iter().find_map(|size| {
+            let &data = self.known.get(&Self::key(addr, size, asid))?;
+            Some(Entry {
+                tag: (addr & !1023) | u32::from(asid),
+                data,
+                assistance: 0,
+            })
+        })
+    }
+}
+
+impl crate::snapshot::Field for Pages {
+    fn size(&self) -> usize {
+        12 + self.last.size() + 8 * (self.known.len() + self.data.len())
+    }
+    fn save(&self, w: &mut retroflux_state::Writer<'_>) -> retroflux_state::Result<()> {
+        self.last.save(w)?;
+        w.write(&self.count)?;
+        w.write(&(self.known.len() as u32))?;
+        w.write(&(self.data.len() as u32))?;
+        for (key, value) in self.known.iter().chain(&self.data) {
+            w.write(key)?;
+            w.write(value)?;
+        }
+        Ok(())
+    }
+    fn load(&mut self, r: &mut retroflux_state::Reader<'_>) -> retroflux_state::Result<()> {
+        self.last.load(r)?;
+        self.count = r.read()?;
+        let known = r.read::<u32>()?;
+        let found = r.read::<u32>()?;
+        if known > self.count || self.count > Self::MOST || found > 1 << 19 {
+            return Err(crate::snapshot::invalid("mapped page count"));
+        }
+        self.known.clear();
+        for _ in 0..known {
+            let (key, data) = (r.read()?, r.read::<u32>()?);
+            let ordered = self
+                .known
+                .last_key_value()
+                .is_none_or(|(&last, _)| last < key);
+            if !ordered || key != Self::key(key, data, key as u8) || data & 0x90 == 0 {
+                return Err(crate::snapshot::invalid("mapped page"));
+            }
+            self.known.insert(key, data);
+        }
+        self.data.clear();
+        for _ in 0..found {
+            let (page, phys) = (r.read()?, r.read::<u32>()?);
+            let ordered = self
+                .data
+                .last_key_value()
+                .is_none_or(|(&last, _)| last < page);
+            if !ordered || page >> 19 != 0 || phys & 0xfff != 0 {
+                return Err(crate::snapshot::invalid("data page"));
+            }
+            self.data.insert(page, phys);
+        }
+        Ok(())
+    }
 }
 
 impl Default for Mmu {
@@ -68,14 +185,18 @@ impl Default for Mmu {
             registers,
             unified: [Entry::default(); 64],
             instruction: [Entry::default(); 4],
+            pages: Pages::default(),
+            tea_before: 0,
         }
     }
 }
 
 const PTEH: usize = 0;
+const PTEL: usize = 1;
 const TEA: usize = 3;
 const MMUCR: usize = 4;
 const CCR: usize = 7;
+const PTEA: usize = 13;
 /// Kept in a bit of MMUCR that hardware reserves, which the guest never sees:
 /// an ordinary page has been mapped since translation was turned on, or
 /// Windows CE turned it on.
@@ -101,6 +222,7 @@ impl Mmu {
                     for slot in self.unified.iter_mut().chain(&mut self.instruction) {
                         slot.data &= !0x100;
                     }
+                    self.pages = Pages::default();
                 }
                 0xfcfc_ff01
             }
@@ -113,6 +235,10 @@ impl Mmu {
             _ => return,
         };
         let mut value = value & mask;
+        if offset == 0 && (value ^ self.registers[PTEH]) & 255 != 0 {
+            // Below 32 MiB, each address space has its own pages.
+            self.pages.data = self.pages.data.split_off(&(32 << 8));
+        }
         if offset == 0x10 && value & 1 != 0 {
             value |= self.registers[MMUCR] & MAPPED;
         }
@@ -168,9 +294,16 @@ impl Mmu {
         let unified = addr & 0x0400_0000 != 0;
         if addr >> 24 == 0xf6 && addr & 128 != 0 {
             let asid = self.asid();
-            for entry in self.unified.iter_mut().chain(&mut self.instruction) {
+            for entry in &mut self.instruction {
                 if entry.matches(value, asid) {
                     entry.set_tag((value & 0x300) | entry.tag, true);
+                }
+            }
+            for i in 0..self.unified.len() {
+                let entry = &mut self.unified[i];
+                if entry.matches(value, asid) {
+                    entry.set_tag((value & 0x300) | entry.tag, true);
+                    self.note_mapping(i);
                 }
             }
             return;
@@ -193,6 +326,16 @@ impl Mmu {
     }
 
     fn lookup(&mut self, addr: u32, write: bool) -> Result<Entry, Fault> {
+        if self.mapped() {
+            let miss = if write {
+                Fault::TlbWrite
+            } else {
+                Fault::TlbRead
+            };
+            let found = self.pages.find(addr, self.registers[PTEH] as u8);
+            self.pages.last = found.or(self.pages.last);
+            return found.ok_or(miss);
+        }
         let control = self.registers[MMUCR];
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::UtlbLookups, 1);
@@ -213,6 +356,9 @@ impl Mmu {
     }
 
     fn fetch_entry(&mut self, addr: u32) -> Result<Entry, Fault> {
+        if self.mapped() {
+            return self.lookup(addr, false);
+        }
         // LRUI encodes the relative age of each pair of ITLB slots. A hit
         // changes only the three comparisons involving the accessed slot.
         const PAIRS: [u32; 4] = [0x38, 0x26, 0x15, 0x0b];
@@ -247,19 +393,61 @@ impl Mmu {
         }
         let asid = self.asid();
         let mut entries = self.instruction.iter().chain(&self.unified);
-        let entry = entries.find(|e| e.matches(addr, asid))?;
+        let entry = if self.mapped() {
+            self.pages.find(addr, self.registers[PTEH] as u8)?
+        } else {
+            let entry = entries.find(|e| e.matches(addr, asid))?;
+            if !self.privileged && entry.data & 64 == 0 {
+                return None;
+            }
+            *entry
+        };
         let mask = entry.offset_mask();
-        (self.privileged || entry.data & 64 != 0).then_some((entry.data & !mask) | (addr & mask))
+        Some((entry.data & !mask) | (addr & mask))
     }
 
     /// Flycast takes a guest to use translation once it maps a page other than
     /// a store queue's, or two that some games map without needing them.
     fn note_mapping(&mut self, index: usize) {
+        self.pages.add(self.unified[index]);
         let Entry { tag, data, .. } = self.unified[index];
         let ordinary = tag >> 26 != 0x38 && !matches!(tag >> 10, 0x3_0000 | 0x3_0040);
         if self.translating() && data & 0x100 != 0 && ordinary {
             self.set_mapped();
         }
+    }
+
+    /// The address of the last fault.
+    pub(super) fn missed(&self) -> u32 {
+        self.registers[TEA]
+    }
+
+    /// Map the page of the last fault, which then has not happened.
+    pub(super) fn fill_missed(&mut self, data: u32) {
+        let addr = std::mem::replace(&mut self.registers[TEA], self.tea_before);
+        self.fill(addr, data);
+    }
+
+    /// Where the guest has mapped an address, for a look that raises nothing.
+    pub(super) fn find(&mut self, addr: u32) -> Option<u32> {
+        let entry = self.lookup(addr, false).ok()?;
+        let mask = entry.offset_mask();
+        Some((entry.data & !mask) | (addr & mask))
+    }
+
+    /// Map the page of an address.
+    pub(super) fn fill(&mut self, addr: u32, data: u32) {
+        let mut entry = Entry {
+            tag: 0,
+            data,
+            assistance: 0,
+        };
+        entry.tag = (addr & !entry.offset_mask()) | (self.registers[PTEH] & 255);
+        self.registers[PTEH] = entry.tag;
+        self.registers[PTEL] = data;
+        self.registers[PTEA] = 0;
+        self.unified[(self.registers[MMUCR] >> 10 & 63) as usize] = entry;
+        self.pages.add(entry);
     }
 
     pub(super) fn set_mapped(&mut self) {
@@ -282,9 +470,19 @@ impl Mmu {
         size: usize,
         access: Access,
     ) -> Result<u32, Fault> {
+        let data = matches!(access, Access::Read | Access::Write)
+            && addr >> 31 == 0
+            && addr as usize & (size - 1) == 0
+            && self.mapped();
+        if data && let Some(page) = self.pages.data.get(&(addr >> 12)) {
+            return Ok(page | (addr & 0xfff));
+        }
         let result = self.resolve(addr, size, access);
+        if data && let Ok(phys) = result {
+            self.pages.data.insert(addr >> 12, phys & !0xfff);
+        }
         if result.is_err() {
-            self.registers[TEA] = addr;
+            self.tea_before = std::mem::replace(&mut self.registers[TEA], addr);
             self.registers[PTEH] = (addr & !1023) | (self.registers[PTEH] & 255);
         }
         result
@@ -309,6 +507,9 @@ impl Mmu {
                     area | (addr & 0x03ff_ffe0)
                 });
             }
+            if write && self.mapped() {
+                return Ok(addr);
+            }
         } else {
             match addr >> 29 {
                 7 if access == Access::Fetch => return Err(bad),
@@ -324,14 +525,15 @@ impl Mmu {
         } else {
             self.lookup(addr, write)?
         };
-        if (!self.privileged && entry.data & 64 == 0) || (write && entry.data & 32 == 0) {
+        let checked = !self.mapped();
+        if checked && (!self.privileged && entry.data & 64 == 0 || write && entry.data & 32 == 0) {
             return Err(if write {
                 Fault::ProtectionWrite
             } else {
                 Fault::ProtectionRead
             });
         }
-        if write && entry.data & 4 == 0 {
+        if checked && write && entry.data & 4 == 0 {
             return Err(Fault::InitialWrite);
         }
         if queue && write {
