@@ -3077,7 +3077,7 @@ fn slow_write32(
     addr: u32,
     val: u32,
 ) -> i32 {
-    if let Err(f) = board.write32(addr, val) {
+    if let Err(f) = board.write_aside32(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
@@ -3194,7 +3194,7 @@ fn slow_write_pre32(
     addr: u32,
     val: u32,
 ) -> i32 {
-    if let Err(f) = board.write32(addr, val) {
+    if let Err(f) = board.write_aside32(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;
@@ -4522,7 +4522,7 @@ fn slow_fstore64(
     addr: u32,
     val: u64,
 ) -> i32 {
-    if let Err(f) = board.write64(addr, val) {
+    if let Err(f) = board.write_aside64(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     next_if_current::<Dispatch>(cpu, board, arena, ip, cycles, d)
@@ -4540,7 +4540,7 @@ fn slow_fstore_pre64(
     addr: u32,
     val: u64,
 ) -> i32 {
-    if let Err(f) = board.write64(addr, val) {
+    if let Err(f) = board.write_aside64(addr, val) {
         return raise_fault(cpu, f, unpack_aux(d), ip, cycles);
     }
     cpu.r[unpack_rn(d)] = addr;

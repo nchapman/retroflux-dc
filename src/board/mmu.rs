@@ -430,6 +430,36 @@ impl Mmu {
         }
     }
 
+    /// Every look at the UTLB moves on which entry LDTLB replaces.
+    #[inline(always)]
+    fn count_lookup(&mut self) {
+        let control = self.registers[MMUCR];
+        let next = ((control >> 10) + 1) & 63;
+        let boundary = (control >> 18) & 63;
+        self.registers[MMUCR] = (control & !0xfc00) | if next == boundary { 0 } else { next << 10 };
+    }
+
+    /// Look for the page of a store queue, for an aligned store there. Returns
+    /// whether that is allowed because the last match allows it. If not,
+    /// nothing has happened.
+    #[inline(always)]
+    pub(super) fn finds_queue(&mut self, addr: u32) -> bool {
+        if !self.translating() || !self.privileged {
+            return false;
+        }
+        if self.mapped() {
+            return true;
+        }
+        const WRITABLE: u32 = 0x20 | 4;
+        let found = self.pages.matched.is_some_and(|(page, space, entry)| {
+            (page, space) == (addr >> 10, self.asid()) && entry.data & WRITABLE == WRITABLE
+        });
+        if found {
+            self.count_lookup();
+        }
+        found
+    }
+
     fn lookup(&mut self, addr: u32, write: bool) -> Result<Entry, Fault> {
         if self.mapped() {
             let miss = if write {
@@ -441,12 +471,9 @@ impl Mmu {
             self.pages.last = found.or(self.pages.last);
             return found.ok_or(miss);
         }
-        let control = self.registers[MMUCR];
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::UtlbLookups, 1);
-        let next = ((control >> 10) + 1) & 63;
-        let boundary = (control >> 18) & 63;
-        self.registers[MMUCR] = (control & !0xfc00) | if next == boundary { 0 } else { next << 10 };
+        self.count_lookup();
         let asid = self.asid();
         // Pages of 1 KiB are the smallest.
         if let Some((page, space, entry)) = self.pages.matched

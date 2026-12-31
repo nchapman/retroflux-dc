@@ -1027,6 +1027,53 @@ fn code_is_found_where_its_page_was_mapped_last() {
     assert_eq!(find(&mut b, other), Err(Fault::TlbRead));
 }
 
+/// As Flycast does, pages of 1 KiB and mappings beyond the most it holds leave
+/// older ones in place. Whatever it remembers must not change what is found.
+#[test]
+fn remembered_pages_are_those_that_a_restored_machine_finds() {
+    use crate::snapshot::Field;
+    let forget = |b: &mut Board| {
+        let mut bytes = vec![0; Field::size(&b.mmu)];
+        let mut w = retroflux_state::Writer::new(&mut bytes);
+        b.mmu.save(&mut w).unwrap();
+        w.finish().unwrap();
+        b.mmu
+            .load(&mut retroflux_state::Reader::new(&bytes))
+            .unwrap();
+    };
+    let mut seed = 5u32;
+    let mut below = |n: u32| {
+        seed = seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        (seed >> 16) % n
+    };
+    let [mut b, mut fresh] = [Board::default(), Board::default()];
+    let mut found = 0;
+    for step in 0..20_000 {
+        // Nearly all in a few pages, whose sizes overlap.
+        let addr = 0x0040_0000 + (below(24) << 10) + (below(2) << 20);
+        let asid = 1 + below(2);
+        let size = [0, 0x10, 0x10, 0x80, 0x90][below(5) as usize];
+        let phys = 0x0c00_0000 + (below(64) << 12);
+        let what = below(400);
+        for b in [&mut b, &mut fresh] {
+            b.write32(CCN, addr | asid).unwrap();
+            match what {
+                0 => b.write32(CCN + 16, 5).unwrap(),
+                1..=40 => {
+                    b.write32(CCN + 4, phys | 0x16c | size).unwrap();
+                    b.cache(0x38, 0).unwrap();
+                }
+                _ => (),
+            }
+        }
+        forget(&mut fresh);
+        let places = [&mut b, &mut fresh].map(|b| b.mmu.translate(addr, 2, Access::Fetch));
+        assert_eq!(places[0], places[1], "{step}: {addr:x}");
+        found += u32::from(places[0].is_ok());
+    }
+    assert!((5_000..19_900).contains(&found), "{found}");
+}
+
 #[test]
 fn data_stays_reachable_in_another_address_space_above_32_mib() {
     let mut b = Board::default();

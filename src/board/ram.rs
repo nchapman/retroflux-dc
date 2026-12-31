@@ -583,6 +583,51 @@ impl Board {
         false
     }
 
+    /// Where an aligned store is in the store queues, if it may go there.
+    #[inline(always)]
+    fn queue_mut(&mut self, addr: u32, size: u32) -> Option<usize> {
+        let leads = addr >> 26 == 0x38
+            && addr & (size - 1) == 0
+            && (self.maps_directly() || self.mmu.finds_queue(addr));
+        leads.then_some(addr as usize & 63)
+    }
+
+    // Stores to the queues. Only what has found that an address is not in RAM
+    // tries them, so that code for RAM stays short.
+    #[inline(always)]
+    pub(crate) fn try_queue32(&mut self, addr: u32, value: u32) -> bool {
+        let Some(at) = self.queue_mut(addr, 4) else {
+            return false;
+        };
+        self.queues.as_chunks_mut().0[at / 4] = value.to_le_bytes();
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_aside32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        if self.try_queue32(addr, value) {
+            return Ok(());
+        }
+        self.write32(addr, value)
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_queue64(&mut self, addr: u32, value: u64) -> bool {
+        let Some(at) = self.queue_mut(addr, 8) else {
+            return false;
+        };
+        self.queues.as_chunks_mut().0[at / 8] = value.to_le_bytes();
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_aside64(&mut self, addr: u32, value: u64) -> Result<(), Fault> {
+        if self.try_queue64(addr, value) {
+            return Ok(());
+        }
+        self.write64(addr, value)
+    }
+
     #[inline(always)]
     pub(crate) fn pref_fast(&mut self, addr: u32) -> Result<(), Fault> {
         if addr >> 26 != 0x38 {

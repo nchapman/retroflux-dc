@@ -1576,6 +1576,39 @@ fn a_wait_through_a_mapped_page_with_interrupts_blocked_is_passed_over() {
 }
 
 #[test]
+fn store_queues_whose_page_was_found_are_reached_directly() {
+    let queue = 0xe010_0000;
+    let mut board = Board::default();
+    map_page_to(&mut board, queue, 0x0c10_0000);
+    assert!(!Bus::mapped(&board));
+    assert!(!board.try_queue32(queue, 1), "its page was not found yet");
+    board.write32(queue, 1).unwrap();
+    let mut other = board.clone();
+    other.refresh_direct_ram();
+    // The TLB counts every access, a doubleword as one.
+    for i in 0..100 {
+        assert!(board.try_queue32(queue + 4, i));
+        other.write32(queue + 4, i).unwrap();
+        assert!(board.try_queue64(queue + 8, i.into()));
+        other.write64(queue + 8, i.into()).unwrap();
+        let [ours, usual] = [&mut board, &mut other].map(|b| b.read32(0xff00_0010));
+        assert_eq!(ours, usual);
+    }
+    assert_eq!(board.read32(queue + 4), other.read32(queue + 4));
+    assert!(!board.try_queue32(queue + 0x400, 0), "another page");
+    assert!(!board.try_queue32(queue + 2, 0));
+    // A page that is not writable, or has not been written to.
+    for flag in [0x20, 4] {
+        map_page_to(&mut board, 0xe020_0000, 0x0c10_0000);
+        let entry = board.read32(0xff00_0004).unwrap() & !flag;
+        board.write32(0xff00_0004, entry).unwrap();
+        board.cache(0x0038, 0).unwrap();
+        assert!(board.write32(0xe020_0000, 1).is_err());
+        assert!(!board.try_queue32(0xe020_0000, 1));
+    }
+}
+
+#[test]
 fn memory_in_a_page_where_data_was_found_is_reached_directly() {
     let (_, mut board) = windows_ce_guest(CODE, &[9]);
     let (page, phys) = (0x0050_0000, 0x0c30_0000);
