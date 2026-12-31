@@ -1067,19 +1067,45 @@ mod tests {
             compare(0x8041);
             return;
         }
-        let [rises, rewinds, carried, _] = compare(0x8041);
+        let [rises, rewinds, carried] = compare(0x8041);
         assert!(rises > 50, "{rises}");
         assert!(rewinds > 50, "{rewinds}");
         // How often depends on how busy the machine is.
         assert!(carried > 0);
         // Transfers so large that they end jobs.
-        let [.., full] = compare(0xfffd);
-        assert!(full > 0);
+        compare(0xfffd);
     }
 
-    /// Returns how often the interrupt line rose, the worker had to go back,
-    /// a job was held between fields, and one had filled the journal.
-    fn compare(dma: u32) -> [u32; 4] {
+    #[test]
+    fn a_job_that_filled_the_journal_is_held_between_fields() {
+        let mut direct = signalling(0xfffd);
+        // Nothing else that would end a job.
+        direct.write(0x28b4, 4, 0);
+        let mut lagging = Deferred::new(Box::new(direct.clone()));
+        let mut full = 0;
+        for field in 0..20 {
+            lagging.begin_field(REACH * SAMPLE_CLOCKS);
+            for tick in 0..REACH {
+                direct.advance_scheduled(SAMPLE_CLOCKS, true, || SILENCE);
+                lagging.advance_scheduled(SAMPLE_CLOCKS, true, || SILENCE);
+                // How far it gets must not depend on how busy the machine is.
+                wait_for_worker(&lagging);
+                assert_eq!(lagging.irq(), direct.irq(), "field {field} tick {tick}");
+            }
+            lagging.end_field();
+            if let Some(held) = &lagging.held {
+                full += u32::from(held.job.sound.wave.stores() > JOURNAL);
+            }
+            assert!(bytes(&lagging) == bytes(&direct), "field {field}");
+            let audio: Vec<_> = direct.drain_audio(usize::MAX).collect();
+            assert!(lagging.drain_audio().eq(audio), "field {field}");
+        }
+        assert!(full > 0 || cfg!(feature = "profile"));
+    }
+
+    /// Returns how often the interrupt line rose, the worker had to go back
+    /// and a job was held between fields.
+    fn compare(dma: u32) -> [u32; 3] {
         let mut direct = signalling(dma);
         let mut lagging = Deferred::new(Box::new(direct.clone()));
         let mut seed = 1_u32;
@@ -1089,7 +1115,7 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        let (mut rises, mut rewinds, mut watch, mut carried, mut full) = (0, 0, 0, 0, 0);
+        let (mut rises, mut rewinds, mut watch, mut carried) = (0, 0, 0, 0);
         for field in 0..240 {
             // Expect the end too early, too late or not at all.
             let slices = if field % 11 == 10 {
@@ -1169,14 +1195,11 @@ mod tests {
             if framed {
                 lagging.end_field();
             }
-            if let Some(held) = &lagging.held {
-                carried += 1;
-                full += u32::from(held.job.sound.wave.stores() > JOURNAL);
-            }
+            carried += u32::from(lagging.held.is_some());
             host_steps_in(&mut lagging, &mut direct, random(), field % 10 < 4);
         }
         assert!(direct.wave[0x3000..0x3040].iter().any(|&b| b != 0));
-        [rises, rewinds, carried, full]
+        [rises, rewinds, carried]
     }
 
     #[test]
