@@ -54,6 +54,10 @@ retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true
 retroflux-dc-gpu.workspace = true
 
+[build-dependencies]
+blake3 = "1.8"
+flate2 = "1.1"
+
 [dev-dependencies]
 retroflux-recording = { git = "https://github.com/nchapman/retroflux-sdk.git", rev = "89f5a67b81629aa1133f30fd260a24df1c7f2566" }
 retroflux-compare = { git = "https://github.com/nchapman/retroflux-sdk.git", rev = "89f5a67b81629aa1133f30fd260a24df1c7f2566" }

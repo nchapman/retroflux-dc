@@ -11,6 +11,12 @@ impl Reios {
         ] {
             rom[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
+        // Where the font call points. See `build.rs`.
+        #[cfg(bios_font)]
+        {
+            let font = include_bytes!(concat!(env!("OUT_DIR"), "/biosfont.bin"));
+            rom[0x10_0020..][..font.len()].copy_from_slice(font);
+        }
         rom.into_boxed_slice()
     }
 

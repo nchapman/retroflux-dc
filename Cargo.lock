@@ -704,6 +704,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "flate2",
  "retroflux-compare",
  "retroflux-cpu",
  "retroflux-dc-gpu",

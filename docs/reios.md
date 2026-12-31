@@ -11,8 +11,8 @@ ISO root, and enters **guest code** at `ac008300`. The game is loaded at
 ## Machine interface
 
 - On power-on, use a fresh zeroed board with `Reios::boot_rom()` (2 MiB),
-  `Cpu::default()` and `Reios::default()`. The ROM contains the reset opcode
-  and the three compatibility words, not the upstream font resource.
+  `Cpu::default()` and `Reios::default()`. The ROM contains the reset opcode,
+  the three compatibility words and, if the build had it, Flycast's font.
 - Route `085b` to `Reios::trap(cpu, bus)` **after** advancing PC by two.
   This includes the first fetch at `a0000000`. Flycast classifies it as a
   100-cycle control instruction. The caller charges it. Trap dispatch aliases
@@ -56,8 +56,15 @@ The GD server supports the single outstanding request, polling, initialization,
 reset, drive status, abort, data-type reads, PIO and timed DMA, partial
 transfers, callbacks, TOC2, mode, version, status, CD-DA commands and synthesized
 subcode. Like the reference, old GETTOC, REQ_SES and unrecognized command codes
-complete without output. Reads stay at 2048 bytes. Font address and lock calls
-work but glyph storage is blank; SYSINFO_ICON only reports the reference size.
+complete without output. Reads stay at 2048 bytes. SYSINFO_ICON only reports the
+reference size.
+
+Games such as Ikaruga and Tech Romancer write messages with the BIOS font.
+`build.rs` embeds Flycast's replacement from `fonts/biosfont.bin.zip` in a
+checkout of the pinned revision at `.retroflux/upstream`, and refuses any other
+contents. The font is not in this repository. A build without the checkout
+warns, and that text is blank, so it cannot match the reference. After adding
+the checkout to a tree that was already built, touch `build.rs`.
 
 This is not a BIOS menu, ELF, MIL-CD or arcade loader. It assumes NTSC and a
 mounted GD, not lid changes or packet-drive sense errors. BIOS mode settings
@@ -65,7 +72,7 @@ remain independent of packet mode settings. The board's NOR command interface
 protects the factory sector even from HLE writes,
 unlike Flycast's direct flash array access. Misc init issues a GDSTARD write;
 a board that treats `005f74f4` as read-only needs an internal latch update.
-No external firmware, fonts, game data or host clock are read by REIOS.
+REIOS reads no external firmware, fonts, game data or host clock at run time.
 
 Run `cargo test --lib sh4::reios`. Tests exercise retail board traps, mixed
 packet/BIOS transport commands, AICA PCM and mid-sector restore. They also use
@@ -102,6 +109,11 @@ Paths below are relative to `core/`:
   `hw/sh4/sh4_opcode_list.cpp`, `hw/sh4/sh4_sched.h`, `hw/gdrom/gdromv3.cpp`,
   `imgread/common.{cpp,h}` and `imgread/ImgReader.cpp` for callers, timing,
   track and subchannel semantics.
+- `fonts/biosfont.bin.zip`, embedded in builds that have it. According to
+  `fonts/biosfont.cpp`, it is made of `12x24rk.pcf` (Copyright 1989 by Sony
+  Corp., attribution license), `jiskan24.pcf` (public domain) and
+  `neep-iso8859-1-12x24.pcf` (Copyright Jim Knoble, GPL-2.0-or-later). The
+  original license texts have not been reviewed.
 - `hw/aica/sgc_if.cpp` (Reicast, GPL-2.0-or-later) for the CD-DA sector
   refill cadence. It credits Neill Corlett's Highly_Theoretical library for
   unrelated PLFO and FEG code.

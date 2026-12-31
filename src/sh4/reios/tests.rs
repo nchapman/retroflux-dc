@@ -336,6 +336,20 @@ fn boot_prefers_last_valid_settings_but_sysinfo_init_clears_them() {
     assert_eq!(r.cpu.r[0], 0xa010_0020);
 }
 
+#[cfg(bios_font)]
+#[test]
+fn the_font_that_the_bios_points_at_has_glyphs() {
+    let mut r = Rig::default();
+    r.bus.board = Board::with_boot_rom(Reios::boot_rom());
+    r.cpu.r[1] = 0;
+    r.call(0x8c00_1002).unwrap();
+    // 288 narrow glyphs of 36 bytes, an overbar and then ASCII from '!'. Two
+    // rows of 12 pixels take three bytes. These are the top four rows of 'A'.
+    let glyph = r.cpu.r[0] + 33 * 36 + 3;
+    let rows = [0, 1, 2, 3, 4, 5].map(|at| r.bus.read8(glyph + at).unwrap());
+    assert_eq!(rows, [0x00, 0x01, 0xf8, 0x3f, 0xc7, 0x0e]);
+}
+
 #[test]
 fn dma_rejects_unrepresentable_byte_counts_before_scheduling() {
     let mut r = Rig::default();
