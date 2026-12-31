@@ -1576,6 +1576,37 @@ fn a_wait_through_a_mapped_page_with_interrupts_blocked_is_passed_over() {
 }
 
 #[test]
+fn memory_in_a_page_where_data_was_found_is_reached_directly() {
+    let (_, mut board) = windows_ce_guest(CODE, &[9]);
+    let (page, phys) = (0x0050_0000, 0x0c30_0000);
+    map_page_to(&mut board, page, phys);
+    // Finding the page leaves a trace, so the first access has to do that.
+    assert_eq!(board.try_read32(page + 8), None);
+    assert!(!board.try_write32(page + 8, 1));
+    board.write32(page + 8, 0x8765_4321).unwrap();
+    assert_eq!(board.try_read32(page + 8), Some(0x8765_4321));
+    assert_eq!(board.try_read16(page + 10), Some(0x8765));
+    assert_eq!(board.try_read8(page + 9), Some(0x43));
+    assert_eq!(board.try_read64(page + 8), Some(0x8765_4321));
+    assert!(board.try_write8(page + 12, 0x11));
+    assert!(board.try_write16(page + 14, 0x2233));
+    assert_eq!(board.read32(page + 12).unwrap(), 0x2233_0011);
+    assert!(board.try_write64(page + 16, 0x0123_4567_89ab_cdef));
+    assert_eq!(board.read32(page + 20).unwrap(), 0x0123_4567);
+    // Not where that raises, nor where decoded code would change.
+    assert_eq!(board.try_read32(page + 2), None);
+    assert_eq!(board.try_read16(page + 1), None);
+    board.mark_code_word(phys + 8);
+    assert!(!board.try_write32(page + 8, 0));
+    // Nor in devices, or once translation is off.
+    map_page_to(&mut board, page + 0x1000, 0x005f_8000);
+    board.read32(page + 0x1000).unwrap();
+    assert_eq!(board.try_read32(page + 0x1000), None);
+    board.write32(0xff00_0010, 0).unwrap();
+    assert_eq!(board.try_read32(page + 8), None);
+}
+
+#[test]
 fn a_wait_can_read_a_part_of_what_it_stores() {
     // What a lap that reads the timer at R7 into R3 does besides, and whether
     // that is the same for all counts.

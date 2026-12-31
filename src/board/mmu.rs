@@ -548,6 +548,16 @@ impl Mmu {
         self.registers[MMUCR] & 1 != 0
     }
 
+    /// Where data at an aligned address is, if its page was found before, so
+    /// that `translate` changes nothing.
+    #[inline(always)]
+    pub(super) fn found_data(&self, addr: u32) -> Option<u32> {
+        if !self.mapped() || self.interprets {
+            return None;
+        }
+        Some(self.pages.data.get(addr >> 12)? | addr & 0xfff)
+    }
+
     pub(super) fn translate(
         &mut self,
         addr: u32,

@@ -495,40 +495,50 @@ impl Board {
             .then_some(addr as usize & MASK)
     }
 
-    /// Like `direct_ram`, but only if no decoded code can change.
+    /// Like `direct_ram`, for data only: also through a page where some was found.
     #[inline(always)]
-    fn direct_ram_mut(&self, addr: u32, size: u32) -> Option<usize> {
-        let at = self.direct_ram(addr, size)?;
+    fn data_ram(&self, addr: u32, size: u32) -> Option<usize> {
+        if let Some(at) = self.direct_ram(addr, size) {
+            return Some(at);
+        }
+        let phys = self.mmu.found_data(addr)?;
+        (phys & (AREA | UNTRANSLATED | (size - 1)) == RAM_AREA).then_some(phys as usize & MASK)
+    }
+
+    /// Like `data_ram`, but only if no decoded code can change.
+    #[inline(always)]
+    fn data_ram_mut(&self, addr: u32, size: u32) -> Option<usize> {
+        let at = self.data_ram(addr, size)?;
         let words = if size == 8 { 3 } else { 1 };
         (self.code.words[at >> 5] >> (at >> 2 & 7) & words == 0).then_some(at)
     }
 
     #[inline(always)]
     pub(crate) fn try_read8(&self, addr: u32) -> Option<u8> {
-        Some(self.ram[self.direct_ram(addr, 1)?])
+        Some(self.ram[self.data_ram(addr, 1)?])
     }
 
     #[inline(always)]
     pub(crate) fn try_read16(&self, addr: u32) -> Option<u16> {
-        let at = self.direct_ram(addr, 2)?;
+        let at = self.data_ram(addr, 2)?;
         Some(u16::from_le_bytes(self.ram.as_chunks().0[at / 2]))
     }
 
     #[inline(always)]
     pub(crate) fn try_read32(&self, addr: u32) -> Option<u32> {
-        let at = self.direct_ram(addr, 4)?;
+        let at = self.data_ram(addr, 4)?;
         Some(u32::from_le_bytes(self.ram.as_chunks().0[at / 4]))
     }
 
     #[inline(always)]
     pub(crate) fn try_read64(&self, addr: u32) -> Option<u64> {
-        let at = self.direct_ram(addr, 8)?;
+        let at = self.data_ram(addr, 8)?;
         Some(u64::from_le_bytes(self.ram.as_chunks().0[at / 8]))
     }
 
     #[inline(always)]
     pub(crate) fn try_write8(&mut self, addr: u32, value: u8) -> bool {
-        let Some(at) = self.direct_ram_mut(addr, 1) else {
+        let Some(at) = self.data_ram_mut(addr, 1) else {
             return false;
         };
         self.ram[at] = value;
@@ -537,7 +547,7 @@ impl Board {
 
     #[inline(always)]
     pub(crate) fn try_write16(&mut self, addr: u32, value: u16) -> bool {
-        let Some(at) = self.direct_ram_mut(addr, 2) else {
+        let Some(at) = self.data_ram_mut(addr, 2) else {
             return false;
         };
         self.ram.as_chunks_mut().0[at / 2] = value.to_le_bytes();
@@ -546,7 +556,7 @@ impl Board {
 
     #[inline(always)]
     pub(crate) fn try_write32(&mut self, addr: u32, value: u32) -> bool {
-        if let Some(at) = self.direct_ram_mut(addr, 4) {
+        if let Some(at) = self.data_ram_mut(addr, 4) {
             self.ram.as_chunks_mut().0[at / 4] = value.to_le_bytes();
             return true;
         }
@@ -559,7 +569,7 @@ impl Board {
 
     #[inline(always)]
     pub(crate) fn try_write64(&mut self, addr: u32, value: u64) -> bool {
-        if let Some(at) = self.direct_ram_mut(addr, 8) {
+        if let Some(at) = self.data_ram_mut(addr, 8) {
             self.ram.as_chunks_mut().0[at / 8] = value.to_le_bytes();
             return true;
         }
