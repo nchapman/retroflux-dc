@@ -30,6 +30,8 @@ pub(crate) fn compile(
         force_loop_bounding: false,
         // Keep the numbers that the source gives them.
         fake_missing_bindings: true,
+        // No device is asked for more. Without this, `pack4xU8` uses bytes.
+        capabilities: Some([spv::Capability::Shader].into_iter().collect()),
         ..Default::default()
     };
     // MoltenVK does not notice when a name means something in Metal.
@@ -68,19 +70,31 @@ mod tests {
     use super::*;
     use crate::shaders::{DECODE, DRAW, PRESENT, every_state};
 
+    /// Fails if this declares what no device was asked for.
+    fn check(code: &[u32]) {
+        const OP_CAPABILITY: u32 = 17 | 2 << 16;
+        // They come first, after a header of five words.
+        let (pairs, _) = code[5..].as_chunks::<2>();
+        let declared: Vec<_> = pairs
+            .iter()
+            .take_while(|op| op[0] == OP_CAPABILITY)
+            .map(|op| op[1])
+            .collect();
+        assert_eq!(declared, [spv::Capability::Shader as u32]);
+    }
+
     #[test]
-    fn every_shader_compiles_for_every_state() {
+    fn every_shader_compiles_for_every_state_without_optional_features() {
         for constants in every_state() {
             for (stage, entry) in [
                 (ShaderStage::Vertex, "vertex"),
                 (ShaderStage::Fragment, "fragment"),
             ] {
-                let code = compile(&DRAW, stage, entry, &constants).unwrap();
-                assert!(!code.is_empty());
+                check(&compile(&DRAW, stage, entry, &constants).unwrap());
             }
         }
-        compile(&DECODE, ShaderStage::Compute, "decode", &[]).unwrap();
-        compile(&PRESENT, ShaderStage::Vertex, "vertex", &[]).unwrap();
-        compile(&PRESENT, ShaderStage::Fragment, "fragment", &[]).unwrap();
+        check(&compile(&DECODE, ShaderStage::Compute, "decode", &[]).unwrap());
+        check(&compile(&PRESENT, ShaderStage::Vertex, "vertex", &[]).unwrap());
+        check(&compile(&PRESENT, ShaderStage::Fragment, "fragment", &[]).unwrap());
     }
 }
