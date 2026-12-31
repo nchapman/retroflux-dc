@@ -352,6 +352,62 @@ fn translation_hits_misses_permissions_and_invalidation() {
 }
 
 #[test]
+fn a_page_found_before_is_looked_for_again_once_anything_changes() {
+    use crate::snapshot::Field;
+    // Store queues, which no guest needs to map any other page for.
+    const QUEUE: u32 = 0xe000_0000;
+    let map = |b: &mut Board, tag: u32| {
+        b.write32(CCN, tag).unwrap();
+        b.write32(CCN + 4, 0x0c00_0174).unwrap();
+        b.cache(0x38, 0).unwrap();
+    };
+    let mapped = || {
+        let mut b = Board::default();
+        b.write32(CCN + 16, 1).unwrap();
+        map(&mut b, QUEUE | 1);
+        for _ in 0..2 {
+            assert_eq!(b.write32(QUEUE, 1), Ok(()));
+        }
+        b
+    };
+    // Another address space, a flush, and an entry that is no longer valid.
+    let mut b = mapped();
+    b.write32(CCN, 2).unwrap();
+    assert_eq!(b.write32(QUEUE, 1), Err(Fault::TlbWrite));
+    let mut b = mapped();
+    b.write32(CCN + 16, 5).unwrap();
+    assert_eq!(b.write32(QUEUE, 1), Err(Fault::TlbWrite));
+    let mut b = mapped();
+    b.write32(0xf600_0000, QUEUE | 1).unwrap();
+    assert_eq!(b.write32(QUEUE, 1), Err(Fault::TlbWrite));
+    // A second entry for the same page. URC has moved on to another.
+    let mut b = mapped();
+    map(&mut b, QUEUE | 1);
+    assert_eq!(b.write32(QUEUE, 1), Err(Fault::Unsupported));
+    // A restored state, which loads over a copy of what is running.
+    let mut b = mapped();
+    let mut bytes = vec![0; Board::default().mmu.size()];
+    let empty = {
+        let mut b = Board::default();
+        b.write32(CCN + 16, 1).unwrap();
+        b.write32(CCN, 1).unwrap();
+        b.mmu
+    };
+    empty
+        .save(&mut retroflux_state::Writer::new(&mut bytes[..]))
+        .unwrap();
+    b.mmu
+        .load(&mut retroflux_state::Reader::new(&bytes[..]))
+        .unwrap();
+    assert_eq!(b.write32(QUEUE, 1), Err(Fault::TlbWrite));
+    // Each look still moves on where the next entry goes.
+    let mut b = mapped();
+    let before = b.read32(CCN + 16).unwrap();
+    b.write32(QUEUE, 1).unwrap();
+    assert_eq!(b.read32(CCN + 16), Ok(before + (1 << 10)));
+}
+
+#[test]
 fn timer_underflow_priority_clear_and_checkpoint() {
     let mut b = Board::default();
     b.write16(0xffd0_0004, 0x5600).unwrap();

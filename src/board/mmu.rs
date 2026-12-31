@@ -85,6 +85,9 @@ struct Pages {
     /// Where data was found, by page number. Generated code looks here first,
     /// whatever the address space and what it may do there.
     data: DataPages,
+    /// The page, address space and entry of the last match in the UTLB, until
+    /// any entry there changes.
+    matched: Option<(u32, Option<u8>, Entry)>,
 }
 
 /// Physical pages by page number, for the lower half of the address space.
@@ -215,6 +218,7 @@ impl crate::snapshot::Field for Pages {
             self.known.insert(key, data);
         }
         self.data = DataPages::default();
+        self.matched = None;
         for _ in 0..found {
             let (page, phys) = (r.read()?, r.read::<u32>()?);
             let ordered = self.data.used.last().is_none_or(|&last| last < page);
@@ -317,6 +321,7 @@ impl Mmu {
             return Err(Fault::Illegal);
         }
         let index = (self.registers[MMUCR] >> 10) & 63;
+        self.pages.matched = None;
         self.unified[index as usize] = Entry {
             tag: self.registers[PTEH],
             data: self.registers[1],
@@ -347,6 +352,7 @@ impl Mmu {
         }
     }
     pub(super) fn write_array(&mut self, addr: u32, value: u32) {
+        self.pages.matched = None;
         let i = (addr >> 8) as usize;
         let unified = addr & 0x0400_0000 != 0;
         if addr >> 24 == 0xf6 && addr & 128 != 0 {
@@ -400,6 +406,12 @@ impl Mmu {
         let boundary = (control >> 18) & 63;
         self.registers[MMUCR] = (control & !0xfc00) | if next == boundary { 0 } else { next << 10 };
         let asid = self.asid();
+        // Pages of 1 KiB are the smallest.
+        if let Some((page, space, entry)) = self.pages.matched
+            && (page, space) == (addr >> 10, asid)
+        {
+            return Ok(entry);
+        }
         let mut matches = self.unified.iter().filter(|e| e.matches(addr, asid));
         let entry = matches.next().ok_or(if write {
             Fault::TlbWrite
@@ -409,6 +421,7 @@ impl Mmu {
         if matches.next().is_some() {
             return Err(Fault::Unsupported);
         }
+        self.pages.matched = Some((addr >> 10, asid, *entry));
         Ok(*entry)
     }
 
@@ -503,6 +516,7 @@ impl Mmu {
         self.registers[PTEH] = entry.tag;
         self.registers[PTEL] = data;
         self.registers[PTEA] = 0;
+        self.pages.matched = None;
         self.unified[(self.registers[MMUCR] >> 10 & 63) as usize] = entry;
         self.pages.add(entry);
     }
