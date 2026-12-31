@@ -98,10 +98,10 @@ impl Board {
             .as_ref()
             .map_or(u32::MAX, |fw| fw.bios.cycles_to_dma())
     }
-    pub(crate) fn clock_bios(&mut self, cycles: u32) -> Result<(), Fault> {
+    pub(crate) fn clock_bios(&mut self, cycles: u32, dispatch: bool) -> Result<(), Fault> {
         if self.firmware.is_none() {
             return Ok(());
         }
-        self.with_bios(|bios, bus| bios.advance(cycles, bus))
+        self.with_bios(|bios, bus| bios.advance(cycles, dispatch, bus))
     }
 }

@@ -37,6 +37,7 @@ pub(super) struct Server {
     callback: u32,
     argument: u32,
     dma_done: bool,
+    /// One more than the cycles until DMA brings more sectors, or zero without any.
     deadline: u32,
     mode: [u32; 4],
 }
@@ -284,7 +285,7 @@ impl Server {
                         left: b,
                         total: b,
                     };
-                    self.deadline = delay(b);
+                    self.deadline = delay(b) + 1;
                     return Ok(());
                 }
             }
@@ -400,15 +401,23 @@ impl Server {
     }
 
     pub(super) fn cycles_to_dma(&self) -> u32 {
-        match self.deadline {
-            0 => u32::MAX,
-            deadline => deadline,
-        }
+        self.deadline.checked_sub(1).unwrap_or(u32::MAX)
     }
 
-    pub(super) fn advance(&mut self, mut cycles: u32, bus: &mut impl GdBus) -> Result<(), Fault> {
-        while self.deadline != 0 && cycles >= self.deadline {
-            cycles -= self.deadline;
+    /// Bring what is due within some cycles, and just at the end of them only
+    /// if the devices `dispatch` then.
+    pub(super) fn advance(
+        &mut self,
+        mut cycles: u32,
+        dispatch: bool,
+        bus: &mut impl GdBus,
+    ) -> Result<(), Fault> {
+        loop {
+            let left = self.cycles_to_dma();
+            if left > cycles || left == cycles && !dispatch {
+                break;
+            }
+            cycles -= left;
             let stream = &mut self.stream;
             let count = stream.left.min(5);
             sectors_to(
@@ -423,11 +432,13 @@ impl Server {
             stream.left -= count;
             self.current = stream.fad;
             self.result[2] = (stream.total - stream.left) * 2048;
-            self.deadline = delay(stream.left);
             if stream.left == 0 {
                 bus.drive().hle_dma_complete();
                 self.state = State::Complete;
                 self.command = 0;
+                self.deadline = 0;
+            } else {
+                self.deadline = delay(stream.left) + 1;
             }
         }
         self.deadline = self.deadline.saturating_sub(cycles);

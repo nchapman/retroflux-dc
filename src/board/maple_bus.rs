@@ -85,12 +85,12 @@ impl Board {
         }
     }
 
-    pub(super) fn advance_maple(&mut self, cycles: u32) {
+    pub(super) fn advance_maple(&mut self, cycles: u32, dispatch: bool) {
         if self.holly.reg(0x6c18) == 0 {
             return;
         }
         self.maple_delay = self.maple_delay.saturating_sub(cycles);
-        if self.maple_delay != 0 {
+        if self.maple_delay != 0 || !dispatch {
             return;
         }
         self.holly.set(0x6c18, 0);

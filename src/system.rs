@@ -551,9 +551,10 @@ impl Dreamcast {
 
     /// The same without the interrupt.
     fn reach_deadline(&mut self, stop_at_field: bool) -> Result<bool, String> {
+        let dispatch = self.board.dispatches(SLICE as u32);
         let field_end = self.board.advance_slice(SLICE as u32);
         self.board
-            .clock_bios(SLICE as u32)
+            .clock_bios(SLICE as u32, dispatch)
             .map_err(|fault| format!("REIOS DMA {fault:?} at tick {}", self.ticks))?;
         let deadline = self.next_slice;
         self.next_slice = deadline.checked_add(SLICE).ok_or("guest clock exhausted")?;

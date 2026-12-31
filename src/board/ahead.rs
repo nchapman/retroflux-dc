@@ -120,7 +120,7 @@ impl Board {
         #[cfg(test)]
         PASSED.set(PASSED.get() + cycles / 448);
         self.advance_devices(cycles, false);
-        self.clock_bios(cycles)
+        self.clock_bios(cycles, false)
     }
 
     /// The interpreter is about to run, `start` cycles after the last update of

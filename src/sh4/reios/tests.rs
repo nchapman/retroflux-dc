@@ -188,7 +188,7 @@ fn dma_deadlines_and_progress_survive_clone() {
     assert_eq!(r.request(17, [300, 6, DATA, 0]), 2);
     assert_eq!(r.gd(1, 2, RESULT), 1);
     r.gd(2, 0, 0);
-    r.bios.advance(999999, &mut r.bus).unwrap();
+    r.bios.advance(999999, true, &mut r.bus).unwrap();
     assert_eq!(r.bus.read8(DATA).unwrap(), 0);
     let restored = Rig {
         bios: r.bios.clone(),
@@ -196,10 +196,10 @@ fn dma_deadlines_and_progress_survive_clone() {
         bus: r.bus.clone(),
     };
     for mut r in [r, restored] {
-        r.bios.advance(1, &mut r.bus).unwrap();
+        r.bios.advance(1, true, &mut r.bus).unwrap();
         assert_eq!(r.gd(1, 2, RESULT), 1);
         assert_eq!(r.bus.read32(RESULT + 8).unwrap(), 10240);
-        r.bios.advance(4096, &mut r.bus).unwrap();
+        r.bios.advance(4096, true, &mut r.bus).unwrap();
         assert_eq!(r.gd(1, 3, RESULT), 0);
         assert_eq!(r.gd(1, 2, RESULT), 2);
         assert_eq!(r.bus.read32(RESULT + 8).unwrap(), 12288);

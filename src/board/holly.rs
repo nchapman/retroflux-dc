@@ -7,6 +7,7 @@ pub(super) struct Holly {
     seconds: u32,
     rtc_phase: u32,
     rtc_enabled: bool,
+    /// One more than the cycles until sound DMA ends, or zero without any.
     pub(super) sound_delay: u32,
     sound_poll: bool,
 }
@@ -125,17 +126,15 @@ impl Holly {
         }
     }
     pub(super) fn cycles_to_sound_end(&self) -> u32 {
-        match self.sound_delay {
-            0 => u32::MAX,
-            delay => delay,
-        }
+        self.sound_delay.checked_sub(1).unwrap_or(u32::MAX)
     }
-    pub(super) fn advance(&mut self, cycles: u32) {
-        if self.sound_delay != 0 {
-            self.sound_delay = self.sound_delay.saturating_sub(cycles);
-            if self.sound_delay == 0 {
-                self.finish_sound();
-            }
+    pub(super) fn advance(&mut self, cycles: u32, dispatch: bool) {
+        let left = self.cycles_to_sound_end();
+        if left < cycles || left == cycles && dispatch {
+            self.sound_delay = 0;
+            self.finish_sound();
+        } else if self.sound_delay != 0 {
+            self.sound_delay -= cycles;
         }
         let elapsed = u64::from(self.rtc_phase) + u64::from(cycles);
         if elapsed >= u64::from(CLOCK) {

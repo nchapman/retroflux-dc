@@ -68,9 +68,9 @@ fn a_finished_command_ends_the_wait() {
     let (mut cpu, mut board) = waiting();
     step(&mut cpu, &mut board, 22);
     let lap = board.lap(&cpu, 0).unwrap();
-    board.clock_bios(4095).unwrap();
+    board.clock_bios(4095, true).unwrap();
     assert!(board.undisturbed(&lap, 0));
-    board.clock_bios(1).unwrap();
+    board.clock_bios(1, true).unwrap();
     assert!(!board.undisturbed(&lap, 0));
     // The poll that is told so also takes the command off the server.
     assert!(board.lap(&cpu, 0).is_none());
@@ -80,12 +80,35 @@ fn a_finished_command_ends_the_wait() {
 }
 
 #[test]
+fn sectors_due_at_the_end_of_a_slice_wait_unless_another_device_is_due() {
+    // One sector takes 4096 cycles.
+    let left = 448;
+    for other in [false, true] {
+        let (mut cpu, mut board) = waiting();
+        step(&mut cpu, &mut board, 22);
+        board.clock_bios(4096 - left, true).unwrap();
+        if other {
+            // Just short of the first sample.
+            board.advance(4500);
+        }
+        let mut slice = || {
+            let dispatch = board.dispatches(left);
+            board.clock_bios(left, dispatch).unwrap();
+            board.advance_slice(left);
+            board.read32(DATA).unwrap() != 0
+        };
+        assert_eq!(slice(), other);
+        assert!(slice());
+    }
+}
+
+#[test]
 fn dma_reaches_memory_while_the_guest_is_in_user_mode() {
     let (mut cpu, mut board) = waiting();
     step(&mut cpu, &mut board, 22);
     board.status(0);
     assert_eq!(board.read32(DATA | 0xa000_0000), Err(Fault::Read));
-    board.clock_bios(4096).unwrap();
+    board.clock_bios(4096, true).unwrap();
     assert_eq!(board.read32(DATA | 0xa000_0000), Err(Fault::Read));
     board.status(0x4000_0000);
     let mut sector = [0; 2048];
@@ -126,7 +149,7 @@ fn a_read_goes_on_where_a_missing_page_stopped_it() {
     for command in [0x10, 0x27] {
         let (mut cpu, mut board) = waiting();
         step(&mut cpu, &mut board, 22);
-        board.clock_bios(4096).unwrap();
+        board.clock_bios(4096, true).unwrap();
         step(&mut cpu, &mut board, 11);
         let call = |cpu: &mut Cpu, board: &mut Board, args: [u32; 4]| {
             cpu.pc = VECTOR + 2;

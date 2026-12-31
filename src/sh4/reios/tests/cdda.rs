@@ -43,7 +43,7 @@ fn bios_play_feeds_aica_and_restores_mid_sector() {
     command(&mut b, 0x15, [151, 152, 0x12346, 0]);
     b.advance(TICK);
     assert_eq!(b.sound.drain_audio().next(), Some([0x202; 2]));
-    b.clock_bios(200_000_000).unwrap();
+    b.clock_bios(200_000_000, true).unwrap();
     assert_eq!(status(&mut b), [0x1234503, 2, 0x1000_0097, 1]);
     let mut bytes = vec![0; b.size()];
     let mut w = Writer::new(bytes.as_mut_slice());

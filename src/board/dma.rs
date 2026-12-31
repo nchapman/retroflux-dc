@@ -312,7 +312,6 @@ impl Board {
         if length <= 128 {
             self.holly.finish_sound();
         } else {
-            // UpdateSystem_INTC dispatches only after crossing the deadline.
             self.holly.sound_delay = length * 4 + 1;
         }
     }

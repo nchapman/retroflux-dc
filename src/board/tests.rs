@@ -422,7 +422,7 @@ fn sound_dma_completion_deadline() {
     }
     b.write32(SB + 0x6910, 1 << 15).unwrap();
     assert_eq!(b.read32(0x00800000).unwrap(), 456);
-    b.advance(1024);
+    b.advance(1023);
     assert_eq!(b.interrupt(), None);
     b.advance(1);
     assert_eq!(b.interrupt(), Some((2, 0x3a0)));
@@ -762,6 +762,37 @@ fn spg_waits_past_zero_unless_an_earlier_sound_tick_dispatches_the_slice() {
         b.advance_slice(448);
     }
     assert_eq!(b.pvr.read(0x10c) & 1023, 1);
+}
+
+#[test]
+fn sound_dma_ends_with_a_slice_only_if_another_device_is_due() {
+    for (samples_due, done) in [(false, false), (true, true)] {
+        let mut b = Board::default();
+        if samples_due {
+            b.advance(4500);
+        }
+        b.holly.sound_delay = 448 + 1;
+        b.advance_slice(448);
+        assert_eq!(b.holly.sound_delay == 0, done);
+        b.advance_slice(448);
+        assert_eq!(b.holly.sound_delay, 0);
+    }
+}
+
+#[test]
+fn controllers_answer_at_the_end_of_a_slice_only_if_another_device_is_due() {
+    for (samples_due, done) in [(false, false), (true, true)] {
+        let mut b = maple_poll();
+        if samples_due {
+            b.advance(4500);
+        }
+        b.write32(SB + 0x6c18, 1).unwrap();
+        b.maple_delay = 448;
+        b.advance_slice(448);
+        assert_eq!(b.holly.reg(0x6c18) == 0, done);
+        b.advance_slice(448);
+        assert_eq!(b.holly.reg(0x6c18), 0);
+    }
 }
 
 #[test]

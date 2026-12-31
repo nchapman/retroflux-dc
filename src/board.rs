@@ -162,16 +162,24 @@ impl Board {
         self.advance_devices(cycles, true);
     }
 
-    /// UpdateSystem_INTC dispatches only after the first deadline goes
-    /// negative. Once awake, sh4_sched_tick includes ties at the endpoint.
     #[cfg(test)]
     pub(crate) fn drive_dma_active(&self) -> bool {
         self.drive.dma_active()
     }
 
+    /// Whether a device is due before the end of a slice. As in Flycast's
+    /// UpdateSystem_INTC and sh4_sched_tick, those due just at the end only get
+    /// their turn if so, and otherwise wait for the next slice.
+    pub(crate) fn dispatches(&self, cycles: u32) -> bool {
+        self.sound.cycles_to_sample() < cycles
+            || self.pvr.cycles_to_callback() < cycles
+            || self.cycles_to_maple() < cycles
+            || self.holly.cycles_to_sound_end() < cycles
+            || self.cycles_to_bios() < cycles
+    }
+
     pub(crate) fn advance_slice(&mut self, cycles: u32) -> bool {
-        let dispatch =
-            self.sound.cycles_to_sample() < cycles || self.pvr.cycles_to_callback() < cycles;
+        let dispatch = self.dispatches(cycles);
         let field = dispatch && self.pvr.cycles_to_field_end() <= cycles;
         self.advance_devices(cycles, dispatch);
         field
@@ -200,8 +208,8 @@ impl Board {
         self.sample_sound_irq();
         self.chip.advance(cycles);
         self.maple.advance_motor(cycles);
-        self.advance_maple(cycles);
-        self.holly.advance(cycles);
+        self.advance_maple(cycles, dispatch);
+        self.holly.advance(cycles, dispatch);
         let edges = self.pvr.advance_scheduled(cycles, dispatch, &mut self.vram);
         if edges & 16 != 0 {
             self.maple_vblank();
