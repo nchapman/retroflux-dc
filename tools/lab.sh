@@ -20,7 +20,7 @@ if [ -n "${RETROFLUX_LAB:-}" ]; then
     exec "$RETROFLUX_LAB" "$@"
 fi
 
-rev=c86a574b6047672bc5b430201db75924fea4866c
+rev=89f5a67b81629aa1133f30fd260a24df1c7f2566
 cache="${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}"
 case "$cache" in
     /*) ;;
@@ -29,7 +29,7 @@ esac
 root="$cache/retroflux/lab/$rev"
 lab="$root/bin/retroflux-lab"
 if [ ! -x "$lab" ]; then
-    (umask 077; cargo install --locked --root "$root" --git https://github.com/nchapman/retroflux.git \
+    (umask 077; cargo install --locked --root "$root" --git https://github.com/nchapman/retroflux-sdk.git \
         --rev "$rev" retroflux-lab)
 fi
 exec "$lab" "$@"

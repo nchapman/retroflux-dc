@@ -23,7 +23,7 @@ symlink) and review from the private regression archive. Link only the discs:
 ```sh
 (
   set -eu
-  src=../retroflux/regressions/dc
+  src=../retroflux-sdk/regressions/dc
   work=.retroflux/macos/gameplay/shared-dc
   mkdir -p .retroflux/macos/gameplay
   mkdir "$work"
@@ -145,8 +145,9 @@ Use a trusted sibling SDK checkout at `ba259c18b45d70130eb466f9e8d1089bd0a406c7`
 with the Mac loader. From the port root in Bash:
 
 ```bash
-(cd ../retroflux && cargo build --locked --release -p retroflux -p retroflux-lab)
-export RETROFLUX_LAB="$PWD/../retroflux/target/release/retroflux-lab"
+(cd ../retroflux && cargo build --locked --release -p retroflux)
+(cd ../retroflux-sdk && cargo build --locked --release -p retroflux-lab)
+export RETROFLUX_LAB="$PWD/../retroflux-sdk/target/release/retroflux-lab"
 export PATH="$PWD/../retroflux/target/release:$PATH"
 mise run build:export
 mise run lab -- conformance --core target/release/libretroflux_dc_libretro.dylib
