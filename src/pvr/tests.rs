@@ -1220,6 +1220,54 @@ fn linear_minification_spreads_two_samples_along_the_major_axis() {
 }
 
 #[test]
+fn linear_minification_follows_the_diagonal_of_a_slanted_footprint() {
+    // GL 4.1, 2x anisotropy: red columns on both sides of a black one. A step
+    // right is 1.5 texels, and a step down is one right and one down. The taps
+    // are 94/256 of a texel to the sides, and not 48/256 as along the longer.
+    let (mut p, mut v) = setup();
+    init(&mut p, &mut v);
+    if filters_itself(&mut p) {
+        return;
+    }
+    regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+    for row in 0..8 {
+        for column in [0, 2] {
+            let at = 0x40000 + 2 * (row * 128 + column);
+            v[at..at + 2].copy_from_slice(&0xf800u16.to_le_bytes());
+        }
+    }
+    let header = [
+        0x80000008,
+        7 << 29,
+        REPLACE | 0x2020,
+        0x0c008000,
+        0,
+        0,
+        0,
+        0,
+    ];
+    send(&mut p, &mut v, header);
+    for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.)] {
+        let u = (1.5 + (x - 0.5) * 1.5 + (y - 0.5)) / 128.;
+        let vertex = [
+            if y == 0. { 0xe0000000 } else { 0xf0000000 },
+            x.to_bits(),
+            y.to_bits(),
+            1f32.to_bits(),
+            u.to_bits(),
+            (y / 8.).to_bits(),
+            0xffffffff,
+            0,
+        ];
+        send(&mut p, &mut v, vertex);
+    }
+    send(&mut p, &mut v, [0; 8]);
+    render(&mut p, &mut v);
+    let red = p.image().unwrap().pixels[0] >> 16 & 255;
+    assert!(red.abs_diff(94) <= 1, "{red}");
+}
+
+#[test]
 fn linear_filter_weighs_unquantized_channels() {
     let (mut p, mut v) = setup();
     let tolerance = u8::from(filters_itself(&mut p));

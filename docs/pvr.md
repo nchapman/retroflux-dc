@@ -220,9 +220,15 @@ Filtered samples are rounded as the reference's sampler does it. Measured with
 GL 4.1 on an M4 Max over 65536 random points: weights have 8 bits, the four
 products are summed and rounded once, to steps of 1/4080 for 4- and 8-bit
 channels and 1-bit alpha, 1/4092 for 5-bit and 1/4095 for 6-bit ones. The last
-two differ in fewer than 4 of 10000 samples, close to ties. Where two taps go
-at ratios between 1 and 2 is not matched yet. Palettes that Flycast looks up in
-its shader get one tap, full weights and no rounding.
+two differ in fewer than 4 of 10000 samples, close to ties. Palettes that
+Flycast looks up in its shader get one tap, full weights and no rounding.
+
+The recordings set `reicast_anisotropic_filtering=4`, which is 2x: Flycast's
+libretro options hold the position in the list of choices, not the number. The
+two taps follow the longest of four steps in texels: one pixel right, one down,
+and both diagonals times 0.6875. That factor is a fit to 1500 random footprints,
+of which 1132 have both taps within 2/256 of a texel. The rest are not matched
+yet, and neither is the level of detail of 225 of them, by more than 0.02.
 
 `retroflux_dc_screen_copy` decides whether a rendered screen also goes to VRAM.
 It does by default, as on the console. Flycast only does that with framebuffer

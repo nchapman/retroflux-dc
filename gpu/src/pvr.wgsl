@@ -105,8 +105,13 @@ fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch
     if simple { return blend(tsp, base, colors(base), place, uv * size - 0.5); }
     let x = dx * size;
     let y = dy * size;
-    let along_x = dot(x, x) >= dot(y, y);
-    let axis = select(y, x, along_x);
+    // The longest of both steps and of the diagonals, scaled down, as fitted to
+    // what GL 4.1 does on an M4 Max.
+    var axis = x;
+    for (var i = 0u; i < 3u; i++) {
+        let other = array<vec2f, 3>(y, (x + y) * 0.6875, (x - y) * 0.6875)[i];
+        if dot(other, other) > dot(axis, axis) { axis = other; }
+    }
     let major = length(axis);
     if !(major > 1.0) || major > 1e18 {
         return rounded(base, bilinear(tsp, base, place, uv));
