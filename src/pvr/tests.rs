@@ -1099,7 +1099,8 @@ fn gouraud_modulation_retains_projected_color_until_after_texture_product() {
     );
     render(&mut p, &mut v);
     let pixel = p.image().unwrap().pixels[0];
-    let tolerance = u8::from(filters_itself(&mut p));
+    // Exactly 212.5.
+    let tolerance = u8::from(!BREAKS_TIES_LIKE_APPLE || filters_itself(&mut p));
     assert!(alike(pixel, 0xffd5d5d5, tolerance), "{pixel:08x}");
 }
 
