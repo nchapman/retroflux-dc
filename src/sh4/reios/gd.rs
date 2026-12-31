@@ -1,6 +1,6 @@
 //! Single-request BIOS GD server. Command completion is consumed by polling,
 //! independent of the drive's packet interface and of DMA transfer callbacks.
-use super::{Bus, Cpu, ERROR, Fault, GdBus, sectors};
+use super::{Bus, Cpu, ERROR, Fault, GdBus, sectors, sectors_to};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -252,7 +252,22 @@ impl Server {
         match self.command {
             0x10 => {
                 let size = b.checked_mul(2048).ok_or(Fault::Read)?;
-                sectors(bus, fad, size, c)?;
+                // A missing page ends the call, and the guest repeats it.
+                if self.stream.total == 0 {
+                    self.stream = Stream {
+                        fad,
+                        offset: c,
+                        left: b,
+                        total: b,
+                    };
+                }
+                let stream = &mut self.stream;
+                while stream.left != 0 {
+                    sectors(bus, stream.fad, 2048, stream.offset)?;
+                    stream.fad += 1;
+                    stream.offset = stream.offset.wrapping_add(2048);
+                    stream.left -= 1;
+                }
                 self.current = (fad + b).wrapping_sub(1);
                 self.result[2] = size;
                 bus.drive().hle_audio(self.command, self.args);
@@ -345,28 +360,28 @@ impl Server {
 
     fn chunk(&mut self, dma: bool, cpu: &mut Cpu, bus: &mut impl GdBus) -> Result<(), Fault> {
         let stream = &mut self.stream;
-        let mut dest = if dma {
-            physical(self.args[0])
-        } else {
-            self.args[0]
-        };
-        let mut left = self.args[1].min(stream.left);
+        // The guest repeats a call that a missing page ended. Keep what is
+        // left of it in the arguments, in step with the stream.
+        let [dest, left, ..] = &mut self.args;
+        *left = (*left).min(stream.left);
         let mut sector = [0; 2048];
-        while left != 0 {
+        while *left != 0 {
             bus.read_sector(stream.fad, &mut sector)?;
-            let size = left.min(2048 - stream.offset);
-            bus.write_all(
-                dest,
-                &sector[stream.offset as usize..(stream.offset + size) as usize],
-            )?;
+            let size = (*left).min(2048 - stream.offset);
+            let bytes = &sector[stream.offset as usize..(stream.offset + size) as usize];
+            if dma {
+                bus.dma_write(*dest, bytes)?;
+            } else {
+                bus.write_all(*dest, bytes)?;
+            }
             stream.left -= size;
             stream.offset += size;
             if stream.offset == 2048 {
                 stream.offset = 0;
                 stream.fad += 1;
             }
-            dest = dest.wrapping_add(size);
-            left -= size;
+            *dest = dest.wrapping_add(size);
+            *left -= size;
         }
         if dma {
             self.result[2] = 2048;
@@ -396,7 +411,13 @@ impl Server {
             cycles -= self.deadline;
             let stream = &mut self.stream;
             let count = stream.left.min(5);
-            sectors(bus, stream.fad, count * 2048, physical(stream.offset))?;
+            sectors_to(
+                bus,
+                stream.fad,
+                count * 2048,
+                stream.offset,
+                GdBus::dma_write,
+            )?;
             stream.fad += count;
             stream.offset = stream.offset.wrapping_add(count * 2048);
             stream.left -= count;
@@ -416,9 +437,4 @@ impl Server {
 
 fn delay(count: u32) -> u32 {
     if count > 5 { 1_000_000 } else { count * 4096 }
-}
-
-// Use the untranslated P2 window for physical DMA on the CPU bus.
-fn physical(addr: u32) -> u32 {
-    0xa000_0000 | (addr & 0x1fff_ffff)
 }

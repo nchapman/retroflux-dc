@@ -71,6 +71,9 @@ impl GdBus for Image {
         }
         Ok(())
     }
+    fn dma_write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), Fault> {
+        self.board.dma_write(addr, bytes)
+    }
     fn dma_irq(&mut self, raised: bool) {
         self.irq = raised;
     }

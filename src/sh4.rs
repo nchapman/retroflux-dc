@@ -63,18 +63,31 @@ impl Fault {
 }
 
 /// See [`Bus::write_all`].
-pub(crate) fn write_each(bus: &mut impl Bus, mut addr: u32, mut bytes: &[u8]) -> Result<(), Fault> {
+pub(crate) fn write_each(bus: &mut impl Bus, addr: u32, bytes: &[u8]) -> Result<(), Fault> {
+    store_each(addr, bytes, |addr, size, value| match size {
+        4 => bus.write32(addr, value),
+        2 => bus.write16(addr, value as u16),
+        _ => bus.write8(addr, value as u8),
+    })
+}
+
+/// Split bytes in a row into the widest aligned stores: address, size, value.
+pub(crate) fn store_each(
+    mut addr: u32,
+    mut bytes: &[u8],
+    mut store: impl FnMut(u32, usize, u32) -> Result<(), Fault>,
+) -> Result<(), Fault> {
     while !bytes.is_empty() {
         let n = if addr & 3 == 0 && bytes.len() >= 4 {
-            bus.write32(addr, u32::from_le_bytes(bytes.as_chunks::<4>().0[0]))?;
             4
         } else if addr & 1 == 0 && bytes.len() >= 2 {
-            bus.write16(addr, u16::from_le_bytes([bytes[0], bytes[1]]))?;
             2
         } else {
-            bus.write8(addr, bytes[0])?;
             1
         };
+        let mut word = [0; 4];
+        word[..n].copy_from_slice(&bytes[..n]);
+        store(addr, n, u32::from_le_bytes(word))?;
         bytes = &bytes[n..];
         addr = addr.wrapping_add(n as u32);
     }

@@ -14,6 +14,9 @@ pub(crate) trait GdBus: Bus {
     fn read_sector(&mut self, fad: u32, data: &mut [u8; 2048]) -> Result<(), Fault> {
         self.drive().read_sector(fad, data).map_err(|_| Fault::Read)
     }
+    /// Store what a DMA transfers. It takes physical addresses, whatever the
+    /// CPU's mode and translation are at that moment.
+    fn dma_write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), Fault>;
     fn dma_irq(&mut self, _raised: bool) {}
 }
 
@@ -91,6 +94,18 @@ impl Reios {
 }
 
 fn sectors(bus: &mut impl GdBus, fad: u32, size: u32, dest: u32) -> Result<(), Fault> {
+    sectors_to(bus, fad, size, dest, |bus, addr, bytes| {
+        bus.write_all(addr, bytes)
+    })
+}
+
+fn sectors_to<B: GdBus>(
+    bus: &mut B,
+    fad: u32,
+    size: u32,
+    dest: u32,
+    store: impl Fn(&mut B, u32, &[u8]) -> Result<(), Fault>,
+) -> Result<(), Fault> {
     let mut sector = [0; 2048];
     for offset in (0..size).step_by(2048) {
         bus.read_sector(
@@ -98,7 +113,7 @@ fn sectors(bus: &mut impl GdBus, fad: u32, size: u32, dest: u32) -> Result<(), F
             &mut sector,
         )?;
         let len = (size - offset).min(2048) as usize;
-        bus.write_all(dest.wrapping_add(offset), &sector[..len])?;
+        store(bus, dest.wrapping_add(offset), &sector[..len])?;
     }
     Ok(())
 }

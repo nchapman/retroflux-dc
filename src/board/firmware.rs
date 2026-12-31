@@ -1,6 +1,6 @@
 //! Route BIOS accesses through the same bus as guest instructions. The packet
 //! engine and BIOS operate on the same mounted drive and CD-DA transport.
-use super::Board;
+use super::{Board, ram::RAM_AREA};
 use crate::gdrom::Drive;
 use crate::sh4::{
     Cpu, Fault,
@@ -15,6 +15,19 @@ pub(super) struct Firmware {
 impl GdBus for Board {
     fn drive(&mut self) -> &mut Drive {
         &mut self.drive
+    }
+    fn dma_write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), Fault> {
+        let addr = addr & 0x1fff_ffff;
+        let last = addr as usize + bytes.len().saturating_sub(1);
+        if addr >> 26 == RAM_AREA >> 26 && last >> 26 == RAM_AREA as usize >> 26 {
+            self.store_ram_all(addr, bytes);
+            return Ok(());
+        }
+        crate::sh4::store_each(addr, bytes, |addr, size, value| {
+            self.sync(addr, Some(value))?;
+            self.store(addr, size, value);
+            Ok(())
+        })
     }
     fn dma_irq(&mut self, raised: bool) {
         let normal = self.holly.reg(0x6900) & !(1 << 14);
