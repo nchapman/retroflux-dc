@@ -1959,11 +1959,45 @@ fn what_is_nearer_than_the_depth_buffer_reaches_is_drawn_in_front() {
         t
     };
     let mut p = sized([2, 2]);
-    let s = draw(&mut p, vec![at(3.3e17, 0.25), at(1e6, 0.5)]);
+    let s = draw(&mut p, vec![at(3.3e17, 0.25), at(1e5, 0.5)]);
     assert_eq!(s.pixels[0] & 255, 0x40);
     // All of them are as near as can be, so the last one shows.
     let s = draw(&mut p, vec![at(3.3e17, 0.25), at(3.3e16, 0.5)]);
     assert_eq!(s.pixels[0] & 255, 0x80);
+}
+
+/// Two triangles of Marvel vs. Capcom 2 that cross next to this pixel, where the
+/// second is nearer by 77 units in the last place.
+#[test]
+fn surfaces_that_nearly_touch_are_ordered_as_in_flycast() {
+    let mut p = sized([20, 15]);
+    if filters_itself(&mut p) || !BREAKS_TIES_LIKE_APPLE {
+        return;
+    }
+    let at = |gray, corners: [[f32; 3]; 3]| {
+        let mut t = flat(0, REPLACE, gray, 0.);
+        t.m.isp = 4 << 29;
+        for (v, [x, y, z]) in t.v.iter_mut().zip(corners) {
+            (v.x, v.y, v.z) = (x, y, z);
+        }
+        t
+    };
+    let first = [
+        [215.344_4, 261.886_38, 0.020_712_892],
+        [190.427_78, 209.334_93, 0.023_434_903],
+        [215.657_03, 218.365_17, 0.020_651_035],
+    ];
+    let second = [
+        [266.812_07, 206.556_17, 0.022_957_677],
+        [154.364_85, 287.020_48, 0.022_758_903],
+        [155.149_63, 217.854_11, 0.022_651_069],
+    ];
+    let s = draw(&mut p, vec![at(0.25, first), at(0.5, second)]);
+    let gray = |x: usize, y: usize| s.pixels[y * 640 + x] & 255;
+    assert_eq!(
+        [gray(196, 214), gray(196, 215), gray(196, 216)],
+        [0x40, 0x40, 0x80]
+    );
 }
 
 #[test]

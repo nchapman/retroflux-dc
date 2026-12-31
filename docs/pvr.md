@@ -191,7 +191,9 @@ opaque and punch-through before translucent geometry, and draws a two-volume
 polygon once per side when the sides blend differently.
 
 `gpu/src/pvr.wgsl` shades for Vulkan and `gpu/src/gles/draw.wgsl` for OpenGL ES.
-Depth is reciprocal W scaled by a power of two in a 32-bit float buffer. Texture
+Vulkan writes Flycast's logarithmic depth from the fragment shader, because its
+rounding decides which of two surfaces that nearly touch is in front. OpenGL ES
+keeps reciprocal W scaled by a power of two, which allows early rejection. Texture
 coordinates and Gouraud colors are multiplied by it and divided per pixel; flat
 colors are left alone, as in Flycast. A texture modulates a color before that
 division. Flycast's source has it the other way around, but the order shows in

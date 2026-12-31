@@ -20,7 +20,7 @@ struct Material {
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
 @group(1) @binding(0) var accumulation: texture_2d<f32>;
 
-// Fixed per pipeline, so that a plain opaque draw keeps early depth rejection.
+// Fixed per pipeline, so that a plain opaque draw does no more than it has to.
 override REJECTS: bool = false;
 override SHADOWED: bool = false;
 override TWO_VOLUME: bool = false;
@@ -80,8 +80,23 @@ fn bias(tsp: u32) -> f32 {
     }
 }
 
+struct Pixel {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+}
+
+// Flycast's depth. Surfaces that nearly touch are ordered by how this rounds, and
+// all that is nearer than it reaches is equally near.
+fn log_depth(z: f32) -> f32 {
+    return clamp(log2(1.0 + max(100000.0 * z, -0.999999)) / 34.0, 0.0, 1.0);
+}
+
 @fragment
-fn fragment(in: Varying) -> @location(0) vec4f {
+fn fragment(in: Varying) -> Pixel {
+    return Pixel(pixel(in), log_depth(in.z));
+}
+
+fn pixel(in: Varying) -> vec4f {
     let m = materials[in.material];
     let uv = in.uv / in.z;
     // Take every sample before anything else can branch. All pixels that share
