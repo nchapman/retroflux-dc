@@ -72,17 +72,19 @@ const fn unpack_rm(d: u64) -> usize {
     ((d >> 8) & 15) as usize
 }
 
-/// Note in the spare bits by the registers how many cycles after its block a
-/// load starts, plus one. Zero, as in a slot, says that it is unknown.
-fn stamp(op: &mut Op, start: u32) {
-    debug_assert!(start < 224, "a block is no longer");
-    let later = u64::from(start + 1);
-    op.data |= (later & 15) << 4 | (later >> 4) << 12;
+/// Note in the spare bits by the registers of a load how many cycles its block
+/// has. Zero, as in a slot or a very long block, says that it is unknown.
+fn stamp(op: &mut Op, cycles: u32) {
+    let cycles = if cycles < 256 { u64::from(cycles) } else { 0 };
+    op.data |= (cycles & 15) << 4 | (cycles >> 4) << 12;
 }
 
 #[inline(always)]
-const fn unpack_start(d: u64) -> Option<u32> {
-    ((d >> 4 & 15 | d >> 8 & 0xf0) as u32).checked_sub(1)
+const fn unpack_cycles(d: u64) -> Option<i32> {
+    match d >> 4 & 15 | d >> 8 & 0xf0 {
+        0 => None,
+        cycles => Some(cycles as i32),
+    }
 }
 
 #[inline(always)]
@@ -145,23 +147,15 @@ fn next_if_current<N: Follow>(
     N::go(cpu, board, arena, ip, cycles)
 }
 
-/// An op whose handler also runs the ops after it. They keep their own
-/// handlers, so execution can still enter or stop between any two.
-struct Fused {
-    at: usize,
-    len: usize,
-    plain: Handler,
-}
-
-/// State before one instruction of a decoded block: the place to stop at a
-/// deadline and to continue from in the next slice.
+/// State before one instruction of a decoded block: a place to stop at, and to
+/// continue from.
 #[derive(Clone, Default)]
 struct Boundary {
     timing: Timing,
     ip: u32,
 }
 
-/// The boundary a deadline interrupted. On any mismatch with the live CPU the
+/// Where an access had to wait for the devices. On any mismatch with the live CPU the
 /// ordinary block lookup takes over. `BlockCache::clear` must drop it, because a
 /// new block may start where the old one did.
 struct Suspended {
@@ -216,8 +210,9 @@ pub(crate) struct BlockCache {
     arena: Box<Arena>,
     boundaries: Vec<Boundary>,
     sequences: fused::Sequences,
-    // Ops replaced by fused code, in address order.
-    fused: Vec<Fused>,
+    // How many ops each run of fused code replaced.
+    #[cfg(test)]
+    fused: Vec<usize>,
     // Every block in the arena, in address order. A chain can still lead to
     // one whose slot has been reused.
     decoded: Vec<BlockEntry>,
@@ -243,6 +238,7 @@ impl Default for BlockCache {
             arena: v.into_boxed_slice().try_into().ok().unwrap(),
             boundaries: Vec::new(),
             sequences: fused::Sequences::default(),
+            #[cfg(test)]
             fused: Vec::new(),
             decoded: Vec::new(),
             places: HashMap::new(),
@@ -279,14 +275,15 @@ impl BlockCache {
             op.data = u64::MAX;
         }
         self.boundaries.clear();
+        #[cfg(test)]
         self.fused.clear();
         self.decoded.clear();
         self.places.clear();
         self.suspended = None;
     }
 
-    /// Run for `budget` cycles, or while the CPU is ahead of the devices,
-    /// until something needs their clock. Returns the cycles issued.
+    /// Run whole blocks for `budget` cycles, or while the CPU is ahead of the
+    /// devices, until something needs their clock. Returns the cycles issued.
     pub(crate) fn run(
         &mut self,
         cpu: &mut Cpu,
@@ -298,25 +295,22 @@ impl BlockCache {
         let most = if cfg!(debug_assertions) { 448 } else { budget };
         let ahead = board.is_ahead();
         let mut elapsed = 0;
-        let mut until = budget;
+        let mut asked = false;
         loop {
-            let part = most.min(until - elapsed);
+            // Only finish the block that needs to know when it ends.
+            let part = if asked { 1 } else { most.min(budget - elapsed) };
             board.set_end(elapsed + part);
+            if asked {
+                board.note_step(cpu, part as i32);
+            }
             let cost = self
                 .run_part(cpu, board, part)
                 .map_err(|(fault, consumed)| (fault, elapsed + consumed))?;
+            board.forget_block();
             elapsed += cost;
-            if let Some(next) = board.asks_time(elapsed) {
-                until = next.min(budget);
-                continue;
-            }
-            if elapsed >= budget || cpu.sleeping || board.is_ahead() != ahead {
-                return Ok(elapsed);
-            }
-            if elapsed >= until {
-                board.forget_time();
-                until = budget;
-            } else if cost < part {
+            let short = cost < part && !asked;
+            asked = board.take_asked();
+            if !asked && (short || elapsed >= budget || cpu.sleeping || board.is_ahead() != ahead) {
                 return Ok(elapsed);
             }
         }
@@ -336,13 +330,17 @@ impl BlockCache {
         let mut prev_chain: usize = 0;
         // Ahead of the devices, stop as soon as something needs their clock.
         let ahead = board.is_ahead();
-        while left > 0 && !cpu.sleeping && board.is_ahead() == ahead && !board.asked_time() {
+        while (left > 0 || cpu.timing != Timing::default())
+            && !cpu.sleeping
+            && board.is_ahead() == ahead
+            && !board.has_asked()
+        {
             if cpu.sr & 0x8000 != 0 {
                 if ahead {
                     break;
                 }
                 prev_chain = 0;
-                left -= self.step(cpu, board, budget as i32 - left)?;
+                left -= self.step(cpu, board, budget as i32, left)?;
                 continue;
             }
             let timing = std::mem::take(&mut cpu.timing);
@@ -388,16 +386,16 @@ impl BlockCache {
                         break;
                     }
                     prev_chain = 0;
-                    left -= self.step(cpu, board, budget as i32 - left)?;
+                    left -= self.step(cpu, board, budget as i32, left)?;
                     continue;
                 }
                 if self.arena_len < len_before {
                     prev_chain = 0;
                 }
             }
-            let (cycles, op_start, can_chain_in) = {
+            let (op_start, can_chain_in) = {
                 let s = &self.slots[slot_idx];
-                (s.cycles as i32, s.op_start as usize, s.can_chain_in)
+                (s.op_start as usize, s.can_chain_in)
             };
             if op_start == 0 {
                 cpu.timing = timing;
@@ -405,7 +403,7 @@ impl BlockCache {
                     break;
                 }
                 prev_chain = 0;
-                left -= self.step(cpu, board, budget as i32 - left)?;
+                left -= self.step(cpu, board, budget as i32, left)?;
                 continue;
             }
             // Link the exit just taken to this block. The FPSCR key at an exit
@@ -414,7 +412,7 @@ impl BlockCache {
             if prev_chain != 0 && can_chain_in {
                 let is_ind = prev_chain & VARIES as usize != 0;
                 let idx = prev_chain & ARENA_MASK;
-                let chain = link_to(op_start, cycles);
+                let chain = link_to(op_start);
                 self.arena[idx].data = chain;
                 if is_ind {
                     self.arena[(idx + 1) & ARENA_MASK].data = u64::from(pc);
@@ -428,18 +426,26 @@ impl BlockCache {
         Ok((budget as i32 - left) as u32)
     }
 
-    /// Interpret one instruction that has no decoded block. `spent` is what
-    /// the slice had already consumed, reported along with a fatal fault.
+    /// Interpret one instruction that has no decoded block, with `left` of the
+    /// `budget`. What that had already consumed is reported with a fatal fault.
     #[inline(always)]
-    fn step(&mut self, cpu: &mut Cpu, board: &mut Board, spent: i32) -> Result<i32, (Fault, u32)> {
+    fn step(
+        &mut self,
+        cpu: &mut Cpu,
+        board: &mut Board,
+        budget: i32,
+        left: i32,
+    ) -> Result<i32, (Fault, u32)> {
+        board.note_step(cpu, left);
         let cost = cpu
             .step_decoded(board)
-            .map_err(|fault| (fault, spent as u32))?;
+            .map_err(|fault| (fault, (budget - left) as u32))?;
+        board.forget_block();
         self.refresh(board);
         Ok(cost as i32)
     }
 
-    /// Match the CPU against the boundary where the last deadline stopped.
+    /// Match the CPU against the boundary where an access last had to wait.
     #[inline(always)]
     fn resume_point(&self, cpu: &Cpu, timing: &Timing) -> Option<(usize, usize)> {
         let s = self.suspended.as_ref()?;
@@ -452,8 +458,8 @@ impl BlockCache {
             .then_some((s.slot, s.index))
     }
 
-    /// Execute from boundary `index` until a chain ends, `left` runs out or a
-    /// fault is taken. Returns the remaining cycles and any open chain slot.
+    /// Execute from boundary `index` until a chain ends, which it does at the
+    /// first block that starts with nothing `left`, or a fault is taken. Returns the remaining cycles and any open chain slot.
     #[inline(always)]
     fn enter(
         &mut self,
@@ -465,7 +471,6 @@ impl BlockCache {
         budget: i32,
     ) -> Result<(i32, usize), (Fault, u32)> {
         let entry = &self.slots[slot];
-        let cycles = i32::from(entry.cycles);
         let ip = if index == 0 {
             entry.op_start as usize
         } else {
@@ -473,11 +478,7 @@ impl BlockCache {
         };
         cpu.scratch_chain = 0;
         cpu.scratch_epoch = self.cached_epoch;
-        let res = if left <= cycles {
-            self.enter_until(cpu, board, slot, index, ip, left)
-        } else {
-            next(cpu, board, &self.arena, ip, left)
-        };
+        let res = next(cpu, board, &self.arena, ip, left);
         if res == FAULT_SENTINEL {
             let left = self.leave_early(cpu, board, budget)?;
             self.refresh(board);
@@ -485,72 +486,11 @@ impl BlockCache {
         }
         let end = &self.slots[slot].end_timing;
         let chain = cpu.scratch_chain as usize;
-        // Suspension already published its own issue state.
         if chain == 0 && cpu.timing == Timing::default() && *end != Timing::default() {
             cpu.timing = end.clone();
         }
         // Check if a store inside the block changed decoded code.
         Ok((res, if self.refresh(board) { 0 } else { chain }))
-    }
-
-    /// The deadline falls inside this block. Everything before its final
-    /// issue is straight-line code, so plant a stop after the instruction
-    /// that reaches the deadline, run, and put the original handler back.
-    #[inline(never)]
-    fn enter_until(
-        &mut self,
-        cpu: &mut Cpu,
-        board: &mut Board,
-        slot: usize,
-        index: usize,
-        ip: usize,
-        left: i32,
-    ) -> i32 {
-        let entry = &self.slots[slot];
-        let op_start = entry.op_start;
-        let rows = &self.boundaries[entry.boundary_start as usize..entry.boundary_end as usize];
-        let Some(stop) = (index + 1..rows.len()).find(|&i| rows[i].timing.elapsed() as i32 >= left)
-        else {
-            // Only the last issue reaches the deadline.
-            return next(cpu, board, &self.arena, ip, left);
-        };
-        let Boundary { timing, ip: at } = rows[stop].clone();
-        let pc = entry.pc.wrapping_add(2 * stop as u32);
-        let at = at as usize & ARENA_MASK;
-        // Fused code would run past the stop.
-        let covering = self
-            .fused
-            .partition_point(|run| run.at < at)
-            .checked_sub(1)
-            .map(|i| &self.fused[i])
-            .filter(|run| at < run.at + run.len);
-        let whole = covering.map(|run| {
-            let handler = self.arena[run.at].handler;
-            self.arena[run.at].handler = run.plain;
-            (run.at, handler)
-        });
-        let saved = self.arena[at];
-        self.arena[at] = Op {
-            handler: op_end_plain,
-            data: pack(0, 0, timing.elapsed() as u16, pc),
-        };
-        let res = next(cpu, board, &self.arena, ip, left);
-        self.arena[at] = saved;
-        if let Some((start, handler)) = whole {
-            self.arena[start].handler = handler;
-        }
-        if res != FAULT_SENTINEL {
-            cpu.timing = timing.clone();
-            self.suspended = Some(Suspended {
-                timing,
-                pc,
-                fpscr_key: cpu.fpscr & FPSCR_KEY_MASK,
-                slot,
-                op_start,
-                index: stop,
-            });
-        }
-        res
     }
 
     /// Drop decoded code if a store inside the block changed it.
@@ -686,8 +626,10 @@ impl BlockCache {
                 at += 1;
                 continue;
             };
-            let plain = std::mem::replace(&mut self.arena[at].handler, handler);
-            self.fused.push(Fused { at, len, plain });
+            // The ops behind it keep their own, so execution can enter there.
+            self.arena[at].handler = handler;
+            #[cfg(test)]
+            self.fused.push(len);
             at += len;
         }
     }
@@ -732,6 +674,7 @@ impl BlockCache {
         let mut pc = start_pc;
         let mut len = 0usize;
         let mut branch = None;
+        let mut loads = Vec::new();
         let ended = loop {
             self.boundaries.push(Boundary {
                 timing: timing.clone(),
@@ -761,11 +704,11 @@ impl BlockCache {
                 timing = Timing::default();
                 break true;
             }
-            let Some(mut decoded) = decode(board, op, pc, len as u16, &mut mode) else {
+            let Some(decoded) = decode(board, op, pc, len as u16, &mut mode) else {
                 break false;
             };
-            if let Some(load) = decoded.as_mut().filter(|_| is_long_load(op)) {
-                stamp(load, timing.elapsed());
+            if decoded.is_some() && is_long_load(op) {
+                loads.push(code.len());
             }
             code.extend(decoded);
             len += 1;
@@ -792,7 +735,11 @@ impl BlockCache {
         if len == 0 {
             return false;
         }
-        if !ended {
+        if ended {
+            for at in loads {
+                stamp(&mut code[at], total_cycles);
+            }
+        } else {
             // Leave the current instruction to whatever runs next.
             code.push(Op {
                 handler: op_end_plain,
@@ -1417,7 +1364,7 @@ fn decode(board: &mut Board, op: u16, pc: u32, idx: u16, mode: &mut Mode) -> Opt
 // ===== Block exits =====
 
 /// What a link holds until its block is known. No slice has this many cycles
-/// left, so the check for the next block's cost also finds it unlinked.
+/// left, so the check for whether any are also finds it unlinked.
 const UNLINKED: u64 = (i32::MAX as u64) << 32;
 const LINK: Op = Op {
     handler: op_nop_end,
@@ -1431,8 +1378,8 @@ const NO_TARGET: Op = Op {
 /// In `Cpu::scratch_chain`, a link followed by its target.
 const VARIES: u32 = 1 << 31;
 
-const fn link_to(op_start: usize, cycles: i32) -> u64 {
-    op_start as u64 | (cycles as u64) << 32
+const fn link_to(op_start: usize) -> u64 {
+    op_start as u64
 }
 
 fn op_nop_end(
@@ -1458,8 +1405,8 @@ fn op_end_plain(
     cycles - unpack_aux(d) as i32
 }
 
-/// Go on to the block a link leads to, if the slice has the cycles for all
-/// of it. Otherwise stop at `pc`, and ask for a missing link to be made.
+/// Go on to the block a link leads to, if any cycles are left. Otherwise stop
+/// at `pc`, and ask for a missing link to be made.
 #[inline(always)]
 fn follow_link(
     cpu: &mut Cpu,
@@ -2929,13 +2876,13 @@ fn op_dmuls_l<N: Follow>(
 
 // ===== Zero-Stack-Frame Cold Slow Paths for Memory Ops =====
 
-/// Read a longword that may be a timer. Knowing when, that does not have to
-/// stop to ask.
+/// Read a longword that may be a timer. Knowing when the block ends, that does
+/// not have to stop to ask.
 #[inline(always)]
 fn read_long(board: &mut Board, addr: u32, left: i32, d: u64) -> Result<u32, Fault> {
-    match unpack_start(d) {
-        Some(start) if board.is_ahead() => board.read_at(addr, left - start as i32),
-        _ => board.read32(addr),
+    match unpack_cycles(d) {
+        Some(cycles) => board.read_in_block(addr, left - cycles),
+        None => board.read32(addr),
     }
 }
 

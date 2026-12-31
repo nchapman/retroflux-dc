@@ -5,11 +5,11 @@ mod state;
 #[cfg(test)]
 mod tests;
 use crate::board::{Board, Horizon};
-use crate::sh4::{Bus, Cpu, Deadlines, Fault, Lap, Recompiler, Standstill};
+use crate::sh4::{Bus, Cpu, Fault, Lap, Recompiler, Standstill};
 use crate::timeline::{Span, span};
 
 // Flycast 6c97987, core/hw/sh4/sh4_sched.h and interpr/sh4_interpreter.cpp.
-// Interrupts are sampled after the instruction crossing this boundary.
+// Interrupts are sampled where the first block starts beyond this boundary.
 const SLICE: u64 = 448;
 const ENTRY: u32 = 0x8c01_0000;
 
@@ -348,65 +348,42 @@ impl Dreamcast {
             }
         }
         let mut quiet = self.quiet_slices();
-        while self.ticks < self.requested {
+        while self.goes_on() {
             // Nothing observes the clock between device deadlines, nor at
             // those where devices only count down. Keep issue costs local
-            // until the next one that matters, including the final
-            // instruction's overshoot, and publish on faults as well.
+            // until the next one that matters, including the overshoot of the
+            // final block, and publish on faults as well.
             let horizon = self
                 .next_slice
                 .saturating_add(u64::from(quiet) * SLICE)
                 .min(self.requested);
-            let mut elapsed = 0u32;
-            let mut budget = horizon.saturating_sub(self.ticks) as u32;
-            if !self.cpu.sleeping
-                && budget > 0
-                && let Some(run) = self.run_engine(&mut quiet, horizon)
-            {
-                match run {
-                    Ok(cost) => elapsed = cost,
-                    Err((fault, consumed)) => {
-                        let pc = self.cpu.pc;
-                        self.ticks += u64::from(consumed);
-                        self.catch_up(quiet)?;
-                        return Err(format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks));
-                    }
-                }
-                if !self.cpu.sleeping {
-                    // It stopped short if an instruction needs the clock.
-                    budget = elapsed;
+            if !self.cpu.sleeping {
+                let run = match self.run_engine(&mut quiet, horizon) {
+                    Some(run) => run,
+                    None => self.run_steps(horizon),
+                };
+                let (Ok(cost) | Err((_, cost))) = run;
+                self.ticks = self
+                    .ticks
+                    .checked_add(u64::from(cost))
+                    .ok_or("guest clock exhausted")?;
+                if let Err((fault, _)) = run {
+                    let pc = self.cpu.pc;
+                    self.catch_up(quiet)?;
+                    return Err(format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks));
                 }
             }
-            while elapsed < budget {
-                if self.cpu.sleeping {
-                    #[cfg(feature = "profile")]
-                    crate::profile::add(
-                        crate::profile::Counter::CpuSleepCycles,
-                        u64::from(budget - elapsed),
-                    );
-                    elapsed = budget;
-                    break;
-                }
-                let pc = self.cpu.pc;
-                match self.cpu.step_decoded(&mut self.board) {
-                    Ok(cost) => {
-                        #[cfg(feature = "timing-controls")]
-                        let cost = self.sh4_cost.advance(cost);
-                        elapsed += cost;
-                    }
-                    Err(fault) => {
-                        self.ticks += u64::from(elapsed);
-                        return Err(format!("SH-4 {fault:?} at {pc:08x}, tick {}", self.ticks));
-                    }
-                }
+            if self.cpu.sleeping && self.ticks < horizon {
+                #[cfg(feature = "profile")]
+                crate::profile::add(
+                    crate::profile::Counter::CpuSleepCycles,
+                    horizon - self.ticks,
+                );
+                self.ticks = horizon;
             }
-            self.ticks = self
-                .ticks
-                .checked_add(u64::from(elapsed))
-                .ok_or("guest clock exhausted")?;
             self.catch_up(quiet)?;
             quiet = 0;
-            if self.ticks >= self.next_slice {
+            if self.passed_at() > self.next_slice {
                 // SPG_LOAD, SPG_CONTROL and the pixel divider can restart
                 // the field mid-step. Observe the final mode of each slice.
                 #[cfg(feature = "profile")]
@@ -460,6 +437,55 @@ impl Dreamcast {
         Ok(())
     }
 
+    /// Whether there is more to do. The CPU only stops between blocks, and
+    /// starts another with no cycles left.
+    fn goes_on(&self) -> bool {
+        self.ticks < self.requested
+            || !self.cpu.sleeping && (self.ticks == self.requested || self.cpu.in_block() > 0)
+    }
+
+    /// The CPU passes the deadlines before this. It does so where a block
+    /// starts, and only once it is late, but at once while it sleeps.
+    fn passed_at(&self) -> u64 {
+        if self.cpu.sleeping {
+            self.ticks + 1
+        } else {
+            // A loaded state can claim that the block started before time did.
+            self.ticks.saturating_sub(self.cpu.in_block().into())
+        }
+    }
+
+    /// The cycles since the last update of the devices.
+    fn since_update(&self) -> u64 {
+        self.ticks + SLICE - self.next_slice
+    }
+
+    /// Run single instructions until a block starts after `horizon`.
+    fn run_steps(&mut self, horizon: u64) -> Result<u32, (Fault, u32)> {
+        let mut elapsed = 0u32;
+        self.board.set_clock(false, self.since_update() as u32);
+        while !self.cpu.sleeping
+            && (self.ticks + u64::from(elapsed) <= horizon || self.cpu.in_block() > 0)
+        {
+            self.board.note_step(&self.cpu, -(elapsed as i32));
+            let pc = self.cpu.pc;
+            match self.cpu.step_decoded(&mut self.board) {
+                Ok(cost) => {
+                    #[cfg(feature = "timing-controls")]
+                    let cost = self.sh4_cost.advance(cost);
+                    elapsed += cost;
+                }
+                Err(fault) => {
+                    self.board.stop_clock();
+                    self.cpu.pc = pc;
+                    return Err((fault, elapsed));
+                }
+            }
+        }
+        self.board.stop_clock();
+        Ok(elapsed)
+    }
+
     /// Run the CPU until about `horizon`, past `quiet` deadlines. Returns the
     /// cycles that took, also with a fault. Devices may have caught up with
     /// some of them. `None` if it has to be stepped, to count its work.
@@ -476,7 +502,7 @@ impl Dreamcast {
                 &mut self.board,
                 &mut ahead,
                 self.ticks,
-                horizon,
+                horizon + 1,
             );
             (self.next_slice, *quiet) = (ahead.next, ahead.quiet);
             self.probes.timed += ahead.timed;
@@ -493,11 +519,11 @@ impl Dreamcast {
         return None;
         #[cfg(not(feature = "profile"))]
         {
-            let past = self.ticks as i64 - self.next_slice as i64;
-            self.board.set_ahead(*quiet > 0, past, SLICE as u32);
-            let budget = (horizon - self.ticks) as u32;
+            let start = self.since_update() as u32;
+            self.board.set_clock(*quiet > 0, start);
+            let budget = (horizon + 1).saturating_sub(self.ticks) as u32;
             let run = self.blocks.run(&mut self.cpu, &mut self.board, budget);
-            self.board.set_ahead(false, 0, 0);
+            self.board.stop_clock();
             Some(run)
         }
     }
@@ -506,8 +532,21 @@ impl Dreamcast {
     /// an interrupt. Returns whether the request ended there with the field.
     fn cross_deadline(&mut self, stop_at_field: bool) -> Result<bool, String> {
         let ended = self.reach_deadline(stop_at_field)?;
-        self.cpu.poll_interrupt(&mut self.board);
+        self.poll_interrupt(ended);
         Ok(ended)
+    }
+
+    /// Let the CPU take an interrupt at the deadline that the devices have just
+    /// reached. If the field ended there, Flycast leaves its code. What it had
+    /// issued beyond the deadline is dropped then, or if it does not come back
+    /// to the same block by itself, all of the next slice.
+    fn poll_interrupt(&mut self, ended: bool) {
+        let pc = self.cpu.pc;
+        self.cpu.poll_interrupt(&mut self.board);
+        if ended {
+            let whole = self.cpu.pc != pc || self.board.drops_slice_at(pc);
+            self.ticks = self.next_slice - if whole { 0 } else { SLICE };
+        }
     }
 
     /// The same without the interrupt.
@@ -545,11 +584,8 @@ impl Dreamcast {
         if self.sh4_cost.adjusted() {
             return None;
         }
-        let deadlines = Deadlines {
-            next: self.next_slice as i64 - self.ticks as i64,
-            every: SLICE as u32,
-        };
-        self.board.lap_with_sound(&self.cpu, deadlines)
+        let since = self.since_update();
+        self.board.lap_with_sound(&self.cpu, since)
     }
 
     /// Carry the CPU over in a loop that only waits or counts, past as
@@ -566,6 +602,7 @@ impl Dreamcast {
             return Ok(false);
         }
         let start = self.ticks;
+        let updated = self.next_slice;
         // How far the loop has got, if not even the CPU has been told yet.
         let mut reached = None;
         loop {
@@ -599,7 +636,7 @@ impl Dreamcast {
                 .and_then(|()| self.reach_deadline(stop_at_field));
             let goes_on = ended == Ok(false)
                 && self.cpu.accepted(&self.board).is_none()
-                && self.board.undisturbed(lap, place)
+                && self.board.undisturbed(lap, self.next_slice - updated)
                 && stored
                     .as_deref()
                     .is_none_or(|stored| self.board.untouched(lap, stored))
@@ -608,8 +645,8 @@ impl Dreamcast {
                 if stored.is_none() {
                     self.board.arrive(&mut self.cpu, lap, place);
                 }
-                if ended.is_ok() {
-                    self.cpu.poll_interrupt(&mut self.board);
+                if let Ok(ended) = ended {
+                    self.poll_interrupt(ended);
                 }
                 return ended;
             }
@@ -658,7 +695,7 @@ impl Dreamcast {
             self.catch_up(quiet)?;
             let ended = self.reach_deadline(stop_at_field)?;
             let interrupted = self.cpu.accepted(&self.board).is_some();
-            self.cpu.poll_interrupt(&mut self.board);
+            self.poll_interrupt(ended);
             if ended || interrupted {
                 self.probes.interrupted = interrupted;
                 return Ok(ended);
@@ -668,10 +705,11 @@ impl Dreamcast {
 
     /// Bring the devices up to the CPU, over at most `quiet` slices.
     fn catch_up(&mut self, quiet: u32) -> Result<(), String> {
-        if quiet == 0 || self.ticks < self.next_slice {
+        let passed = self.passed_at().saturating_sub(self.next_slice);
+        if quiet == 0 || passed == 0 {
             return Ok(());
         }
-        let passed = (self.ticks - self.next_slice) / SLICE + 1;
+        let passed = passed.div_ceil(SLICE);
         let cycles = passed.min(u64::from(quiet)) * SLICE;
         self.next_slice += cycles;
         self.board

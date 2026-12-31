@@ -17,13 +17,14 @@ mod threaded;
 mod timing;
 mod transfer;
 
-pub(crate) use lap::{Counter, Deadlines, Lap, Place, Still};
+pub(crate) use lap::{Counter, Lap, Place, Still};
 pub(crate) use recompiler::{FOLLOWS, Recompiler};
 pub(crate) use standstill::Standstill;
 pub(crate) use threaded::BlockCache;
 
 use control::Flow;
-use timing::{Handler, Timing};
+use timing::Handler;
+pub(crate) use timing::Timing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -403,6 +404,65 @@ impl Cpu {
             follow(pc.wrapping_add(if is_delayed(op) { 4 } else { 2 }), true);
         }
         cycles
+    }
+
+    /// The next instruction, and the state of the block that it is in.
+    #[inline(always)]
+    pub(crate) fn position(&self) -> (u32, &Timing) {
+        (self.pc, &self.timing)
+    }
+
+    /// Cycles issued in the current block, none where one starts.
+    #[inline(always)]
+    pub(crate) fn in_block(&self) -> u32 {
+        self.timing.elapsed()
+    }
+
+    /// Whether an instruction loads the whole status register.
+    pub(crate) fn loads_status(op: u16) -> bool {
+        op == 0x002b || matches!(op & 0xf0ff, 0x400e | 0x4007)
+    }
+
+    /// What the rest of a block costs from an instruction on, as `issue` will
+    /// charge it, and which instruction ends it.
+    pub(crate) fn rest_of_block(
+        bus: &impl Bus,
+        mut pc: u32,
+        timing: &Timing,
+        word: impl Fn(u32) -> Option<u16>,
+    ) -> Option<(u32, u16)> {
+        let mut cpu = Self {
+            timing: timing.clone(),
+            ..Self::default()
+        };
+        let mut total = 0;
+        loop {
+            let op = word(pc)?;
+            let mut cost = cpu.charge(bus, op);
+            let after = pc.wrapping_add(2);
+            let delayed = is_delayed(op);
+            if delayed {
+                cost += cpu.charge(bus, word(after)?);
+            }
+            total += cost;
+            let last = if delayed || timing::ends_block(op) {
+                op
+            } else if cpu.timing.reaches_limit(cost) {
+                NEXT
+            } else if after & 4095 == 0 && bus.mapped() {
+                return Some((total, NEXT));
+            } else {
+                cpu.timing.retire(cost, false);
+                pc = after;
+                continue;
+            };
+            cpu.pc = if op >> 13 == 5 {
+                pc.wrapping_add_signed(4 + (i32::from((op << 4) as i16) >> 3))
+            } else {
+                after
+            };
+            return Some((total + cpu.fold_exits(bus, pc, last), last));
+        }
     }
 
     #[inline(always)]

@@ -189,16 +189,17 @@ fn arithmetic_matches_in_every_mode_and_at_every_edge() {
 }
 
 #[test]
-fn a_load_can_tell_when_it_starts_and_keeps_its_operands() {
+fn a_load_can_tell_how_long_its_block_is_and_keeps_its_operands() {
     let plain = Op {
         handler: op_nop_end,
         data: pack(15, 9, 0x8123, 0xfedc_ba98),
     };
-    assert_eq!(unpack_start(plain.data), None);
-    for start in 0..224 {
+    assert_eq!(unpack_cycles(plain.data), None);
+    for cycles in 1..300 {
         let mut op = plain;
-        stamp(&mut op, start);
-        assert_eq!(unpack_start(op.data), Some(start));
+        stamp(&mut op, cycles);
+        let known = (cycles < 256).then_some(cycles as i32);
+        assert_eq!(unpack_cycles(op.data), known);
         assert_eq!((unpack_rn(op.data), unpack_rm(op.data)), (15, 9));
         assert_eq!(unpack_aux(op.data), 0x8123);
         assert_eq!(unpack_imm(op.data), 0xfedc_ba98);
@@ -224,7 +225,7 @@ fn common_runs_and_divisions_are_found_in_decoded_code() {
     assert!(!cache.fused.is_empty(), "no run");
     let runs = cache.fused.len();
     assert!(cache.compile(0, 0x8c01_0008, 0, &Timing::default(), &mut board));
-    assert_eq!(cache.fused[runs].len, 8, "no division");
+    assert_eq!(cache.fused[runs], 8, "no division");
 }
 
 #[test]
@@ -480,7 +481,7 @@ fn blocks_that_share_a_slot_stop_and_resume_as_single_steps_do() {
         let mut blocks = BlockCache::default();
         for _ in 0..40 {
             let mut expected = 0;
-            while expected < budget {
+            while expected < budget || slow.in_block() > 0 {
                 expected += slow.step_decoded(&mut slow_board).unwrap();
             }
             let actual = blocks.run(&mut fast, &mut fast_board, budget).unwrap();

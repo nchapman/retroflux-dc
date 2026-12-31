@@ -393,8 +393,8 @@ impl Board {
         } else {
             self.mmu.translate(addr, size, access)?
         };
-        if self.ahead && onchip::is_count(phys) {
-            return self.count_ahead(phys);
+        if onchip::is_count(phys) {
+            return self.read_count(phys);
         }
         self.sync(phys, None)?;
         Ok(self.load(phys, size))
@@ -402,6 +402,9 @@ impl Board {
     fn write(&mut self, addr: u32, size: usize, value: u32) -> Result<(), Fault> {
         let phys = self.map_data(addr, size, Access::Write)?;
         self.sync(phys, Some(value))?;
+        if phys >> 16 == 0xffd8 {
+            self.sync_timers(phys, value)?;
+        }
         self.store(phys, size, value);
         Ok(())
     }

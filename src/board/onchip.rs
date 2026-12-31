@@ -8,6 +8,9 @@ pub(super) struct OnChip {
     intc: [u32; 4],
     tmu: [u32; 11],
     phase: u32,
+    /// How many cycles the timers are ahead of the other devices, since code
+    /// changed one of them within a slice.
+    lead: u32,
     bsc: [u32; 19],
     rtc: [u32; 16],
     cpg: [u32; 5],
@@ -15,8 +18,8 @@ pub(super) struct OnChip {
     scif: [u32; 10],
 }
 
-crate::snapshot::record!(OnChip {dma,dma_irq,intc,tmu,phase,bsc,rtc,cpg,sci,scif}
- check |c| c.phase<4096 => crate::snapshot::invalid("timer phase"));
+crate::snapshot::record!(OnChip {dma,dma_irq,intc,tmu,phase,lead,bsc,rtc,cpg,sci,scif}
+ check |c| c.phase<4096 && c.lead<4096 => crate::snapshot::invalid("timer phase"));
 
 impl Default for OnChip {
     fn default() -> Self {
@@ -35,6 +38,7 @@ impl Default for OnChip {
             intc: [0; 4],
             tmu,
             phase: 0,
+            lead: 0,
             bsc,
             rtc,
             cpg: [0; 5],
@@ -146,19 +150,25 @@ impl OnChip {
             _ => (),
         }
     }
-    /// What a timer counter reads after some more cycles, too few for it to
-    /// underflow.
-    pub(super) fn count_after(&self, addr: u32, cycles: u32) -> u32 {
+    /// Whether a write to a timer register makes a difference to its counter.
+    pub(super) fn sets_count(&self, addr: u32, value: u32) -> bool {
+        let control = matches!(addr, 0xffd8_0010 | 0xffd8_001c | 0xffd8_0028);
+        addr == 0xffd8_0004 || is_count(addr) || control && (self.read(addr) ^ value) & 7 != 0
+    }
+    /// What a timer counter reads some cycles after the devices were last
+    /// updated. `None` if it has underflowed by then.
+    pub(super) fn count_after(&self, addr: u32, cycles: u32) -> Option<u32> {
         let i = ((addr as usize & 0xff) - 8) / 12;
         let [_, count, control] = self.tmu.as_slice()[2 + 3 * i..][..3] else {
             unreachable!("three registers for each of three timers")
         };
         let mode = control & 7;
         if self.tmu[1] & (1 << i) == 0 || mode > 4 {
-            return count;
+            return Some(count);
         }
+        let cycles = cycles.saturating_sub(self.lead);
         let shift = 4 + 2 * mode;
-        count - (((self.phase + cycles) >> shift) - (self.phase >> shift))
+        count.checked_sub(((self.phase + cycles) >> shift) - (self.phase >> shift))
     }
     /// How a counter counts, if it is running off the divider.
     pub(super) fn counter(&self, addr: u32) -> Option<Counter> {
@@ -170,10 +180,11 @@ impl OnChip {
         (self.tmu[1] & (1 << i) != 0 && mode <= 4).then_some(Counter {
             count,
             phase: self.phase,
+            lead: self.lead,
             shift: 4 + 2 * mode,
         })
     }
-    /// SH-4 cycles before a running timer can underflow.
+    /// SH-4 cycles from the last update before a running timer can underflow.
     pub(super) fn cycles_to_underflow(&self) -> u32 {
         let mut least = u32::MAX;
         for (i, timer) in self.tmu[2..].as_chunks::<3>().0.iter().enumerate() {
@@ -184,9 +195,22 @@ impl OnChip {
                 least = least.min(u32::try_from(end - u64::from(self.phase)).unwrap_or(u32::MAX));
             }
         }
-        least
+        least.saturating_add(self.lead)
     }
+    /// Update the timers along with the other devices.
     pub(super) fn advance(&mut self, cycles: u32) {
+        let rest = cycles.saturating_sub(self.lead);
+        self.lead = self.lead.saturating_sub(cycles);
+        self.count(rest);
+    }
+    /// Update only the timers, to some cycles after the last update of all.
+    pub(super) fn advance_to(&mut self, cycles: u32) {
+        if cycles > self.lead {
+            self.count(cycles - self.lead);
+            self.lead = cycles;
+        }
+    }
+    fn count(&mut self, cycles: u32) {
         // The prescalers are driven by Pclk (SH-4 / 4). Keep the common
         // divider phase even while a channel's counter is stopped.
         let start = self.phase;

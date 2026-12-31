@@ -74,7 +74,7 @@ fn rewritten_code_executes_at_once_with_the_instruction_cache_on() {
 }
 
 // Run both engines to the same sequence of deadlines, carrying overshoot as
-// the scheduler does. Interrupt entry can land on any of these boundaries.
+// the scheduler does. Interrupt entry can land wherever a block starts.
 fn assert_lockstep(
     blocks: &mut BlockCache,
     cpu: &Cpu,
@@ -95,7 +95,7 @@ fn assert_lockstep(
             continue;
         }
         let mut expected = 0;
-        while expected < budget {
+        while expected < budget || slow.in_block() > 0 {
             expected += slow.step_decoded(&mut slow_board).unwrap();
         }
         let actual = blocks.run(&mut fast, &mut fast_board, budget).unwrap();
@@ -272,12 +272,8 @@ fn fatal_fault_inside_a_carried_issue_group_reports_the_slice_cycles() {
     cpu.r[1] = START + 0x2_0000;
     let (mut slow, mut slow_board) = (cpu.clone(), board.clone());
     let mut blocks = BlockCache::default();
-    assert_eq!(blocks.run(&mut cpu, &mut board, 1), Ok(1));
-    let mut spent = 0;
-    while slow.pc != cpu.pc {
-        spent += slow.step_decoded(&mut slow_board).unwrap();
-    }
-    assert_eq!(spent, 1);
+    assert_eq!(cpu.step_decoded(&mut board), Ok(1));
+    assert_eq!(slow.step_decoded(&mut slow_board), Ok(1));
     let mut spent = 0;
     let fault = loop {
         match slow.step_decoded(&mut slow_board) {
@@ -324,8 +320,10 @@ fn fold(cpu: &mut Cpu, board: &mut Board, budget: u64) -> u64 {
     let mut stepped = cpu.clone();
     let mut reference = board.clone();
     let folded = board.fold_poll(cpu, budget);
+    reference.set_clock(false, 0);
     let mut elapsed = 0;
     while elapsed < folded || stepped.pc != cpu.pc {
+        reference.note_step(&stepped, -(elapsed as i32));
         elapsed += u64::from(stepped.step_decoded(&mut reference).unwrap());
         assert!(elapsed <= folded);
     }
@@ -412,28 +410,23 @@ fn reach(lap: &Lap, board: &Board, cycles: u64) -> Option<(u64, lap::Settled, Pl
     Some((lap.elapsed(place), lap.settle(board, place), place))
 }
 
-/// Compare a lap from here with stepping, at every boundary for a while and
-/// as far as it says that it goes. Returns how many whole laps it vouched for.
-/// The devices of the reference catch up at the deadlines.
-pub(super) fn check_lap(cpu: &Cpu, board: &Board, mut deadlines: Deadlines) -> Option<u64> {
-    let lap = board.lap(cpu, deadlines)?;
+/// Compare a lap from here with stepping, wherever a block starts for a while
+/// and as far as it says that it goes. Returns how many whole laps it vouched
+/// for. The timers were updated `since` cycles ago, and the reference only
+/// knows the time.
+pub(super) fn check_lap(cpu: &Cpu, board: &Board, since: u64) -> Option<u64> {
+    let lap = board.lap(cpu, since)?;
     let mut stepped = cpu.clone();
     let mut reference = board.clone();
-    let mut catch_up = |board: &mut Board, elapsed| {
-        while deadlines.next <= elapsed as i64 {
-            board.advance_quiet(deadlines.every).unwrap();
-            deadlines.next += i64::from(deadlines.every);
-        }
-    };
-    catch_up(&mut reference, 0);
+    reference.set_clock(false, since as u32);
     let mut elapsed = 0;
     let mut reached = false;
-    for cycles in 1..1_500 {
-        while elapsed < cycles {
+    for cycles in 0..1_500 {
+        while elapsed <= cycles || stepped.in_block() > 0 {
+            reference.note_step(&stepped, -(elapsed as i32));
             elapsed += u64::from(stepped.step_decoded(&mut reference).unwrap());
-            catch_up(&mut reference, elapsed);
         }
-        let Some((end, (after, stored), place)) = reach(&lap, board, cycles) else {
+        let Some((end, (after, stored), _)) = reach(&lap, board, cycles) else {
             // A loop that waits for a timer only starts where it reads that.
             if reached {
                 break;
@@ -442,9 +435,6 @@ pub(super) fn check_lap(cpu: &Cpu, board: &Board, mut deadlines: Deadlines) -> O
         };
         reached = true;
         assert_eq!((end, &after), (elapsed, &stepped), "{cycles}");
-        // Unless the timer has started again since the loop read it.
-        let counts = lap.count(place).is_none_or(|(_, count)| count != u32::MAX);
-        assert_eq!(reference.undisturbed(&lap, place), counts, "{cycles}");
         assert!(reference.untouched(&lap, &stored), "{cycles}");
     }
     Some(lap.whole(1 << 40))
@@ -453,25 +443,24 @@ pub(super) fn check_lap(cpu: &Cpu, board: &Board, mut deadlines: Deadlines) -> O
 /// Have a device write to memory some cycles into a lap. Unless that is
 /// noticed, the loop has to go on as if nothing had happened.
 fn check_write(cpu: &Cpu, board: &Board, cycles: u64, addr: u32) {
-    let lap = board.lap(cpu, Deadlines::NEVER).unwrap();
-    let Some((mut elapsed, (_, stored), place)) = reach(&lap, board, cycles) else {
+    let lap = board.lap(cpu, 0).unwrap();
+    let Some((mut elapsed, (_, stored), _)) = reach(&lap, board, cycles) else {
         return;
     };
     let (mut stepped, start, mut board) = (cpu.clone(), board, board.clone());
     let mut passed = 0;
-    while passed < elapsed {
+    while passed < elapsed || stepped.in_block() > 0 {
         passed += u64::from(stepped.step_decoded(&mut board).unwrap());
     }
     let now = board.read32(addr).unwrap();
     board.write32(addr, now ^ 0x0101_0101).unwrap();
-    if !(board.undisturbed(&lap, place) && board.untouched(&lap, &stored)) {
+    if !(board.undisturbed(&lap, 0) && board.untouched(&lap, &stored)) {
         return;
     }
     for _ in 0..40 {
-        let cycles = u64::from(stepped.step_decoded(&mut board).unwrap());
-        elapsed += cycles;
-        if cycles > 0
-            && let Some((end, (after, _), _)) = reach(&lap, start, elapsed)
+        elapsed += u64::from(stepped.step_decoded(&mut board).unwrap());
+        if stepped.in_block() == 0
+            && let Some((end, (after, _), _)) = reach(&lap, start, elapsed - 1)
         {
             assert_eq!((end, &after), (elapsed, &stepped));
         }
@@ -499,11 +488,11 @@ fn a_loop_that_calls_out_while_it_counts_down_is_passed_over() {
     board.write32(cpu.r[15] + 8, 500).unwrap();
     for _ in 0..80 {
         cpu.step_decoded(&mut board).unwrap();
-        if let Some(laps) = check_lap(&cpu, &board, Deadlines::NEVER) {
+        if let Some(laps) = check_lap(&cpu, &board, 0) {
             assert!((485..500).contains(&laps), "{laps}");
         }
     }
-    assert!(check_lap(&cpu, &board, Deadlines::NEVER).is_some());
+    assert!(check_lap(&cpu, &board, 0).is_some());
 }
 
 #[test]
@@ -524,12 +513,8 @@ fn a_wait_keeps_what_it_stores_before_it_reads_the_timer() {
     });
     cpu.set_sr(0x4000_0000);
     cpu.r[1..8].copy_from_slice(&[7, 0x28, u32::MAX, 0, SCRATCH + 4, SCRATCH, TMU + 12]);
-    let deadlines = Deadlines {
-        next: 135,
-        every: 448,
-    };
     board.note_block(CODE);
-    assert!(check_lap(&cpu, &board, deadlines).is_some_and(|laps| laps > 100));
+    assert!(check_lap(&cpu, &board, 313).is_some_and(|laps| laps > 100));
 }
 
 #[test]
@@ -686,18 +671,14 @@ fn random_loops(timer: Option<u32>) -> [u32; 4] {
         if faults || cpu.pc >= CODE + 2 * words.len() as u32 - 4 {
             continue;
         }
-        let deadlines = Deadlines {
-            next: random(500) as i64 - 20,
-            every: 448,
-        };
-        let deadlines = timer.map_or(Deadlines::NEVER, |_| deadlines);
-        if let Some(laps) = check_lap(&cpu, &board, deadlines) {
+        let since = random(500) as u64;
+        if let Some(laps) = check_lap(&cpu, &board, since) {
             found += 1;
             if timer.is_none() {
                 let at = cpu.r[4 + random(3)];
                 check_write(&cpu, &board, 1 + random(20) as u64, at);
             }
-            let lap = board.lap(&cpu, deadlines).unwrap();
+            let lap = board.lap(&cpu, since).unwrap();
             let ends = |laps| lap.settle(&board, (laps, 0)).0;
             varied += u32::from(laps > 100 && ends(1) != ends(100));
             if found % 64 == 0 {
@@ -751,7 +732,7 @@ fn waiting() -> (Cpu, Board) {
 #[test]
 fn a_lap_repeats_until_its_data_or_its_code_changes() {
     let (cpu, mut board) = waiting();
-    let lap = board.lap(&cpu, Deadlines::NEVER).unwrap();
+    let lap = board.lap(&cpu, 0).unwrap();
     let stored = lap.settle(&board, (0, 0)).1;
     assert!(board.untouched(&lap, &stored));
     for at in [0, 2, 4, 8, 10].map(|offset| CODE + offset) {
@@ -768,7 +749,7 @@ fn a_lap_repeats_until_its_data_or_its_code_changes() {
 #[test]
 fn a_lap_ends_on_the_boundary_that_stepping_reaches() {
     let (cpu, board) = waiting();
-    assert!(check_lap(&cpu, &board, Deadlines::NEVER).unwrap() > 1 << 30);
+    assert!(check_lap(&cpu, &board, 0).unwrap() > 1 << 30);
 }
 
 #[test]
@@ -865,7 +846,7 @@ fn first_block(threaded: bool, cpu: &mut Cpu, board: &mut Board) -> u32 {
     let mut cost = 0;
     loop {
         cost += cpu.step_decoded(board).unwrap();
-        if cpu.timing == Timing::default() {
+        if cpu.in_block() == 0 {
             return cost;
         }
     }
@@ -1073,7 +1054,7 @@ fn r1_after(
         blocks.run(cpu, board, cycles).unwrap();
     } else {
         let mut spent = 0;
-        while spent < cycles {
+        while spent < cycles || cpu.in_block() > 0 {
             spent += cpu.step_decoded(board).unwrap();
         }
     }
@@ -1311,7 +1292,7 @@ fn a_branch_continues_in_the_mode_its_slot_selects() {
         {
             let mut board = board.clone();
             board.refresh_direct_ram();
-            board.set_ahead(true, -448, 448);
+            board.set_clock(true, 0);
             let cycles = BlockCache::default().run(&mut cpu, &mut board, 400);
             assert!(cycles.unwrap() >= 400);
         }
@@ -1393,11 +1374,7 @@ fn lap_of(cpu: &mut Cpu, board: &mut Board, steps: u32) -> Option<crate::sh4::La
     while cpu.pc != CODE {
         cpu.step_decoded(board).unwrap();
     }
-    let deadlines = Deadlines {
-        next: 100,
-        every: 448,
-    };
-    board.lap(cpu, deadlines)
+    board.lap(cpu, 348)
 }
 
 #[test]
@@ -1410,6 +1387,38 @@ fn a_timer_compared_as_a_float_is_left_to_stepping() {
     cpu.r[1] = TMU + 12;
     cpu.fr[1] = count - 20;
     assert!(lap_of(&mut cpu, &mut board, 8).is_none());
+}
+
+#[test]
+fn code_finds_a_timer_as_it_is_at_the_end_of_its_block() {
+    // MOV.L @R7,R3; ADD #1,R1 a number of times; BRA self; NOP. The timer
+    // counts every 16 cycles, and was updated 100 ago.
+    for more in [0, 7, 40, 150] {
+        let words = [&[0x6372][..], &vec![0x7101; more], &[0xaffe, 9]].concat();
+        let mut board = board_with_timer(Some(0));
+        for (at, word) in (CODE..).step_by(2).zip(words) {
+            board.write16(at, word).unwrap();
+        }
+        board.write32(TMU + 12, 1000).unwrap();
+        for threaded in [false, true] {
+            let (mut cpu, mut board) = (program_at(CODE, &[]).0, board.clone());
+            cpu.r[7] = TMU + 12;
+            board.refresh_direct_ram();
+            board.set_clock(false, 100);
+            let cost = if threaded {
+                BlockCache::default().run(&mut cpu, &mut board, 1).unwrap()
+            } else {
+                let mut cost = 0;
+                while cost == 0 || cpu.in_block() > 0 {
+                    board.note_step(&cpu, -(cost as i32));
+                    cost += cpu.step_decoded(&mut board).unwrap();
+                }
+                cost
+            };
+            assert!(cost as usize > more, "a whole block");
+            assert_eq!(cpu.r[3], 1000 - (100 + cost) / 16, "{more} {threaded}");
+        }
+    }
 }
 
 #[test]
@@ -1435,16 +1444,17 @@ fn a_loop_that_writes_to_its_page_no_longer_looks_ahead() {
     // The branch is never taken, but what it leads to would decide its cost.
     (cpu.r[1], cpu.r[3], cpu.r[4]) = (CODE + 12, 9, 0xaff8);
     assert!(lap_of(&mut cpu, &mut board, 10).is_some());
-    assert!(check_lap(&cpu, &board, Deadlines::NEVER).is_some());
+    assert!(check_lap(&cpu, &board, 0).is_some());
 }
 
 #[test]
 fn a_write_before_the_first_lap_loads_is_noticed() {
-    // NOP; MOV.L @R1,R2; ADD #1,R2; MOV.L R2,@R1; BRA 0; NOP
-    let (mut cpu, mut board) = program_at(CODE, &[9, 0x6212, 0x7201, 0x2122, 0xaffa, 9]);
+    // BF 4; NOP; 4: MOV.L @R1,R2; ADD #1,R2; MOV.L R2,@R1; BRA 0; NOP
+    let words = [0x8b00, 9, 0x6212, 0x7201, 0x2122, 0xaff9, 9];
+    let (mut cpu, mut board) = program_at(CODE, &words);
     cpu.r[1] = CODE + 64;
     let lap = lap_of(&mut cpu, &mut board, 10).unwrap();
-    let place = lap.after(1).unwrap();
+    let place = lap.after(0).unwrap();
     assert_eq!(place, (0, 1));
     let stored = board.arrive(&mut cpu, &lap, place);
     assert!(board.untouched(&lap, &stored));

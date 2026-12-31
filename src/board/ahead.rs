@@ -4,8 +4,9 @@
 //! down, so any number of them can be made at once, later, as long as the CPU
 //! observes nothing in between. An access that could, or that could start or
 //! finish something, stops with `Fault::Clock` before it has any effect.
+use super::ram::{AREA, RAM_AREA};
 use super::{Access, Board, Bus, Fault};
-use crate::sh4::{Cpu, Still, reios};
+use crate::sh4::{Cpu, Still, Timing, reios};
 
 /// Whether this is a register that suspends DMA of the sound hardware or of
 /// another device on its bus. Games write them all before each access to sound
@@ -32,29 +33,31 @@ pub(super) fn needs_clock(phys: u32, value: Option<u32>) -> bool {
     }
 }
 
-/// Where the deadlines are that the CPU may pass.
+/// What the interpreter says about the time. As in Flycast, which charges for
+/// a block before it runs it, code finds the timers as they are at its end.
 #[derive(Clone, Default)]
 pub(super) struct Timer {
-    past: i64,
-    slice: u32,
-    /// The cycles from `set_ahead` to the end of the part now running.
+    /// The cycles from the last update of the devices to `set_clock`.
+    start: u32,
+    /// Those from there to the end of the part now running.
     end: u32,
-    /// Those to the start of the current instruction, while known.
-    now: Option<i64>,
-    /// The cycles of the slices that the CPU has passed, while known.
-    passed: Option<u32>,
-    /// The CPU has stopped to find that out.
+    block: Block,
+    /// The CPU has stopped to find out which block it is in.
     asked: bool,
 }
 
-impl Timer {
-    /// The cycles of the slices that the CPU has passed some time after
-    /// `set_ahead`.
-    fn passed_at(&self, elapsed: i64) -> u32 {
-        // An instruction that starts at a deadline comes after it.
-        let passed = (self.past + elapsed).div_euclid(self.slice.into()) + 1;
-        passed.max(0) as u32 * self.slice
-    }
+/// When the current block ends.
+#[derive(Clone, Default)]
+enum Block {
+    /// Nobody keeps the time. Timers are as the last update left them.
+    #[default]
+    Untimed,
+    Unknown,
+    /// So many cycles after the last update.
+    Ends(u32),
+    /// To be worked out from an instruction, the state before it, and when it
+    /// starts.
+    Goes(u32, Timing, u32),
 }
 
 #[cfg(test)]
@@ -69,7 +72,7 @@ thread_local! {
     pub(crate) static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Cycles of loops that were passed over, unless in lockstep.
     pub(crate) static CARRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// How often the CPU has stopped to ask for the time.
+    /// How often the CPU has stopped at a timer read to ask for the time.
     pub(crate) static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// BIOS calls made while ahead of the devices.
     pub(crate) static ANSWERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -120,73 +123,140 @@ impl Board {
         self.clock_bios(cycles)
     }
 
-    /// Whether the CPU may now pass deadlines the devices have yet to reach,
-    /// which are `slice` cycles apart. It is `past` the first of them, or
-    /// that far short of it if negative.
-    #[cfg(not(feature = "profile"))]
-    pub(crate) fn set_ahead(&mut self, ahead: bool, past: i64, slice: u32) {
+    /// The interpreter is about to run, `start` cycles after the last update of
+    /// the devices. Says whether it may pass deadlines they have yet to reach.
+    pub(crate) fn set_clock(&mut self, ahead: bool, start: u32) {
         self.ahead = ahead;
         self.timer = Timer {
-            past,
-            slice,
-            end: 0,
-            now: None,
-            passed: None,
-            asked: false,
+            start,
+            block: Block::Unknown,
+            ..Timer::default()
         };
     }
 
-    /// Whether the CPU has stopped only to ask how far it has got. If so, it
-    /// has issued `elapsed` cycles since `set_ahead`. Timers read the same
-    /// until the next deadline, so returns when that is.
-    pub(crate) fn asks_time(&mut self, elapsed: u32) -> Option<u32> {
-        if !std::mem::take(&mut self.timer.asked) {
-            return None;
-        }
-        let passed = self.timer.passed_at(elapsed.into());
-        self.timer.passed = Some(passed);
-        let next = i64::from(passed) - self.timer.past;
-        Some(u32::try_from(next).unwrap_or(u32::MAX))
+    /// Nobody keeps the time from here on.
+    pub(crate) fn stop_clock(&mut self) {
+        self.ahead = false;
+        self.timer = Timer::default();
     }
 
-    /// The CPU is about to run until `end` cycles after `set_ahead`.
+    /// The CPU is about to run until `end` cycles after `set_clock`.
     pub(crate) fn set_end(&mut self, end: u32) {
         self.timer.end = end;
     }
 
-    /// Read a longword in an instruction that starts `left` cycles before
-    /// that end. If it is a timer, there is no need to stop and ask.
-    pub(crate) fn read_at(&mut self, addr: u32, left: i32) -> Result<u32, Fault> {
-        self.timer.now = Some(i64::from(self.timer.end) - i64::from(left));
+    /// The cycles from the last update to `left` before that end.
+    fn time(&self, left: i32) -> u32 {
+        (self.timer.start + self.timer.end).saturating_add_signed(-left)
+    }
+
+    /// The CPU goes on with an instruction, `left` cycles before that end. That
+    /// is enough to tell when its block ends, until `forget_block`.
+    #[inline(always)]
+    pub(crate) fn note_step(&mut self, cpu: &Cpu, left: i32) {
+        if !matches!(self.timer.block, Block::Untimed) {
+            let (pc, timing) = cpu.position();
+            self.timer.block = Block::Goes(pc, timing.clone(), self.time(left));
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn forget_block(&mut self) {
+        if !matches!(self.timer.block, Block::Untimed) {
+            self.timer.block = Block::Unknown;
+        }
+    }
+
+    /// Read a longword in a block that ends `left` cycles before that end. If
+    /// it is a timer, there is no need to stop and ask.
+    pub(crate) fn read_in_block(&mut self, addr: u32, left: i32) -> Result<u32, Fault> {
+        if matches!(self.timer.block, Block::Untimed) {
+            return self.read32(addr);
+        }
+        let end = Block::Ends(self.time(left));
+        let known = std::mem::replace(&mut self.timer.block, end);
         let value = self.read32(addr);
-        self.timer.now = None;
+        self.timer.block = known;
         value
     }
 
-    /// The CPU has got to the deadline `asks_time` told.
-    pub(crate) fn forget_time(&mut self) {
-        self.timer.passed = None;
-    }
-
-    /// Whether the CPU has stopped at a timer read.
+    /// Whether the CPU has stopped only to ask which block it is in.
     #[inline(always)]
-    pub(crate) fn asked_time(&self) -> bool {
+    pub(crate) fn has_asked(&self) -> bool {
         self.timer.asked
     }
 
-    /// Read a timer counter as it will be once the devices have caught up.
-    /// Unless this comes from `read_at`, only the interpreter's loop knows how
-    /// far the CPU has got. Then stop to ask, but stay ahead: no other device
-    /// has to act.
-    pub(super) fn count_ahead(&mut self, addr: u32) -> Result<u32, Fault> {
-        let now = self.timer.now.map(|now| self.timer.passed_at(now));
-        let Some(passed) = now.or(self.timer.passed) else {
-            self.timer.asked = true;
-            #[cfg(test)]
-            ASKED.set(ASKED.get() + 1);
-            return Err(Fault::Clock);
+    pub(crate) fn take_asked(&mut self) -> bool {
+        std::mem::take(&mut self.timer.asked)
+    }
+
+    /// The cycles from the last update to the end of the current block, if
+    /// anyone keeps the time. Stops the access if only the interpreter's loop
+    /// can find out.
+    fn block_end(&mut self) -> Result<Option<u32>, Fault> {
+        let end = match &self.timer.block {
+            Block::Untimed => return Ok(None),
+            Block::Unknown => {
+                self.timer.asked = true;
+                return Err(Fault::Clock);
+            }
+            Block::Ends(end) => *end,
+            Block::Goes(pc, timing, start) => {
+                let rest = self.rest_of_block(*pc, timing);
+                start + rest.map_or(0, |(cycles, _)| cycles)
+            }
         };
-        Ok(self.chip.count_after(addr, passed))
+        self.timer.block = Block::Ends(end);
+        Ok(Some(end))
+    }
+
+    /// Read a timer counter as it is at the end of the block.
+    pub(super) fn read_count(&mut self, addr: u32) -> Result<u32, Fault> {
+        let end = self.block_end();
+        #[cfg(test)]
+        ASKED.set(ASKED.get() + u32::from(end.is_err()));
+        let Some(end) = end? else {
+            return Ok(self.chip.read(addr));
+        };
+        if let Some(count) = self.chip.count_after(addr, end) {
+            return Ok(count);
+        }
+        if self.ahead {
+            // The interrupt may be due at a deadline that this block passes.
+            self.ahead = false;
+            return Err(Fault::Clock);
+        }
+        self.chip.advance_to(end);
+        Ok(self.chip.read(addr))
+    }
+
+    /// Bring the timers to the end of the block before a write that changes how
+    /// they count.
+    pub(super) fn sync_timers(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        if self.chip.sets_count(addr, value)
+            && let Some(end) = self.block_end()?
+        {
+            self.chip.advance_to(end);
+        }
+        Ok(())
+    }
+
+    /// What the rest of a block costs from an instruction on, and which one
+    /// ends it. `None` for code outside RAM and behind the MMU.
+    fn rest_of_block(&self, pc: u32, timing: &Timing) -> Option<(u32, u16)> {
+        Cpu::rest_of_block(self, pc, timing, |addr| {
+            let plain = addr & AREA == RAM_AREA && self.direct_mapping(addr);
+            plain.then(|| self.ram_opcode(addr))
+        })
+    }
+
+    /// Whether Flycast drops the rest of a slice when a frame ends before the
+    /// block at `pc`. It does if the CPU has to look for that block anew.
+    pub(crate) fn drops_slice_at(&self, pc: u32) -> bool {
+        self.mmu.translating()
+            || self
+                .rest_of_block(pc, &Timing::default())
+                .is_some_and(|(_, last)| Cpu::loads_status(last))
     }
 
     #[inline(always)]

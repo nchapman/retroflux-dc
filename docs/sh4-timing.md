@@ -40,8 +40,15 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
   transfers, status loads and the 224-cycle limit. A delayed conditional
   includes its slot on either path. Version 3 checkpoints retain the partial
   block cost. The Step probe uses interpreter ordering on the same handlers.
-  Execution is still interpreted: the scheduler can interrupt within a
-  block, and the dynamic compiler's IR-size cutoff isn't modeled.
+  The dynamic compiler's IR-size cutoff isn't modeled.
+- Blocks run whole. The CPU passes a deadline where the first block starts
+  more than the slice's 448 cycles in; with none left it starts another. When
+  a frame ends there, Flycast leaves its code and drops what was issued beyond
+  the deadline. It drops the whole next slice if an interrupt is taken, if
+  addresses are translated, or if the next block ends by loading SR.
+- Flycast charges for a block before it runs it, so code finds the timers as
+  they are at the end of the block, not at the last deadline. Other devices
+  stay at the deadline. Generated code doesn't model this.
 - On direct RAM outside the boot region, the decoder follows up to five
   same-page BRA/NOP exits, including zero-word slots. Behind a conditional
   branch the taken chain sets the extra issue cost if present, otherwise the

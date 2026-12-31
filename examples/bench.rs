@@ -34,8 +34,9 @@ fn sh4(steps: u32) -> Result<Report, CoreError> {
         steps,
         CYCLES,
         |step| {
-            // One VRAM increment per six cycles after the initial load.
-            (OFFSET + step * CYCLES) / 6
+            // One VRAM increment per six cycles, three more for the
+            // initial load. The lap that passes the end is completed.
+            (OFFSET + step * CYCLES - 3) / 6 + 1
         },
     )
 }
@@ -121,7 +122,7 @@ fn arm_program() -> Vec<u8> {
 #[test]
 fn guest_stores_follow_the_cpu_loops() {
     for (bytes, expected) in [
-        (cpu::program(&cpu::MEMORY), [1089, 1844, 2600]),
+        (cpu::program(&cpu::MEMORY), [1089, 1845, 2601]),
         (arm_program(), [171, 630, 1378]),
     ] {
         let mut dc = Dreamcast::from_program(&bytes).unwrap();

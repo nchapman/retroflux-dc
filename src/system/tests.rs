@@ -1,4 +1,4 @@
-use super::{Dreamcast, ENTRY};
+use super::{Dreamcast, ENTRY, SLICE};
 use crate::board::ahead::{ANSWERED, ASKED, CARRIED, HELD, LOCKSTEP, PASSED, STOOD};
 use crate::gdrom::tests::{Image, packet};
 use crate::sh4::Bus;
@@ -433,13 +433,16 @@ fn waiting_for_a_timer_ends_on_the_same_instruction() {
             CARRIED.set(0);
             compare_shapes("timeout", &setup, at + 4, true, &[shape]);
             let carried = CARRIED.get();
-            // Of 2,041,968 cycles. At the fastest rate a quotient changes
-            // between odd and even, and so the way through the remainder,
-            // every few slices. Looking for that loop does not pay, so it
-            // is only tried now and then.
+            // Of 2,041,968 cycles. A lap reads the timer as it is at the end
+            // of the block, so the count changes from lap to lap, not only at
+            // deadlines. The faster it runs, the sooner a quotient changes
+            // the way through the remainder. Looking for such a loop does not
+            // pay, so it is only tried now and then.
             let least = match (shape, mode) {
-                (Loop::Divided, 0) => 100_000,
+                (Loop::Divided, 0) => 10_000,
+                (Loop::Divided, 1) => 50_000,
                 (Loop::Divided, _) => 500_000,
+                (Loop::Scaled, 0) => 400_000,
                 _ => 800_000,
             };
             assert!(
@@ -1013,4 +1016,100 @@ fn a_loaded_state_lets_time_pass_as_the_saving_machine_does() {
         assert!(STOOD.get() > 20, "{}", STOOD.get());
     }
     assert!(other.save_state().unwrap() == dc.save_state().unwrap());
+}
+
+/// A machine that goes around in `lap`, a block that is much longer than a
+/// slice would have left.
+fn circling(lap: &[u16]) -> Dreamcast {
+    let mut code = [&[0x7101; 60][..], lap].concat();
+    code.extend([0xa000 | (0xffe - code.len() as u16), 9]);
+    let bytes: Vec<u8> = code.iter().flat_map(|op| op.to_le_bytes()).collect();
+    Dreamcast::from_program(&bytes).unwrap()
+}
+
+#[test]
+fn a_deadline_waits_for_the_block_that_passes_it() {
+    let mut dc = circling(&[]);
+    dc.run_cycles(1).unwrap();
+    let block = dc.ticks();
+    assert_eq!((dc.pc(), dc.cpu.in_block()), (ENTRY, 0));
+    assert!(block > 60);
+    // With no cycles left at all, one more starts.
+    dc.run_cycles(2 * block as u32 - 1).unwrap();
+    assert_eq!(dc.ticks(), 3 * block);
+    dc.run_cycles(block as u32).unwrap();
+    assert_eq!(dc.ticks(), 4 * block);
+}
+
+#[test]
+fn a_field_ends_without_what_the_cpu_was_late() {
+    let mut dc = circling(&[]);
+    for _ in 0..4 {
+        dc.run_field().unwrap();
+        assert_eq!(dc.ticks(), dc.next_slice - SLICE);
+    }
+    // LDC R8,SR ends the block. Flycast looks for the next one anew.
+    let mut dc = circling(&[0x480e]);
+    dc.cpu.set_general([(8, 0x4000_00f0)]);
+    for _ in 0..4 {
+        dc.run_field().unwrap();
+        let block = dc.board.drops_slice_at(dc.pc());
+        assert_eq!(dc.ticks(), dc.next_slice - if block { 0 } else { SLICE });
+    }
+    dc.cpu.pc = ENTRY;
+    assert!(dc.board.drops_slice_at(ENTRY));
+}
+
+#[test]
+fn a_state_with_an_impossible_clock_does_no_harm() {
+    // In the middle of a block that started before time did.
+    let mut dc = circling(&[]);
+    dc.cpu.step_decoded(&mut dc.board).unwrap();
+    assert!(dc.cpu.in_block() > dc.ticks as u32);
+    let state = dc.save_state().unwrap();
+    let mut restored = circling(&[]);
+    if restored.restore_state(&state).is_ok() {
+        restored.run_cycles(1_000).unwrap();
+        assert!(restored.ticks() < 2_000);
+    }
+    // No deadline to come, and one at the end of time.
+    let last = u64::MAX / SLICE * SLICE;
+    for (ticks, next_slice) in [(0, 0), (last - 1, last)] {
+        let mut dc = circling(&[]);
+        (dc.requested, dc.ticks, dc.next_slice) = (ticks, ticks, next_slice);
+        let state = dc.save_state().unwrap();
+        assert!(circling(&[]).restore_state(&state).is_err(), "{ticks}");
+    }
+}
+
+#[test]
+fn a_loaded_state_knows_which_pages_of_code_were_written_to() {
+    // BRA to +4, which holds BRA back to the start.
+    let bytes: Vec<u8> = [0xa000u16, 9, 0xaffc, 9]
+        .iter()
+        .flat_map(|op| op.to_le_bytes())
+        .collect();
+    let run = |write: bool| {
+        let mut dc = Dreamcast::from_program(&bytes).unwrap();
+        dc.run_cycles(100).unwrap();
+        if write {
+            dc.board.write32(ENTRY + 0x100, 0).unwrap();
+        }
+        let state = dc.save_state().unwrap();
+        let mut restored = Dreamcast::from_program(&bytes).unwrap();
+        restored.restore_state(&state).unwrap();
+        for cycles in [1, 7, 100, 1_000] {
+            dc.run_cycles(cycles).unwrap();
+            restored.run_cycles(cycles).unwrap();
+            assert!(dc.save_state().unwrap() == restored.save_state().unwrap());
+        }
+        // What the next block costs, which is only two instructions if jumps
+        // are not followed.
+        let mut cost = restored.cpu.step_decoded(&mut restored.board).unwrap();
+        while restored.cpu.in_block() > 0 {
+            cost += restored.cpu.step_decoded(&mut restored.board).unwrap();
+        }
+        cost
+    };
+    assert!(run(true) < run(false));
 }

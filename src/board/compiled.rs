@@ -256,6 +256,7 @@ impl Board {
         is_count(addr).then(|| {
             self.chip
                 .count_after(addr, horizon.passed(now) * horizon.slice)
+                .unwrap_or(0)
         })
     }
 }

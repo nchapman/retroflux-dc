@@ -74,7 +74,7 @@ pub(super) fn defined(op: u16) -> bool {
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Timing {
+pub(crate) struct Timing {
     // CONTROL also denotes no available partner, including on reset.
     issue: Issue,
     block_cycles: u32,

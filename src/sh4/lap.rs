@@ -63,35 +63,15 @@ pub(crate) struct Counter {
     /// The cycles its divider has seen, and how many bits of them it drops.
     pub phase: u32,
     pub shift: u32,
+    /// How many cycles it is ahead of the devices.
+    pub lead: u32,
 }
 
 impl Counter {
-    /// How far it counts in some more cycles.
+    /// How far it has counted some cycles after the devices were updated.
     fn counts(&self, cycles: u64) -> u64 {
+        let cycles = cycles.saturating_sub(self.lead.into());
         ((u64::from(self.phase) + cycles) >> self.shift) - u64::from(self.phase >> self.shift)
-    }
-}
-
-/// When the devices, and so the timers, next catch up with the CPU, and how
-/// many cycles apart they do.
-#[derive(Clone, Copy)]
-pub(crate) struct Deadlines {
-    pub next: i64,
-    pub every: u32,
-}
-
-impl Deadlines {
-    #[cfg(test)]
-    pub(crate) const NEVER: Self = Self {
-        next: i64::MAX,
-        every: 448,
-    };
-
-    /// The cycles the devices have seen when an instruction starts.
-    fn passed(&self, start: u64) -> u64 {
-        let every = u64::from(self.every);
-        let past = i64::try_from(start).map_or(i64::MAX, |start| start - self.next);
-        u64::try_from(past).map_or(0, |past| (past / every + 1) * every)
     }
 }
 
@@ -401,7 +381,10 @@ struct Count {
 struct Wait {
     addr: u32,
     timer: Counter,
-    deadlines: Deadlines,
+    /// The cycles from the last update of the devices to the start.
+    since: u64,
+    /// Those from the read to the end of its block, which is when it reads.
+    rest: u64,
     /// How many counts later the loop still does the same.
     last: u64,
     /// What has been stored on the way to the first lap.
@@ -415,7 +398,7 @@ struct Wait {
 impl Wait {
     /// How far the timer has counted when an instruction starts.
     fn counts(&self, start: u64) -> u64 {
-        self.timer.counts(self.deadlines.passed(start))
+        self.timer.counts(self.since + start + self.rest)
     }
 }
 
@@ -437,6 +420,8 @@ pub(crate) struct Lap {
     lead: u64,
     /// When in a lap each instruction ends.
     ends: Vec<u64>,
+    /// Which of them end a block.
+    exits: Vec<usize>,
     /// The CPU at the start of the first.
     start: Cpu,
     reads: Vec<(u32, usize, u32)>,
@@ -446,6 +431,8 @@ pub(crate) struct Lap {
 }
 
 struct Traced {
+    /// Which instructions end a block.
+    exits: Vec<usize>,
     /// When each instruction ends, and what the CPU holds then.
     steps: Vec<(u64, Values)>,
     /// The rest of the CPU after each, if asked for.
@@ -466,6 +453,7 @@ fn trace<M: Still>(cpu: &Cpu, bus: &mut Trial<M>, whole: bool) -> Option<Traced>
     let mut cpus = Vec::new();
     let mut steps = Vec::with_capacity(LONGEST);
     let mut ends = Vec::with_capacity(LONGEST);
+    let mut exits = Vec::new();
     let mut elapsed = 0;
     bus.code.clear();
     bus.loads.clear();
@@ -482,6 +470,9 @@ fn trace<M: Still>(cpu: &Cpu, bus: &mut Trial<M>, whole: bool) -> Option<Traced>
             [(_, 0, _)] => longest = LONGEST_WAIT,
             _ => return None,
         }
+        if trial.in_block() == 0 {
+            exits.push(steps.len());
+        }
         steps.push((elapsed, Values::of(&trial)));
         if whole {
             cpus.push(trial.clone());
@@ -489,7 +480,8 @@ fn trace<M: Still>(cpu: &Cpu, bus: &mut Trial<M>, whole: bool) -> Option<Traced>
         ends.push((bus.code.len(), bus.loads.len()));
         // A function called twice each lap returns to different places.
         if trial.pc == cpu.pc && trial.r[15] == cpu.r[15] && trial.pr == cpu.pr {
-            return (elapsed > 0).then(|| Traced {
+            return (elapsed > 0 && !exits.is_empty()).then(|| Traced {
+                exits,
                 steps,
                 cpus,
                 end: trial,
@@ -573,11 +565,12 @@ fn leaves_what_it_reads(lap: &Traced, stores: &[Store], end: &Varied) -> bool {
 
 impl Lap {
     /// Follow the CPU around the loop it is in, if it is in one like that.
-    pub(crate) fn find(cpu: &Cpu, memory: &impl Still, deadlines: Deadlines) -> Option<Self> {
+    /// It is `since` cycles after the last update of the devices.
+    pub(crate) fn find(cpu: &Cpu, memory: &impl Still, since: u64) -> Option<Self> {
         let mut bus = Trial::new(memory);
         let first = trace(cpu, &mut bus, false);
         if let &[(_, at, _)] = &bus.timers[..] {
-            return Self::find_wait(cpu, at, memory, deadlines);
+            return Self::find_wait(cpu, at, memory, since);
         }
         let first = first?;
         let half = bus.stores.len();
@@ -653,6 +646,7 @@ impl Lap {
         Some(Self {
             lead: 0,
             ends,
+            exits: first.exits,
             start: cpu.clone(),
             reads,
             devices,
@@ -669,12 +663,7 @@ impl Lap {
     /// `find` for a loop that reads a timer once a lap, the first time after
     /// `lead` instructions. Only what it makes of that count may differ from
     /// lap to lap.
-    fn find_wait(
-        cpu: &Cpu,
-        lead: usize,
-        memory: &impl Still,
-        deadlines: Deadlines,
-    ) -> Option<Self> {
+    fn find_wait(cpu: &Cpu, lead: usize, memory: &impl Still, since: u64) -> Option<Self> {
         let mut bus = Trial::new(memory);
         let mut start = cpu.clone();
         let mut before = 0;
@@ -726,12 +715,14 @@ impl Lap {
             return None;
         }
 
+        let rest = lap.steps[lap.exits[0]].0;
         let words = bus.words.into_inner();
         let reads = only_read(memory, &stores, bus.reads.into_inner(), &words)?;
         let values = |s: &Store| (s.addr, s.size, s.value);
         Some(Self {
             lead: before,
             ends: lap.steps.iter().map(|&(elapsed, _)| elapsed).collect(),
+            exits: lap.exits,
             start,
             reads,
             devices: Vec::new(),
@@ -739,7 +730,8 @@ impl Lap {
             kind: Kind::Wait(Box::new(Wait {
                 addr,
                 timer,
-                deadlines,
+                since,
+                rest,
                 last: last.into(),
                 led: led.iter().map(values).collect(),
                 stores: stores.iter().map(|s| (s.addr, s.size)).collect(),
@@ -799,32 +791,32 @@ impl Lap {
         self.lead + lap * self.period() + at.checked_sub(1).map_or(0, |i| self.ends[i])
     }
 
-    /// What the timer reads somewhere, once the devices have caught up.
-    pub(crate) fn count(&self, place: Place) -> Option<(u32, u32)> {
+    /// What the timer is at once the devices have been updated for some cycles.
+    pub(crate) fn count(&self, passed: u64) -> Option<(u32, u32)> {
         let Kind::Wait(wait) = &self.kind else {
             return None;
         };
-        let counts = wait.counts(self.elapsed(place));
+        let counts = wait.timer.counts(passed);
         let count = u64::from(wait.timer.count).checked_sub(counts);
         // No counter reads this, so one that has started again is noticed.
         Some((wait.addr, count.map_or(u32::MAX, |count| count as u32)))
     }
 
-    /// The first instruction boundary `cycles` or more after the start.
-    /// `None` if that is before the first lap, or the loop may have ended.
+    /// Where the first block starts that does so more than `cycles` after the
+    /// start. `None` if that is before the first lap, or the loop may have
+    /// ended.
     pub(crate) fn after(&self, cycles: u64) -> Option<Place> {
         let cycles = cycles.checked_sub(self.lead)?;
-        if cycles == 0 && self.lead > 0 {
-            return None;
+        let (mut lap, rest) = (cycles / self.period(), cycles % self.period());
+        let mut exit = self.exits.partition_point(|&i| self.ends[i] <= rest);
+        if exit == self.exits.len() {
+            (lap, exit) = (lap + 1, 0);
         }
-        let lap = cycles.saturating_sub(1) / self.period();
         let sure = match &self.kind {
             Kind::Count(count) => lap <= count.last,
             Kind::Wait(wait) => self.counts(wait, lap) <= wait.last,
         };
-        let rest = cycles - lap * self.period();
-        let at = self.ends.partition_point(|&end| end < rest);
-        sure.then_some((lap, at + 1))
+        sure.then_some((lap, self.exits[exit] + 1))
     }
 
     /// Everything as the loop has it somewhere that `whole` or `after` say it

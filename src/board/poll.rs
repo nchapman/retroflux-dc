@@ -3,7 +3,7 @@
 //! checks scheduled devices and interrupts at the slice boundary. This is
 //! an interpreter optimization, not a change to the guest issue model.
 use super::{Access, Board, Bus, Fault, get, onchip::is_count};
-use crate::sh4::{Counter, Cpu, Deadlines, Lap, Place, Still, reios::Answer};
+use crate::sh4::{Counter, Cpu, Lap, Place, Still, reios::Answer};
 use std::cell::Cell;
 
 // Only main and on-chip RAM, without a TLB walk. Nothing but the CPU touches
@@ -120,22 +120,22 @@ impl Board {
     /// `budget`. Returns the cycles they take.
     #[cfg(test)]
     pub(crate) fn fold_poll(&mut self, cpu: &mut Cpu, budget: u64) -> u64 {
-        self.lap(cpu, Deadlines::NEVER)
+        self.lap(cpu, 0)
             .map_or(0, |lap| self.turn(cpu, &lap, budget))
     }
 
     /// The loop the CPU is in, if it is one to pass over.
     #[cfg(test)]
-    pub(crate) fn lap(&self, cpu: &Cpu, deadlines: Deadlines) -> Option<Lap> {
+    pub(crate) fn lap(&self, cpu: &Cpu, since: u64) -> Option<Lap> {
         if cpu.sleeping {
             return None;
         }
-        Lap::find(cpu, &Watched::new(self, None), deadlines)
+        Lap::find(cpu, &Watched::new(self, None), since)
     }
 
     /// The loop the CPU is in, if it is one to pass over. The sound hardware
     /// catches up if the loop looks at it.
-    pub(crate) fn lap_with_sound(&mut self, cpu: &Cpu, deadlines: Deadlines) -> Option<Lap> {
+    pub(crate) fn lap_with_sound(&mut self, cpu: &Cpu, since: u64) -> Option<Lap> {
         if cpu.sleeping {
             return None;
         }
@@ -146,7 +146,7 @@ impl Board {
         let mut line = None;
         loop {
             let board = Watched::new(self, line);
-            let lap = Lap::find(cpu, &board, deadlines);
+            let lap = Lap::find(cpu, &board, since);
             let (asks, lags) = (board.asks.get() && line.is_none(), board.lags.get());
             if lap.is_some() || !(asks || lags) {
                 return lap;
@@ -216,10 +216,11 @@ impl Board {
             || self.holly.reg(0x6c14) != 0 && self.pvr.cycles_to_callback() <= cycles
     }
 
-    /// Whether the loop would still do the same: the BIOS would answer as it
-    /// did, and the timer has only counted on.
-    pub(crate) fn undisturbed(&self, lap: &Lap, place: Place) -> bool {
-        lap.count(place)
+    /// Whether the loop would still do the same, with the devices updated for
+    /// `passed` cycles since it was found: the BIOS would answer as it did, and
+    /// the timer has only counted on.
+    pub(crate) fn undisturbed(&self, lap: &Lap, passed: u64) -> bool {
+        lap.count(passed)
             .is_none_or(|(addr, count)| self.chip.read(addr) == count)
             && lap
                 .calls()

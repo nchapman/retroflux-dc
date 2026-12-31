@@ -49,8 +49,9 @@ const HEADER: usize = 4 + 2 + 32;
 const DIGEST: usize = 32;
 
 record!(Dreamcast {requested,ticks,next_slice,cpu,board} skip {program,content_id,blocks,engine,probes,failed, #[cfg(feature = "timing-controls")] sh4_cost}
-    check |d| d.ticks>=d.requested && d.ticks-d.requested<SLICE && d.next_slice.is_multiple_of(SLICE)
-        && d.next_slice>d.ticks && d.next_slice-d.ticks<=SLICE => invalid("invalid scheduler phase"));
+    check |d| d.ticks>=d.requested && d.ticks-d.requested<=SLICE && d.next_slice.is_multiple_of(SLICE)
+        && (SLICE..=u64::MAX / 2).contains(&d.next_slice)
+        && d.next_slice>=d.ticks && d.next_slice-d.ticks<=SLICE => invalid("invalid scheduler phase"));
 
 impl Dreamcast {
     /// Use the one that `other` has, without its code.
