@@ -65,6 +65,13 @@ it. The driver has to have `GL_EXT_clip_control`.
   `gpu/src/gles/order.rs` joins those with the same settings, if the later one
   shares no pixel with any draw in between.
 - **Shadow volumes** use the stencil buffer where the scene allows.
+- **The secondary accumulation buffer** is attached next to the picture, and
+  color masks say which of the two a draw changes, so that nothing has to switch
+  framebuffers. Shaders read it where they draw. This takes
+  `GL_EXT_draw_buffers_indexed` and `GL_EXT_shader_framebuffer_fetch`. A draw that
+  both reads and changes the buffer still reads a copy: llvmpipe and panfrost get
+  it wrong when a draw blends with what it fetched. Without the extensions there
+  are two framebuffers, and every read is from a copy.
 - **Pictures stay on the GPU.** A pass writes the rows to a buffer that stays
   mapped (`GL_EXT_buffer_storage`), and the screen is drawn from there. Memory
   that the GPU shares can be uncached for the CPU: a Mali-G31 board takes 11 ms to

@@ -43,8 +43,14 @@ impl Screen {
         let mut made = Ok(());
         for (program, stretched) in self.programs.iter_mut().zip([0, 1]) {
             let constants = [("STRETCHED", stretched)];
-            made = shaders::program(gl, vertex, &shader, &constants, places)
-                .map(|(made, _)| *program = Some(made));
+            made = shaders::program(
+                gl,
+                vertex,
+                &shader,
+                (&constants, Default::default()),
+                places,
+            )
+            .map(|(made, _)| *program = Some(made));
             if made.is_err() {
                 break;
             }

@@ -63,7 +63,7 @@ Dynamite Cop is left out: its saved state was taken while the game was paused, s
 
 Open, in order:
 
-1. Power Stone loses to Flycast. The GPU limits it, and the cause is the secondary accumulation buffer: see the GPU review below.
+1. Power Stone beats Flycast now, but does not reach 60. The table above is from before that: see the GPU review below.
 2. Retroflux is slower than RetroArch with this core. Sound is off in RetroArch, which may be part of it.
 3. Gunbird 2 is slightly behind Flycast in Retroflux, with sound underruns.
 4. What limits Virtua Tennis is not known.
@@ -74,7 +74,9 @@ At `ea38d6d`, still pictures of ten games in play, drawn on the board with OpenG
 
 Four reviews of the GPU pipeline at `f4becc3` (Vulkan, OpenGL ES on Mali, PowerVR accuracy, threads and unsafe code) found nothing that had to be fixed before landing. They read the code. Only what is marked measured was run, on the board, over 270 frames of play from a saved state in a small test host, so do not compare those times with the table above.
 
-Power Stone, measured: each frame switches framebuffers 8 times and copies the whole secondary buffer 4 times (`Painter::enter` and `copy_secondary` in `gpu/src/gles/painter.rs`). Ignoring the buffer selection, which draws a wrong picture, took the mean from 24.2 to 14.3 ms, so 10 ms is the most there is to gain. Try one framebuffer with both colors attached, and choose with color masks per attachment. The copies are still needed then.
+Power Stone, measured: switching framebuffers 8 times a frame and copying the secondary buffer 4 times cost about 7 ms. Both are gone where the driver has framebuffer fetch: the mean went from 24.2 to 17.0 ms, with the same picture. In Retroflux it went from 34 to 49 fps, where Flycast shows 38.
+
+On the board (Mesa 25.2.8, panfrost) two tests fail: `a_flood_of_volume_faces_is_drawn_within_the_limits_of_a_gpu`, which also failed before, and `shadows_fall_on_the_picture_whatever_was_drawn_last` for the path with copies, which that board no longer takes. Shadows are lost there after a switch of framebuffers. Neither cause is known. Both pass with llvmpipe.
 
 Not a problem: the external dependency of `create_pass` in `gpu/src/vulkan/painter.rs` leaves reads out of its source access. A write after a read needs only the order of the stages, which it has, and synchronization validation finds nothing.
 

@@ -68,17 +68,54 @@ pub(super) fn vertex(gl: &glow::Context, shader: &Shader, places: Places) -> Res
     compile(gl, glow::VERTEX_SHADER, &source.text)
 }
 
+/// What the writer calls the color that a fragment shader returns, and how the
+/// shaders read the secondary buffer.
+const COLOR: &str = "layout(location = 0) out vec4 _fs2p_location0;";
+const READ: &str = "texelFetch(_group_1_binding_0_fs, ivec2(uvec2(in_.pos.xy)), 0)";
+
+/// How a program uses a secondary buffer that is attached as the second color,
+/// in one way at most. WGSL has no words for this.
+#[derive(Clone, Copy, Default)]
+pub(super) struct InPlace {
+    pub reads: bool,
+    pub writes: bool,
+}
+
+impl InPlace {
+    fn apply(self, text: &str) -> Result<String> {
+        if !self.reads && !self.writes {
+            return Ok(text.into());
+        }
+        if !text.contains(COLOR) || self.reads && !text.contains(READ) {
+            return Err("the shader writer has other names than expected".into());
+        }
+        let color = if self.writes {
+            &COLOR.replace("= 0", "= 1")
+        } else {
+            COLOR
+        };
+        if !self.reads {
+            return Ok(text.replace(COLOR, color));
+        }
+        let both = format!("{color}\nlayout(location = 1) inout vec4 secondary;");
+        let text = text.replace(COLOR, &both).replace(READ, "secondary");
+        // Extensions go right after the version.
+        let extension = "\n#extension GL_EXT_shader_framebuffer_fetch : require\n";
+        Ok(text.replacen('\n', extension, 1))
+    }
+}
+
 /// A program of `vertex` and the entry point `fragment`, with these constants
 /// set, and what stands for each member of the latter's immediate data.
 pub(super) fn program(
     gl: &glow::Context,
     vertex: glow::Shader,
     shader: &Shader,
-    constants: Constants<'_>,
+    (constants, in_place): (Constants<'_>, InPlace),
     places: Places,
 ) -> Result<(glow::Program, Vec<Option<glow::UniformLocation>>)> {
     let source = translate(shader, ShaderStage::Fragment, "fragment", constants, places)?;
-    let fragment = compile(gl, glow::FRAGMENT_SHADER, &source.text)?;
+    let fragment = compile(gl, glow::FRAGMENT_SHADER, &in_place.apply(&source.text)?)?;
     let program = link(gl, &[vertex, fragment]);
     // SAFETY: the context is current. A program keeps what it needs of it.
     unsafe { gl.delete_shader(fragment) };

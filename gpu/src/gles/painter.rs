@@ -5,7 +5,7 @@ use super::{
     own::function,
     rows::{Fence, Pool, Rows, Slot},
     shaders,
-    shaders::Places,
+    shaders::{InPlace, Places},
     take_over,
     textures::{Palette, Textures, first_color, numbered},
 };
@@ -109,6 +109,42 @@ impl Clip {
     }
 }
 
+/// Has the secondary buffer attached next to the picture. Shaders read it where
+/// they draw, and masks say which of the two a draw changes.
+#[derive(Clone, Copy)]
+struct Beside(unsafe extern "system" fn(u32, u8, u8, u8, u8));
+
+impl Beside {
+    /// None if the driver cannot do that.
+    fn find(gl: &glow::Context) -> Option<Self> {
+        let found = function("glColorMaskiEXT");
+        let extensions = gl.supported_extensions();
+        let has = |name| extensions.contains(name);
+        if found.is_null()
+            || !has("GL_EXT_draw_buffers_indexed")
+            || !has("GL_EXT_shader_framebuffer_fetch")
+        {
+            return None;
+        }
+        // SAFETY: this is what the extension declares.
+        Some(Self(unsafe {
+            std::mem::transmute::<
+                *const std::ffi::c_void,
+                unsafe extern "system" fn(u32, u8, u8, u8, u8),
+            >(found)
+        }))
+    }
+
+    /// Have draws change only this color.
+    fn aim(self, into: usize) {
+        for color in 0..2 {
+            let on = u8::from(color == into);
+            // SAFETY: the current context has the extension.
+            unsafe { self.0(color as u32, on, on, on, on) };
+        }
+    }
+}
+
 /// What it draws to, all of one size. The first is the picture, and the second
 /// a buffer that a scene can blend with.
 #[derive(Default)]
@@ -120,6 +156,8 @@ struct Target {
     /// With a stencil. See `Mark`.
     depth: Option<glow::Renderbuffer>,
     framebuffers: [Option<glow::Framebuffer>; 2],
+    /// With both colors, if there is a `Beside`.
+    both: Option<glow::Framebuffer>,
 }
 
 /// What `draw.wgsl` has fixed for a program.
@@ -129,6 +167,8 @@ struct Look {
     shadowed: bool,
     two_volume: bool,
     secondary: bool,
+    /// It draws to the second color that is attached.
+    beside: bool,
     punch: bool,
     pcw: u32,
     /// TSP and TCW of each set of parameters.
@@ -138,7 +178,9 @@ struct Look {
 }
 
 impl Look {
-    fn new(state: State, material: &Material) -> Self {
+    /// `beside` is whether both colors are attached.
+    fn new(state: State, material: &Material, beside: bool) -> Self {
+        let beside = beside && state.writes_secondary();
         let &[pcw, tsp0, tcw0, tsp1, tcw1, _, _, flags, ..] = material;
         if state.reads_secondary() {
             // Only which pixels it has matters, and only alpha tests depend on
@@ -149,6 +191,7 @@ impl Look {
                     rejects: state.rejects,
                     shadowed: state.shadowed && state.rejects,
                     secondary: true,
+                    beside,
                     pcw: if state.rejects { pcw & 3 << 16 } else { 0 },
                     ..Self::default()
                 };
@@ -183,6 +226,7 @@ impl Look {
             shadowed: state.shadowed,
             two_volume: state.two_volume,
             secondary: state.reads_secondary(),
+            beside,
             punch: flags & 7 == 4,
             pcw: pcw & (clip | TEXTURED | 4),
             words: [
@@ -351,6 +395,7 @@ impl Mark {
 /// `destroy` does not.
 pub(crate) struct Painter {
     clip: Clip,
+    beside: Option<Beside>,
     /// The GPU can sample twice along the longer axis of a footprint.
     anisotropic: bool,
     /// What all `programs` begin with.
@@ -386,6 +431,7 @@ impl Painter {
         let gl = context.gl();
         let mut painter = Self {
             clip: Clip::find(gl)?,
+            beside: Beside::find(gl),
             // Drivers without a GPU take far more than two samples, and blur
             // what has its natural size.
             anisotropic: context.acceleration() != Acceleration::Software
@@ -656,16 +702,23 @@ impl Painter {
             gl.bind_renderbuffer(glow::RENDERBUFFER, target.depth);
             gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH32F_STENCIL8, width, height);
             gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-            for (framebuffer, color) in target.framebuffers.iter_mut().zip(target.colors) {
+            let [picture, secondary] = target.colors;
+            let [first, second] = &mut target.framebuffers;
+            let both = self
+                .beside
+                .map(|_| (&mut target.both, [picture, secondary]));
+            for (framebuffer, colors) in [(first, [picture, None]), (second, [secondary, None])]
+                .into_iter()
+                .chain(both)
+            {
                 *framebuffer = Some(gl.create_framebuffer()?);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, *framebuffer);
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    color,
-                    0,
-                );
+                let places = [glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1];
+                for (place, color) in places.into_iter().zip(colors) {
+                    let texture = glow::TEXTURE_2D;
+                    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, place, texture, color, 0);
+                }
+                gl.draw_buffers(&places[..colors.iter().flatten().count()]);
                 gl.framebuffer_renderbuffer(
                     glow::FRAMEBUFFER,
                     glow::DEPTH_STENCIL_ATTACHMENT,
@@ -745,11 +798,16 @@ impl Painter {
         if let Entry::Vacant(vacant) = self.programs.entry(look) {
             let constants = look.constants();
             let vertex = self.vertex.expect("made with the painter");
+            let in_place = InPlace {
+                // Drivers get it wrong if a draw blends with what it reads.
+                reads: look.secondary && !look.beside && self.beside.is_some(),
+                writes: look.beside,
+            };
             vacant.insert(shaders::program(
                 gl,
                 vertex,
                 &TEXTURED_DRAW,
-                &constants,
+                (&constants, in_place),
                 PLACES,
             )?);
         }
@@ -765,7 +823,7 @@ impl Painter {
         stride: u32,
         (run, range): (&Run, Range<u32>),
     ) -> Result<Draw> {
-        let look = Look::new(state, material);
+        let look = Look::new(state, material, self.beside.is_some());
         self.have(gl, look)?;
         let mut textures = [None; 2];
         let mut palettes = [0; 2];
@@ -940,12 +998,24 @@ impl Painter {
             gl.bind_sampler(ACCUMULATION, None);
         }
         // Buffers start out black and infinitely far away.
-        if frame.uses_secondary() {
-            self.enter(gl, 1);
-            clear(gl, glow::COLOR_BUFFER_BIT);
+        let beside = self.beside.filter(|_| frame.uses_secondary());
+        if beside.is_some() {
+            self.enter_both(gl);
+        } else {
+            if frame.uses_secondary() {
+                self.enter(gl, 1);
+                clear(gl, glow::COLOR_BUFFER_BIT);
+            }
+            self.enter(gl, 0);
         }
-        self.enter(gl, 0);
         clear(gl, glow::COLOR_BUFFER_BIT | DEPTHS);
+        if let Some(beside) = beside {
+            beside.aim(0);
+        }
+        let aim = |into| match beside {
+            Some(beside) => beside.aim(into),
+            None => self.enter(gl, into),
+        };
         let mut into = 0;
         // Whether the copy still shows what is in the secondary buffer.
         let mut copied = false;
@@ -956,8 +1026,17 @@ impl Painter {
                 other => {
                     match other {
                         Action::Cast(cast, range) => self.cast(gl, *cast, range),
-                        Action::Darken(range) => self.darken(gl, range, frame),
+                        Action::Darken(range) => {
+                            aim(0);
+                            into = 0;
+                            self.darken(gl, range, frame);
+                        }
                         _ => clear(gl, DEPTHS),
+                    }
+                    if let Some(beside) = beside {
+                        // Casting left every mask open.
+                        beside.aim(0);
+                        into = 0;
                     }
                     // Those changed the state that this is about.
                     last = None;
@@ -965,14 +1044,20 @@ impl Painter {
                 }
             };
             let state = draw.state;
-            if state.reads_secondary() && !std::mem::replace(&mut copied, true) {
+            if state.reads_secondary()
+                && (beside.is_none() || state.feeds_itself())
+                && !std::mem::replace(&mut copied, true)
+            {
                 self.copy_secondary(gl);
+                if beside.is_some() {
+                    self.enter_both(gl);
+                }
                 into = usize::MAX;
             }
             let wanted = usize::from(state.writes_secondary());
             if into != wanted {
                 into = wanted;
-                self.enter(gl, into);
+                aim(into);
             }
             self.set(gl, draw, last);
             last = Some(draw);
@@ -981,12 +1066,30 @@ impl Painter {
             unsafe { gl.draw_arrays(glow::TRIANGLES, draw.range.start as i32, count) };
             copied &= !state.writes_secondary();
         }
+        // SAFETY: as above.
+        unsafe {
+            // Nothing needs these any more, so tilers need not keep them.
+            let done = [glow::DEPTH_STENCIL_ATTACHMENT, glow::COLOR_ATTACHMENT1];
+            if beside.is_some() {
+                gl.color_mask(true, true, true, true);
+                gl.invalidate_framebuffer(glow::FRAMEBUFFER, &done);
+            } else {
+                self.enter(gl, 0);
+                gl.invalidate_framebuffer(glow::FRAMEBUFFER, &done[..1]);
+            }
+        }
     }
 
     /// Draw to one of the colors from now on.
     fn enter(&self, gl: &glow::Context, into: usize) {
         // SAFETY: the context is current and the framebuffer complete.
         unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, self.target.framebuffers[into]) };
+    }
+
+    /// Draw to what `Beside` aims at from now on.
+    fn enter_both(&self, gl: &glow::Context) {
+        // SAFETY: as above.
+        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, self.target.both) };
     }
 
     /// Draw in this way from now on, given what was drawn before if nothing
@@ -1127,9 +1230,6 @@ impl Painter {
         self.clip.set(false);
         // SAFETY: the context is current, and the picture is what is bound.
         unsafe {
-            self.enter(gl, 0);
-            // Nothing needs the depths any more, so tilers need not keep them.
-            gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::DEPTH_STENCIL_ATTACHMENT]);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             self.leave_rows(gl, slot);
             gl.disable(glow::DEPTH_TEST);
@@ -1165,7 +1265,7 @@ impl Target {
     fn release(&mut self, gl: &glow::Context) {
         // SAFETY: the context is current, and these are its own.
         unsafe {
-            for framebuffer in self.framebuffers.into_iter().flatten() {
+            for framebuffer in self.framebuffers.into_iter().chain([self.both]).flatten() {
                 gl.delete_framebuffer(framebuffer);
             }
             for texture in self.colors.into_iter().chain([self.copy]).flatten() {
@@ -1217,6 +1317,119 @@ fn blend(tsp: u8) -> (u32, u32) {
 mod tests {
     use super::*;
     use crate::{GLOBALS, TABLES, gles::own::Own};
+
+    /// Triangles over a corner of 32 by 32 pixels, each with a blend, a gray
+    /// and the length of its sides.
+    fn corners(draws: &[(u8, f32, f32)]) -> (Vec<u8>, Vec<u8>, Vec<Run>, Vec<Step>) {
+        let (mut vertices, mut materials) = (Vec::new(), Vec::new());
+        let (mut runs, mut steps) = (Vec::new(), Vec::new());
+        for (n, &(blend, gray, side)) in draws.iter().enumerate() {
+            let start = n as u32 * 3;
+            for [x, y] in [[0., 0.], [side, 0.], [0., side]] {
+                let gray = u32::from_ne_bytes([(gray * 255.) as u8; 4]) | 0xff00_0000;
+                let place = [x, y, 1., 0., 0., 0., 0.].map(f32::to_bits);
+                vertices.extend(place.into_iter().chain([gray, 0, gray, 0, n as u32]));
+            }
+            materials.extend([0u32, u32::from(blend) << 24, 0, 0, 0, 0, 0, 0, 0, 0]);
+            runs.push(Run {
+                start,
+                bounds: [0., 0., side, side],
+            });
+            let state = State {
+                blend,
+                depth: 7,
+                write: false,
+                rejects: false,
+                shadowed: false,
+                two_volume: false,
+                mark: Some(true),
+            };
+            steps.push(Step::Draw(state, start..start + 3));
+        }
+        let bytes = |words: &[u32]| bytemuck::cast_slice(words).to_vec();
+        (bytes(&vertices), bytes(&materials), runs, steps)
+    }
+
+    const SET: u8 = 1 << 5;
+    const ADD: u8 = 1 << 5 | 1 << 2;
+    const FROM: u8 = 2;
+    const TO: u8 = 1;
+
+    /// The picture of these, with the secondary buffer beside it or copied.
+    fn picture(draws: &[(u8, f32, f32)], more: &[(usize, Step)], beside: bool) -> Vec<u32> {
+        let own = Own::open().unwrap();
+        let context = own.context();
+        let (vertices, materials, runs, mut steps) = corners(draws);
+        for (at, step) in more {
+            steps.insert(*at, step.clone());
+        }
+        let mut globals = [0u32; GLOBALS / 4];
+        globals[..2].copy_from_slice(&[32f32.to_bits(); 2]);
+        globals[SHADOW_SCALE / 4] = 0.5f32.to_bits();
+        let frame = Frame {
+            size: [32, 32],
+            globals: bytemuck::cast_slice(&globals),
+            tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),
+            vertices: &vertices,
+            materials: &materials,
+            runs: &runs,
+            volumes: &[],
+            bins: &[],
+            items: &[],
+            decoded: true,
+            steps: &steps,
+        };
+        let mut painter = Painter::new(context).unwrap();
+        assert!(painter.beside.is_some(), "a driver that can do both");
+        painter.beside = painter.beside.filter(|_| beside);
+        // Twice, to find out what the first one leaves behind.
+        let [first, second] = [0; 2].map(|_| {
+            painter.draw(context, &frame).unwrap();
+            painter.finish(context).unwrap();
+            painter.read(context).unwrap().to_vec()
+        });
+        painter.destroy(context);
+        assert!(first == second);
+        first
+    }
+
+    #[test]
+    fn a_secondary_buffer_beside_the_picture_is_like_one_that_is_copied() {
+        let draws = [
+            (SET, 0.1, 60.),
+            // Still black.
+            (ADD | FROM, 1., 60.),
+            (SET | TO, 0.2, 40.),
+            (ADD | FROM, 1., 60.),
+            // Each has to see what the last one left.
+            (ADD | FROM | TO, 1., 30.),
+            (ADD | FROM | TO, 1., 20.),
+            (ADD, 0.05, 10.),
+            (ADD | FROM, 1., 50.),
+            (ADD | TO, 0.3, 60.),
+            (ADD, 0.05, 5.),
+        ];
+        // That must not open the picture to what is drawn beside it.
+        let more = [(6, Step::ClearDepth), (9, Step::Cast(Cast::Toggle, 0..3))];
+        let copied = picture(&draws, &more, false);
+        let shades: std::collections::BTreeSet<_> = copied.iter().collect();
+        assert!(shades.len() >= 5, "{shades:x?}");
+        assert!(picture(&draws, &more, true) == copied);
+    }
+
+    #[test]
+    fn shadows_fall_on_the_picture_whatever_was_drawn_last() {
+        let draws = [(SET, 0.4, 60.), (SET | TO, 0.2, 60.)];
+        let more = [
+            (2, Step::Cast(Cast::Toggle, 0..3)),
+            (3, Step::Cast(Cast::Include, 0..3)),
+            (4, Step::Darken(0..3)),
+        ];
+        for beside in [false, true] {
+            let shown = picture(&draws, &more, beside)[0];
+            assert_eq!(shown & 0xff_ffff, 0x33_3333, "{beside}");
+        }
+    }
 
     #[test]
     fn an_error_of_the_host_is_not_ours() {
