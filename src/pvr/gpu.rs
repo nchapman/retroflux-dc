@@ -83,6 +83,10 @@ impl Drawer {
             stride: stride(p),
             casts: painter.casts(),
         };
+        scene.packed_textures.clear();
+        if !p.copies_screens {
+            scene.packed_textures.extend(&p.packed_textures);
+        }
         scene.build(view, &p.background(vram), passes);
         #[cfg(feature = "profile")]
         scene.count();

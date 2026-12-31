@@ -412,6 +412,14 @@ fn mean(a: u32, b: u32) -> u32 {
     (a | b) - ((a ^ b) >> 1 & 0x7f7f_7f7f)
 }
 
+/// How many rendered textures to remember.
+pub(super) const MOST_PACKED: usize = 64;
+
+/// Tells rendered textures apart by the size and address in a texture's words.
+pub(super) fn packed_key(tsp: u32, tcw: u32) -> u32 {
+    (tsp & 0x3f) << 21 | tcw & 0xf_ffff
+}
+
 /// Pixels and destination are latched together at STARTRENDER. Keep writes
 /// separate from texture reads, including aliased source and target regions.
 #[derive(Clone, Default)]
@@ -707,6 +715,16 @@ impl Surface {
     /// dithers whatever the guest asked for.
     pub(super) fn is_565_texture(&self) -> bool {
         self.is_texture() && self.control & 7 == 1
+    }
+
+    /// The texture that Flycast would keep this as, packed, where it widens
+    /// other planar ones: its address and size as in a texture's own words.
+    pub(super) fn packed_texture(&self) -> Option<u32> {
+        let [_, _, right, bottom] = self.clip;
+        let size = |n: usize| n.max(8).next_power_of_two().ilog2() - 3;
+        let (width, height) = (size(right), size(bottom));
+        (self.is_565_texture() && width <= 7 && height <= 7)
+            .then(|| packed_key(width << 3 | height, (self.base >> 3) as u32))
     }
 
     /// The pixels are dithered already, so do not do what the guest asked for.

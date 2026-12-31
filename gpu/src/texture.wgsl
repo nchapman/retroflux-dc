@@ -38,6 +38,7 @@ struct Texture {
     size: vec2u,
     stride: u32,
     start: u32, // texels before this mip level
+    widened: bool, // to 8 bits a channel before filtering
 }
 
 fn is_paletted(format: u32) -> bool { return format == 5u || format == 6u; }
@@ -68,6 +69,8 @@ fn level(tsp: u32, tcw: u32, stride: u32, lod: u32) -> Texture {
         case 3u: { t.colors = select(ARGB8888, RGB565, t.start == 3u && !t.vq); }
         default: { t.colors = ARGB1555; }
     }
+    // The reference uploads the rest packed.
+    t.widened = t.planar || t.format == 3u;
     return t;
 }
 

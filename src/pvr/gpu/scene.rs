@@ -1,5 +1,6 @@
 //! Turn the TA's triangle lists into GPU buffers and as few draws as possible.
 use super::super::{
+    framebuffer::packed_key,
     ta::{Color, Material, Pass, Triangle, Vertex},
     vram::Pages,
 };
@@ -49,6 +50,8 @@ pub(super) struct Scene {
     /// The header whose triangles go on in the last step, with the last
     /// material.
     open: Option<Material>,
+    /// Set before `build`. See `Surface::packed_texture`.
+    pub packed_textures: Vec<u32>,
     pub volumes: Vec<[f32; 16]>,
     pub bins: Vec<u32>,
     pub steps: Vec<Step>,
@@ -252,7 +255,7 @@ impl Scene {
             m.tcw[1],
             a | b << 8 | c << 16 | d << 24,
             bins,
-            m.list | (side as u32) << 3,
+            m.list | (side as u32) << 3 | self.packed(m) << 5,
             ABSENT,
             ABSENT,
         ];
@@ -284,6 +287,19 @@ impl Scene {
             }
             _ => self.steps.push(Step::Draw(state, start..end)),
         }
+    }
+
+    /// Which of the two textures were rendered and stay packed, as a bit each.
+    fn packed(&self, m: &Material) -> u32 {
+        if self.packed_textures.is_empty() || m.pcw & TEXTURED == 0 {
+            return 0;
+        }
+        let packed = |side: usize| {
+            let (tsp, tcw) = (m.tsp[side], m.tcw[side]);
+            // Planar RGB565, neither compressed nor mipmapped.
+            tcw >> 26 == 0b11 && self.packed_textures.contains(&packed_key(tsp, tcw))
+        };
+        u32::from(packed(0)) | u32::from(packed(1)) << 1
     }
 
     /// Add the vertices of a triangle that has the last material.

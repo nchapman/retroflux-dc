@@ -963,11 +963,12 @@ fn packed_rgb565_reaches_blending_before_byte_conversion() {
         1.,
     );
     // Source alpha / inverse source alpha over an opaque tile. The Mac GL
-    // packed upload samples 24/31, not the converter's 198/255.
+    // packed upload samples 24/31, not the converter's 198/255. Only twiddled
+    // textures are uploaded packed.
     strip(
         &mut p,
         &mut v,
-        [0x82000008, 7 << 29, 0x949020c0, 0x0c008000],
+        [0x82000008, 7 << 29, 0x949020c0, 0x08008000],
         0x7fffffff,
         2.,
     );
@@ -1319,6 +1320,88 @@ fn plain_palettes_filter_with_one_tap_and_whole_weights() {
     // Two taps, a texel apart, would average to gray.
     let drawn = textured(&p, &v, 1 << 13, tcw, [1.5 / 8., 0.125], [0.25, 0.]);
     assert_eq!(drawn.pixels[0] & 255, 255, "{:08x}", drawn.pixels[0]);
+}
+
+#[test]
+fn planar_colors_repeat_their_bits_and_twiddled_ones_are_divided() {
+    // Flycast converts planar textures to 8 bits a channel by repeating bits.
+    // It uploads twiddled ones packed, where 3/31 and 7/31 are 25 and 58, and
+    // 11/63 is 45, of 255.
+    let (p, mut v) = setup();
+    const PLANAR: u32 = 1 << 26;
+    for (format, stored, planar, twiddled) in [
+        (0, 0x8000 | 3 << 10 | 7 << 5 | 3, 0xff18_3918, 0xff19_3a19),
+        (1, 3 << 11 | 11 << 5 | 7, 0xff18_2c39, 0xff19_2d3a),
+        (2, 0xf37a, 0xff33_77aa, 0xff33_77aa),
+    ] {
+        for texel in v[..128].as_chunks_mut::<2>().0 {
+            *texel = u16::to_le_bytes(stored);
+        }
+        for (order, expected) in [(PLANAR, planar), (0, twiddled)] {
+            for filter in [0, 1 << 13] {
+                let got = texel(&p, &v, filter, format << 27 | order, [0.5; 2]);
+                assert_eq!(got, expected, "{format} {order:x} {filter:x}: {got:08x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rendered_565_texture_stays_packed_as_flycast_keeps_it() {
+    let drawn = |copies: bool| {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        p.copy_screens(copies);
+        regs(&mut p, &mut v, &[(0x48, 1), (0x60, 0x100_0000 | 0x20000)]);
+        strip(
+            &mut p,
+            &mut v,
+            [0x80000000, 7 << 29, REPLACE, 0],
+            0xffc7_0000,
+            1.,
+        );
+        render(&mut p, &mut v);
+        assert_eq!(v[0x20003] >> 3, 24);
+        // Read it back through a screen, which is not dithered.
+        p.write(0x60, 0x10000, &mut v);
+        // The second texel of 64 by 32, then as part of a larger texture.
+        let tcw = 1 << 27 | 1 << 26 | 0x20000 >> 3;
+        [(3 << 3 | 2, 32.), (3 << 3 | 3, 64.)]
+            .map(|(size, rows)| texel(&p, &v, size, tcw, [1.5 / 64., 0.5 / rows]))
+    };
+    let (packed, widened) = (0xffc5_0000, 0xffc6_0000);
+    assert_eq!(drawn(true), [widened; 2]);
+    let (mut p, _) = setup();
+    if !filters_itself(&mut p) {
+        assert_eq!(drawn(false), [packed, widened]);
+    }
+}
+
+#[test]
+fn palettes_repeat_their_bits_only_where_flycast_looks_them_up_in_its_shader() {
+    let (mut p, v) = setup();
+    for (kind, stored, shader, packed) in [
+        (0, 0x8000 | 3 << 10 | 7 << 5 | 3, 0xff18_3918, 0xff19_3a19),
+        (1, 3 << 11 | 11 << 5 | 7, 0xff18_2c39, 0xff19_2d3a),
+        (2, 0xf37a, 0xff33_77aa, 0xff33_77aa),
+    ] {
+        regs(
+            &mut p,
+            &mut Vram::default(),
+            &[(0x108, kind), (0x1000, stored)],
+        );
+        for (filter, layout, expected) in [
+            (0, 0, shader),
+            (1 << 13, 0, shader),
+            // Two passes, compressed, and with mip levels.
+            (2 << 13, 0, packed),
+            (1 << 13, 1 << 30, packed),
+            (1 << 13, 1 << 31, packed),
+        ] {
+            let got = texel(&p, &v, filter, 6 << 27 | layout, [0.5; 2]);
+            assert_eq!(got, expected, "{kind} {filter:x} {layout:x}: {got:08x}");
+        }
+    }
 }
 
 #[test]

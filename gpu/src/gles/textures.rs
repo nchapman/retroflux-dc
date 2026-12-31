@@ -62,6 +62,23 @@ impl Color {
             _ => bytes_of(color),
         }
     }
+
+    /// The same, but widened by repeating bits. Flycast does this itself where
+    /// it does not leave a packed texture to the driver.
+    #[inline(always)]
+    fn repeat(self, color: u32) -> u32 {
+        let five = |at: u32| ((color >> at & 31) * 33) >> 2;
+        match self {
+            Self::Argb1555 => {
+                ((color >> 15 & 1) * 0xff00_0000) | five(0) << 16 | five(5) << 8 | five(10)
+            }
+            Self::Rgb565 => {
+                let green = ((color >> 5 & 63) * 65) >> 4;
+                0xff00_0000 | five(0) << 16 | green << 8 | five(11)
+            }
+            _ => self.expand(color),
+        }
+    }
 }
 
 /// 0xAARRGGBB as the bytes R, G, B, A.
@@ -261,7 +278,7 @@ impl Textures {
     pub fn colors(&self) -> Vec<u32> {
         let format = Color::of_palette(self.palette.format);
         let colors = self.palette.colors.iter();
-        colors.map(|&color| format.expand(color)).collect()
+        colors.map(|&color| format.repeat(color)).collect()
     }
 
     /// Begin a scene that has this palette.
@@ -435,6 +452,8 @@ fn color_of(texture: Texture, palette: u32) -> Color {
         return Color::Number;
     }
     match texture.format() {
+        // Widened, which takes all of the bytes.
+        1 if texture.planar() => Color::Argb8888,
         1 => Color::Rgb565,
         // Bump maps have four bits for each number, like colors do.
         2 | 4 => Color::Argb4444,
@@ -606,7 +625,7 @@ impl Output {
         };
         match source.texture.format() {
             3 if source.plain => {
-                places.fill(&mut self.words, |i| Color::Rgb565.expand(stored(i).into()))
+                places.fill(&mut self.words, |i| Color::Rgb565.repeat(stored(i).into()))
             }
             3 => {
                 let pair = if source.texture.planar() { 1 } else { 2 };
@@ -647,9 +666,15 @@ impl Output {
                 }
             }
             // One loop for each way to expand them.
+            1 if source.texture.planar() => {
+                places.fill(&mut self.words, |i| Color::Rgb565.repeat(stored(i).into()))
+            }
             1 => places.fill(&mut self.halves, stored),
             2 | 4 => places.fill(&mut self.words, |i| {
                 Color::Argb4444.expand(stored(i).into())
+            }),
+            _ if source.texture.planar() => places.fill(&mut self.words, |i| {
+                Color::Argb1555.repeat(stored(i).into())
             }),
             _ => places.fill(&mut self.words, |i| {
                 Color::Argb1555.expand(stored(i).into())

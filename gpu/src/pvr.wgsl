@@ -8,7 +8,9 @@ struct Material {
     tsp1: u32, tcw1: u32,
     clip: u32,
     bins: u32,
-    flags: u32, // list, then which side of a shadow to draw
+    // List, which side of a shadow to draw, and which textures were rendered
+    // to and stay packed.
+    flags: u32,
     texels0: u32, texels1: u32, // where the textures are decoded
 }
 @group(2) @binding(0) var<storage, read> ram: array<u32>;
@@ -28,15 +30,16 @@ const PALETTE = 128u;
 
 fn fog_pair(i: u32) -> u32 { return tables[i]; }
 
-// How to take a color apart, and what to divide its channels by.
-struct Colors { solid: u32, shift: vec4u, mask: vec4u }
+// How to take a color apart, and what to divide its channels by. To widen a
+// channel to 8 bits by repeating its own, multiply and shift down.
+struct Colors { solid: u32, shift: vec4u, mask: vec4u, times: vec4u, down: vec4u }
 
 fn colors(t: Texture) -> Colors {
     switch select(t.colors, g.palette_format, is_paletted(t.format)) {
-        case RGB565: { return Colors(1u << 16u, vec4u(11u, 5u, 0u, 16u), vec4u(31u, 63u, 31u, 1u)); }
-        case ARGB4444: { return Colors(0u, vec4u(8u, 4u, 0u, 12u), vec4u(15u)); }
-        case ARGB8888: { return Colors(0u, vec4u(16u, 8u, 0u, 24u), vec4u(255u)); }
-        default: { return Colors(0u, vec4u(10u, 5u, 0u, 15u), vec4u(31u, 31u, 31u, 1u)); }
+        case RGB565: { return Colors(1u << 16u, vec4u(11u, 5u, 0u, 16u), vec4u(31u, 63u, 31u, 1u), vec4u(33u, 65u, 33u, 255u), vec4u(2u, 4u, 2u, 0u)); }
+        case ARGB4444: { return Colors(0u, vec4u(8u, 4u, 0u, 12u), vec4u(15u), vec4u(17u), vec4u()); }
+        case ARGB8888: { return Colors(0u, vec4u(16u, 8u, 0u, 24u), vec4u(255u), vec4u(1u), vec4u()); }
+        default: { return Colors(0u, vec4u(10u, 5u, 0u, 15u), vec4u(31u, 31u, 31u, 1u), vec4u(33u, 33u, 33u, 255u), vec4u(2u, 2u, 2u, 0u)); }
     }
 }
 
@@ -50,7 +53,9 @@ fn texel(t: Texture, k: Colors, place: u32, p: vec2u) -> vec4f {
         // Dividing can round differently.
         if g.palette_format == ARGB8888 { return unpack4x8unorm(c).zyxw; }
     }
-    return vec4f(vec4u(c | k.solid) >> k.shift & k.mask) / vec4f(k.mask);
+    let parts = vec4u(c | k.solid) >> k.shift & k.mask;
+    if t.widened { return unpack4x8unorm(pack4xU8(parts * k.times >> k.down)); }
+    return vec4f(parts) / vec4f(k.mask);
 }
 
 fn wrap(n: i32, size: u32, clamped: bool, mirrored: bool) -> u32 {
@@ -83,6 +88,7 @@ fn blend(tsp: u32, t: Texture, k: Colors, place: u32, at: vec2f) -> vec4f {
 // that the channel's own steps divide into evenly.
 fn rounded(t: Texture, c: vec4f) -> vec4f {
     var steps = vec4f(4080.0);
+    if t.widened { return floor(c * steps + 0.5) / steps; }
     switch select(t.colors, g.palette_format, is_paletted(t.format)) {
         case RGB565: { steps = vec4f(4092.0, 4095.0, 4092.0, 4080.0); }
         case ARGB1555: { steps = vec4f(4092.0, 4092.0, 4092.0, 4080.0); }
@@ -93,15 +99,16 @@ fn rounded(t: Texture, c: vec4f) -> vec4f {
 
 // Trilinear with up to two taps along the longer axis of the footprint, the
 // setting the reference recordings use.
-fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool, second: bool) -> vec4f {
-    let base = level(tsp, tcw, g.stride, 0u);
+fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch: bool, second: bool, packed: bool) -> vec4f {
+    var base = level(tsp, tcw, g.stride, 0u);
+    // The reference looks these palettes up in its shader, a texel at a time,
+    // but not for what is inside a volume.
+    let simple = !second && is_paletted(base.format) && (tcw >> 30u) == 0u && (tsp & 0x4000u) == 0u;
+    base.widened = (base.widened && !packed) || simple;
     if (tsp & 0x6000u) == 0u {
         return texel(base, colors(base), place, address(tsp, base, vec2i(floor(uv * vec2f(base.size)))));
     }
     let size = vec2f(base.size);
-    // The reference looks these palettes up in its shader, a texel at a time,
-    // but not for what is inside a volume.
-    let simple = !second && is_paletted(base.format) && (tcw >> 30u) == 0u && (tsp & 0x4000u) == 0u;
     if simple { return blend(tsp, base, colors(base), place, uv * size - 0.5); }
     let x = dx * size;
     let y = dy * size;
@@ -129,12 +136,14 @@ fn sample(tsp: u32, tcw: u32, place: u32, uv: vec2f, dx: vec2f, dy: vec2f, punch
     let offset = axis / size * reach;
     let first = u32(lod);
     let between = fract(lod);
-    let near = level(tsp, tcw, g.stride, first);
+    var near = level(tsp, tcw, g.stride, first);
+    near.widened = base.widened;
     var c = bilinear(tsp, near, place, uv - offset);
     let two = reach > 0.0;
     if two { c = (c + bilinear(tsp, near, place, uv + offset)) * 0.5; }
     if between > 0.0 {
-        let far = level(tsp, tcw, g.stride, first + 1u);
+        var far = level(tsp, tcw, g.stride, first + 1u);
+        far.widened = base.widened;
         var d = bilinear(tsp, far, place, uv - offset);
         if two { d = (d + bilinear(tsp, far, place, uv + offset)) * 0.5; }
         c = mix(c, d, between);
@@ -188,7 +197,8 @@ fn fragment(in: Varying) -> @location(0) vec4f {
 
     let textured = (m.pcw & 8u) != 0u;
     var t = vec4f();
-    if textured { t = sample(tsp, tcw, place, st, ddx, ddy, punch, second); }
+    let packed = (m.flags >> select(5u, 6u, second) & 1u) != 0u;
+    if textured { t = sample(tsp, tcw, place, st, ddx, ddy, punch, second, packed); }
     c = shade(m.pcw, tsp, tcw, punch, c, offset, t, in.z);
     if REJECTS && punch {
         if u32(floor(saturate(c.a) * 255.0 + 0.5)) < g.alpha_ref { discard; }

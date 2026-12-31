@@ -1,4 +1,4 @@
-use super::Pvr;
+use super::{Pvr, framebuffer::MOST_PACKED};
 use crate::snapshot::{Field, invalid};
 use retroflux_state::{Reader, Result, Writer};
 
@@ -42,6 +42,8 @@ impl Field for Pvr {
             + self.ta.size()
             + self.yuv_ready.size()
             + 4
+            + self.packed_textures.len() * 4
+            + 4
             + self.yuv.len()
     }
 
@@ -59,7 +61,8 @@ impl Field for Pvr {
                 render_clock: _,
             pending,
             copies_screens: _, // Belongs to the host.
-            queue: _,          // A field always joins its render before returning.
+            packed_textures,
+            queue: _, // A field always joins its render before returning.
             ta,
             yuv_ready,
             yuv,
@@ -73,6 +76,7 @@ impl Field for Pvr {
         refresh.save(w)?;
         remaining.save(w)?;
         pending.save(w)?;
+        save_vec(packed_textures, w)?;
         ta.save(w)?;
         yuv_ready.save(w)?;
         save_vec(yuv, w)
@@ -119,6 +123,7 @@ impl Field for Pvr {
         if !valid_timer {
             return Err(invalid("PVR render timer"));
         }
+        load_vec(&mut self.packed_textures, 0..=MOST_PACKED, r)?;
         self.ta.load(r)?;
         self.yuv_ready.load(r)?;
         load_vec(&mut self.yuv, 0..=383, r)?;

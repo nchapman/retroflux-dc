@@ -143,7 +143,19 @@ A second LIST_INIT on an existing TA context rewinds its write cursor.
 As in `ta_ctx.h` ClearPartial/End, a render before new data arrives still
 uses the prior stream. The first new submission replaces that stream.
 
-Packed textures follow the pinned Mac renderer's `gltex.cpp` GL2 upload path,
+Flycast widens some colors to 8 bits a channel itself, by repeating their bits:
+those of planar textures, and of palettes that it looks up in its shader. Drawing
+a frame again with Apple's GL and Flycast's shaders gave its exact picture for
+three games with planar ARGB1555 textures, and only with repeated bits. RGB565
+and the palettes follow its source, `TexCache.cpp` and `texconv.h`.
+
+One kind of planar texture stays packed: a 565 one that was rendered to, which
+Flycast keeps as the OpenGL texture that it drew to and finds again by address
+and size. We do the same while `retroflux_dc_screen_copy` is off, by remembering
+the last 64. Its texels still come from VRAM, so a CPU write to one shows here,
+where Flycast would keep the picture. OpenGL ES leaves this out.
+
+Other textures stay packed, as in the pinned Mac renderer's `gltex.cpp` GL2 path,
 where each channel is divided by its own maximum. A GL 4.1 probe with an RGB565
 texel (24,19,0) sampled into RGBA32F returned (0.774194,0.301587,0), and
 RGBA4444 red endpoints 13 and 14 at their midpoint gave 0.9f32. The TexConvFP32

@@ -32,6 +32,9 @@ pub(crate) struct Pvr {
     /// Whether a rendered screen also goes to VRAM, as on the console, rather
     /// than only to the display. A setting of the host's, not machine state.
     copies_screens: bool,
+    /// Rendered 565 textures, latest last, while screens are not copied. See
+    /// `Surface::packed_texture`.
+    packed_textures: Vec<u32>,
     queue: overlap::Queue,
     ta: Ta,
     yuv: Vec<u8>,
@@ -70,6 +73,7 @@ impl Default for Pvr {
             render_clock: Default::default(),
             pending: None,
             copies_screens: true,
+            packed_textures: Vec::new(),
             queue: Default::default(),
             ta: Ta::default(),
             yuv: Vec::new(),

@@ -2,7 +2,7 @@
 //! thread changes the guest timeline, presentation state or live VRAM.
 use super::{
     Pvr, Scanout, Surface, Vram,
-    framebuffer::PackedCommit,
+    framebuffer::{MOST_PACKED, PackedCommit},
     gpu::Gpu,
     ta::{Buffers, Pass, Returned},
     vram::Mirror,
@@ -158,7 +158,10 @@ impl Pvr {
 
     pub(super) fn draw_now(&mut self, vram: &mut Vram, passes: &[Pass]) -> Surface {
         self.start_render(vram, passes.to_vec());
+        // A screen that is not copied is only kept until its time is up.
+        let remaining = self.remaining.replace(1);
         self.finish_render();
+        self.remaining = remaining;
         self.queue.packed_commit = None;
         self.pending.take().expect("a picture")
     }
@@ -304,6 +307,7 @@ impl Pvr {
         self.queue.target = Surface::footprint(self);
         let packed_buf = self.queue.spare(vram);
         let copies_screens = self.copies_screens;
+        let packed_textures = self.packed_textures.clone();
         let rendering = self.queue.gpu().start(move |seat| {
             let _span = span(Span::Render);
             let mut passes = passes;
@@ -313,6 +317,7 @@ impl Pvr {
             let mut renderer = Pvr {
                 regs,
                 copies_screens,
+                packed_textures,
                 ..Pvr::default()
             };
             let mut surface = Surface::new(&renderer);
@@ -368,6 +373,15 @@ impl Pvr {
             if !output.surface.is_texture() {
                 self.display.queued = output.queued;
                 self.swap_display(self.read(0x50));
+            }
+            if !self.copies_screens
+                && let Some(key) = output.surface.packed_texture()
+            {
+                self.packed_textures.retain(|&old| old != key);
+                if self.packed_textures.len() == MOST_PACKED {
+                    self.packed_textures.remove(0);
+                }
+                self.packed_textures.push(key);
             }
             // One that is not copied is of no use once its time is up.
             let wanted =

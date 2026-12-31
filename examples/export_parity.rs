@@ -225,10 +225,10 @@ fn draw_tile(root: &Path) -> Result<()> {
         assert_eq!((w, h), (64, 32));
         assert_eq!(pixels[0], 0xff000000);
         assert_eq!(pixels[31 * 64 + 63], 0xffe0e070);
-        // RGB565 (28,56,14) samples as normalized fractions; only guest
-        // readback drops the low bits of the RGBA8 target.
+        // RGB565 (28,56,14) of a planar texture is widened by repeating bits;
+        // only guest readback drops the low bits of the RGBA8 target.
         let (_, _, image, _) = direct.displayed_frame().unwrap();
-        assert_eq!(image[31 * 64 + 63], 0xffe6e373);
+        assert_eq!(image[31 * 64 + 63], 0xffe7e373);
         direct.reset();
     }
     let mut pair = start(&path, root)?;
@@ -242,7 +242,7 @@ fn draw_tile(root: &Path) -> Result<()> {
         }
         let first = pair.step(buttons(&[]))?.screen.to_vec();
         assert_eq!(first.len(), 12 + 64 * 32 * 4);
-        assert_eq!(&first[first.len() - 4..], &[230, 227, 115, 255]);
+        assert_eq!(&first[first.len() - 4..], &[231, 227, 115, 255]);
         assert_eq!(pair.step(buttons(&[]))?.screen, first);
         pair.memory(Channel::Vram, |s, h| {
             s.read_memory(h, MemoryRegion::VideoRam)
