@@ -475,7 +475,9 @@ fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
 }
 
 /// Whether a face can be seen. Like Flycast, this keeps those that the PVR
-/// would cull for being smaller than FPU_CULL_VAL.
+/// would cull for being smaller than FPU_CULL_VAL. A sliver may turn over when
+/// the device snaps its corners to 1/256 of a pixel, which it does before it
+/// culls for Flycast.
 fn drawn(m: &Material, v: &[Vertex; 3]) -> bool {
     let [a, b, c] = v;
     let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
@@ -484,8 +486,12 @@ fn drawn(m: &Material, v: &[Vertex; 3]) -> bool {
     (a.z + b.z + c.z).is_finite()
         && area.is_finite()
         && area != 0.
-        && !(mode == 2 && area < 0.)
-        && !(mode == 3 && area > 0.)
+        && (mode < 2 || {
+            let snap = |v: f32| f64::from((v * 256.).round_ties_even());
+            let [a, b, c] = [a, b, c].map(|v| [snap(v.x), snap(v.y)]);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if mode == 2 { area >= 0. } else { area <= 0. }
+        })
 }
 
 fn point(v: &Vertex, shade: &Vertex, material: u32) -> Point {
@@ -563,6 +569,37 @@ fn volume(t: &Triangle) -> Option<[f32; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Slivers from Virtua Tennis that turn over, one each way.
+    #[test]
+    fn a_sliver_faces_the_way_it_does_once_its_corners_are_snapped() {
+        let face = |mode: u32, corners: [[u32; 2]; 3]| {
+            let m = Material {
+                isp: mode << 27,
+                ..Material::default()
+            };
+            let v = corners.map(|[x, y]| Vertex {
+                x: f32::from_bits(x),
+                y: f32::from_bits(y),
+                z: 1.,
+                ..Vertex::default()
+            });
+            [mode, u32::from(drawn(&m, &v))]
+        };
+        let turns_negative = [
+            [0x42f0_04e4, 0x43b3_e09d],
+            [0x42ec_291f, 0x43b6_61aa],
+            [0x4302_7517, 0x43a6_50ec],
+        ];
+        let turns_positive = [
+            [0x4377_a27b, 0x421e_52f9],
+            [0x4377_0715, 0x420e_720e],
+            [0x4378_e1d8, 0x423f_1129],
+        ];
+        let all = |corners| [0, 1, 2, 3].map(|mode| face(mode, corners));
+        assert_eq!(all(turns_negative), [[0, 1], [1, 1], [2, 0], [3, 1]]);
+        assert_eq!(all(turns_positive), [[0, 1], [1, 1], [2, 1], [3, 0]]);
+    }
 
     #[test]
     fn a_volume_is_listed_in_every_tile_it_touches() {

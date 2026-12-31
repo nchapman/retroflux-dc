@@ -187,10 +187,11 @@ checkpoint. Texture targets and explicit cycle stepping stay synchronous.
 `gpu/scene.rs` turns the triangle lists into one vertex buffer and as few draws
 as possible. Each triangle carries a flat index to its material, so a draw ends
 only where blending, depth or another fixed-function state changes: typically
-about three draws per frame. It culls by direction but, like Flycast, not by
-size, and applies minimum-Z sorting. It keeps
-opaque and punch-through before translucent geometry, and draws a two-volume
-polygon once per side when the sides blend differently.
+about three draws per frame. It culls by direction, with corners snapped to
+1/256 of a pixel as the device has them, but like Flycast not by size. It
+applies minimum-Z sorting, keeps opaque and punch-through before translucent
+geometry, and draws a two-volume polygon once per side when the sides blend
+differently.
 
 `gpu/src/pvr.wgsl` shades for Vulkan and `gpu/src/gles/draw.wgsl` for OpenGL ES.
 Vulkan writes Flycast's logarithmic depth from the fragment shader, because its
