@@ -511,6 +511,10 @@ impl Bus for Board {
         crate::profile::add(crate::profile::Counter::BusWrites, 1);
         self.write(addr, 4, value)
     }
+    #[inline(always)]
+    fn mapped(&self) -> bool {
+        self.mmu.mapped()
+    }
     fn peek_code(&self, addr: u32) -> Option<u16> {
         // Never speculate through an MMIO read or a TLB walk.
         let phys = addr & 0x1fff_ffff;

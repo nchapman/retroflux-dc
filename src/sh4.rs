@@ -150,6 +150,10 @@ pub(crate) trait Bus {
     fn interrupt(&self) -> Option<(u8, u32)> {
         None
     }
+    /// Whether the guest maps pages, which makes memory operations slower.
+    fn mapped(&self) -> bool {
+        false
+    }
     fn event(&mut self, _offset: u32, _value: u32) {}
     fn status(&mut self, _sr: u32) {}
 }
@@ -375,13 +379,22 @@ impl Cpu {
         cycles
     }
 
+    #[inline(always)]
+    fn charge(&mut self, bus: &impl Bus, op: u16) -> u32 {
+        if bus.mapped() {
+            self.timing.charge_mapped(op)
+        } else {
+            self.timing.charge(op)
+        }
+    }
+
     // Both paths execute the same instructions. The interpreter charges on
     // return from handlers (slot first); the decoder charges in fetch order.
     #[inline(always)]
     fn issue<const BLOCK: bool>(&mut self, bus: &mut impl Bus) -> Result<u32, Fault> {
         let pc = self.pc;
         let op = self.fetch(bus)?;
-        let mut cycles = if BLOCK { self.timing.charge(op) } else { 0 };
+        let mut cycles = if BLOCK { self.charge(bus, op) } else { 0 };
         let mut flow = self.execute(bus, op)?;
         // BF/S and BT/S include the slot in the block even on fallthrough.
         if BLOCK && op & 0xfd00 == 0x8d00 && matches!(flow, Flow::Next) {
@@ -426,7 +439,7 @@ impl Cpu {
                         fault.in_slot()
                     }
                 })?;
-            cycles += self.timing.charge(slot);
+            cycles += self.charge(bus, slot);
             self.pc = target;
             if let Some(address) = link {
                 self.pr = address;
@@ -441,9 +454,11 @@ impl Cpu {
             if end {
                 cycles += self.fold_exits(bus, pc, op);
             }
+            // A translated block stays within its page.
+            let end = end || self.pc & 4095 == 0 && bus.mapped();
             self.timing.retire(cycles, end);
         } else {
-            cycles += self.timing.charge(op);
+            cycles += self.charge(bus, op);
         }
         Ok(cycles)
     }

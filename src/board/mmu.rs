@@ -76,13 +76,19 @@ const PTEH: usize = 0;
 const TEA: usize = 3;
 const MMUCR: usize = 4;
 const CCR: usize = 7;
+/// Kept in a bit of MMUCR that hardware reserves, which the guest never sees:
+/// an ordinary page has been mapped since translation was turned on.
+const MAPPED: u32 = 2;
 
 impl Mmu {
     pub(super) fn read(&self, offset: u32) -> u32 {
-        self.registers
-            .get((offset / 4) as usize)
-            .copied()
-            .unwrap_or(0)
+        let value = self.registers.get((offset / 4) as usize);
+        let value = value.copied().unwrap_or(0);
+        if offset == 0x10 {
+            value & !MAPPED
+        } else {
+            value
+        }
     }
     pub(super) fn write(&mut self, offset: u32, value: u32) {
         let mask = match offset {
@@ -105,7 +111,11 @@ impl Mmu {
             0x38 | 0x3c => 0x1c,
             _ => return,
         };
-        self.registers[(offset / 4) as usize] = value & mask;
+        let mut value = value & mask;
+        if offset == 0x10 && value & 1 != 0 {
+            value |= self.registers[MMUCR] & MAPPED;
+        }
+        self.registers[(offset / 4) as usize] = value;
     }
     pub(super) fn ocr_enabled(&self) -> bool {
         self.registers[CCR] & 32 != 0
@@ -128,6 +138,7 @@ impl Mmu {
             data: self.registers[1],
             assistance: self.registers[13],
         };
+        self.note_mapping(index as usize);
         Ok(())
     }
     fn asid(&self) -> Option<u8> {
@@ -175,6 +186,9 @@ impl Mmu {
         } else {
             entry.assistance = value & 15;
         }
+        if unified {
+            self.note_mapping(i & 63);
+        }
     }
 
     fn lookup(&mut self, addr: u32, write: bool) -> Result<Entry, Fault> {
@@ -221,6 +235,22 @@ impl Mmu {
         let age = (age & !PAIRS[index]) | NEWEST[index];
         self.registers[MMUCR] = (self.registers[MMUCR] & 0x03ff_ffff) | (age << 26);
         Ok(self.instruction[index])
+    }
+
+    /// Flycast takes a guest to use translation once it maps a page other than
+    /// a store queue's, or two that some games map without needing them.
+    fn note_mapping(&mut self, index: usize) {
+        let Entry { tag, data, .. } = self.unified[index];
+        let ordinary = tag >> 26 != 0x38 && !matches!(tag >> 10, 0x3_0000 | 0x3_0040);
+        if self.translating() && data & 0x100 != 0 && ordinary {
+            self.registers[MMUCR] |= MAPPED;
+        }
+    }
+
+    /// Whether memory operations take longer, for the pages they go through.
+    #[inline(always)]
+    pub(super) fn mapped(&self) -> bool {
+        self.registers[MMUCR] & MAPPED != 0
     }
 
     pub(super) fn translating(&self) -> bool {

@@ -56,7 +56,11 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
   so a nested delay slot is charged **before** its branch. Faults, exception
   pipeline drain, cache and external access costs are separate. A missing
   descriptor's zero issue cost is not permission to execute a reserved word.
-- This does not model the MMU-on surcharge, data dependencies, latency stalls,
+- Once a guest maps an ordinary page with translation on, as Windows CE does,
+  the first three memory operations of a block add five cycles each and blocks
+  end with their page. Mapping only store queues, or turning translation on
+  without mapping anything, costs nothing.
+- This does not model Flycast's shortcuts for Windows CE calls, data dependencies, latency stalls,
   other dynamic recompiler transformations or device scheduling.
 
 ## Source and notices

@@ -872,6 +872,42 @@ fn decoder_block_cycles_match_the_pinned_counter() {
     }
 }
 
+/// Turn translation on and load a TLB entry for the page at `addr`.
+fn map_page(board: &mut Board, addr: u32) {
+    for (register, value) in [
+        (0xff00_0010, 1),
+        (0xff00_0000, addr),
+        (0xff00_0004, 0x0c10_0000 | 0x17e),
+    ] {
+        board.write32(register, value).unwrap();
+    }
+    board.cache(0x0038, 0).unwrap();
+}
+
+#[test]
+fn memory_operations_take_longer_once_an_ordinary_page_is_mapped() {
+    // Four loads, of which three pay extra.
+    let cost = |prepare: fn(&mut Board)| {
+        let (mut cpu, mut board) = program(&[0x6212; 4]);
+        cpu.r[1] = START;
+        prepare(&mut board);
+        [0; 4].map(|_| cpu.step_decoded(&mut board).unwrap())
+    };
+    let usual = cost(|_| ());
+    assert_eq!(cost(|b| b.write32(0xff00_0010, 1).unwrap()), usual);
+    assert_eq!(cost(|b| map_page(b, 0xe000_0000)), usual);
+    let [a, b, c, d] = usual;
+    assert_eq!(cost(|b| map_page(b, 0x0040_0000)), [a + 3, b + 3, c + 3, d]);
+    // The guest sees no trace of it, and turning translation off ends it.
+    let off = |b: &mut Board| {
+        map_page(b, 0x0040_0000);
+        assert_eq!(b.read32(0xff00_0010), Ok(1));
+        b.write32(0xff00_0010, 0).unwrap();
+        b.write32(0xff00_0010, 1).unwrap();
+    };
+    assert_eq!(cost(off), usual);
+}
+
 #[test]
 fn call_latches_target_and_publishes_link_after_slot() {
     let (mut cpu, mut board) = program(&[0x410b, 0x012a, 0x0009, 0x000b, 0x7201]);

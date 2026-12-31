@@ -127,6 +127,9 @@ impl<M: Still> Bus for Aside<'_, M> {
     fn fetch(&mut self, addr: u32) -> Result<u16, Fault> {
         Ok(self.memory.look(addr, 2, Access::Fetch)?.1 as u16)
     }
+    fn mapped(&self) -> bool {
+        self.memory.mapped()
+    }
     fn peek_code(&self, addr: u32) -> Option<u16> {
         self.memory.look_ahead(addr)
     }

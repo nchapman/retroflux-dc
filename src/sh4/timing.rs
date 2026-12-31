@@ -173,6 +173,14 @@ impl Timing {
         self.block_cycles
     }
 
+    /// Like `charge`, for a guest that maps pages. Memory operations that
+    /// pay extra then pay five cycles.
+    pub(super) fn charge_mapped(&mut self, op: u16) -> u32 {
+        let before = self.issue.charges();
+        let cost = self.charge(op);
+        cost + 3 * u32::from(self.issue.charges() - before)
+    }
+
     /// Charge a completed instruction. A paired instruction can cost zero.
     pub(super) fn charge(&mut self, op: u16) -> u32 {
         let class = (DECODE[usize::from(op)] >> 2) & 31;

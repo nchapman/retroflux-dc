@@ -26,6 +26,9 @@ impl Still for Board {
     fn look_ahead(&self, addr: u32) -> Option<u16> {
         self.peek_code(addr)
     }
+    fn mapped(&self) -> bool {
+        self.mmu.mapped()
+    }
     fn answer(&self, cpu: &Cpu) -> Option<Answer> {
         self.bios_answer(cpu)
     }
@@ -79,6 +82,9 @@ impl Still for Watched<'_> {
     }
     fn look_ahead(&self, addr: u32) -> Option<u16> {
         self.board.look_ahead(addr)
+    }
+    fn mapped(&self) -> bool {
+        self.board.mmu.mapped()
     }
     fn answer(&self, cpu: &Cpu) -> Option<Answer> {
         self.board.answer(cpu)

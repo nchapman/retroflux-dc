@@ -43,6 +43,8 @@ pub(crate) trait Still {
     /// Fails for anything that is not plain memory.
     fn look(&self, addr: u32, size: usize, access: Access) -> Result<(u32, u32), Fault>;
     fn look_ahead(&self, addr: u32) -> Option<u16>;
+    /// See `Bus::mapped`.
+    fn mapped(&self) -> bool;
     /// The answer to a BIOS call that changes nothing, if this is one.
     fn answer(&self, cpu: &Cpu) -> Option<Answer>;
     /// The timer whose counter is at an address.
@@ -217,6 +219,9 @@ impl<M: Still> Bus for Trial<'_, M> {
         self.words.get_mut().push(addr);
         self.code.push(word);
         Ok(word)
+    }
+    fn mapped(&self) -> bool {
+        self.memory.mapped()
     }
     fn peek_code(&self, addr: u32) -> Option<u16> {
         // Whether an address is in RAM does not depend on any device.
