@@ -29,6 +29,9 @@ pub(crate) struct Aica {
     voices: Box<[Voice]>,
     effects: Effects,
     remaining: [u8; 3],
+    /// The level that the sound CPU's sources asked for when last looked at,
+    /// if any did. Its interrupt pin latches this.
+    request: Option<u8>,
     fiq_latched: bool,
     level: u8,
     reset_control: u16,
@@ -38,7 +41,7 @@ pub(crate) struct Aica {
 }
 
 record!(Aica {
-    regs, voices, effects, remaining, fiq_latched, level, reset_control, reset, transferring, output
+    regs, voices, effects, remaining, request, fiq_latched, level, reset_control, reset, transferring, output
 } check |chip| chip.valid_state() => invalid("AICA registers or timing"));
 
 impl Field for StereoQueue<AUDIO_CAPACITY> {
@@ -73,6 +76,7 @@ impl Default for Aica {
             voices: vec![Voice::default(); 64].into_boxed_slice(),
             effects: Effects::default(),
             remaining: [1; 3],
+            request: None,
             fiq_latched: false,
             level: 0,
             reset_control: 0,
@@ -92,6 +96,7 @@ impl Aica {
             voices,
             effects,
             remaining,
+            request,
             fiq_latched,
             level,
             reset_control,
@@ -103,6 +108,7 @@ impl Aica {
         self.voices.copy_from_slice(voices);
         self.effects.copy_state(effects);
         self.remaining = *remaining;
+        self.request = *request;
         self.fiq_latched = *fiq_latched;
         self.level = *level;
         self.reset_control = *reset_control;
@@ -130,6 +136,7 @@ impl Aica {
         !self.transferring
             && self.regs[DMA] & 1 == 0
             && self.level <= 7
+            && self.request.is_none_or(|level| level <= 7)
             && self.reset_control & !0xff01 == 0
             && (self.reset || self.reset_control & 1 == 0)
             && [SC_ENABLE, MC_ENABLE, SC_PENDING, MC_PENDING]
@@ -158,14 +165,24 @@ impl Aica {
         self.regs[MC_ENABLE] & self.regs[MC_PENDING] != 0
     }
 
-    fn latch(&mut self) {
+    /// Look at the sound CPU's sources, some of which may have changed.
+    fn update_request(&mut self) {
         let sources = self.regs[SC_ENABLE] & self.regs[SC_PENDING];
-        if sources != 0 && !self.fiq_latched {
+        self.request = (sources != 0).then(|| {
             let bit = sources.trailing_zeros().min(7);
-            self.level = (0..3).fold(0, |level, i| {
+            (0..3).fold(0, |level, i| {
                 let plane = self.regs[0x28a8 / 2 + 2 * i];
                 level | (((plane >> bit) & 1) as u8) << i
-            });
+            })
+        });
+        self.latch();
+    }
+
+    fn latch(&mut self) {
+        if let Some(level) = self.request
+            && !self.fiq_latched
+        {
+            self.level = level;
             self.fiq_latched = true;
         }
     }
@@ -173,7 +190,7 @@ impl Aica {
     fn raise(&mut self, sources: u16) {
         self.regs[SC_PENDING] |= sources;
         self.regs[MC_PENDING] |= sources;
-        self.latch();
+        self.update_request();
     }
 
     pub(crate) fn arm_read(&mut self, addr: u32, size: usize) -> u32 {
@@ -254,24 +271,32 @@ impl Aica {
                 if mask & 1 != 0 {
                     let reset = bits & 1 != 0;
                     if self.reset && !reset {
+                        self.request = None;
                         self.fiq_latched = false;
                         self.level = 0;
                     }
                     self.reset = reset;
                 }
             }
-            0x289c | 0x28b4 => {
+            // Every write to these works the level out again, even one that
+            // changes no source. Only the one source can be set by hand.
+            0x289c => {
                 self.regs[index] = new & 0x7ff;
-                self.latch();
+                self.update_request();
             }
-            0x28a0 | 0x28b8 => {
-                self.regs[index] |= bits & 32;
-                self.latch();
+            0x28a0 => {
+                if bits & 32 != 0 {
+                    self.regs[index] |= 32;
+                    self.update_request();
+                }
             }
-            0x28a4 | 0x28bc => {
+            0x28a4 => {
                 self.regs[index - 2] &= !bits;
-                self.latch();
+                self.update_request();
             }
+            0x28b4 => self.regs[index] = new & 0x7ff,
+            0x28b8 => self.regs[index] |= bits & 32,
+            0x28bc => self.regs[index - 2] &= !bits,
             0x4000..=0x457f => self.effects.write(a, mask, bits),
             0x3000.. if a & 2 != 0 => (),
             _ => {

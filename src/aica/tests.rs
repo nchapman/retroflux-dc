@@ -248,6 +248,38 @@ fn late_loop_start_disables_loop_and_linked_attack_waits() {
 }
 
 #[test]
+fn an_accepted_interrupt_returns_with_the_level_from_when_its_sources_were_last_looked_at() {
+    let mut r = Rig::new();
+    let level = |r: &mut Rig| {
+        r.chip.arm_write(0x2d04, 4, 1, &mut r.wave);
+        r.chip.fiq().then(|| r.chip.arm_read(0x2d00, 4))
+    };
+    r.set(0x28a8, 32);
+    r.set(0x289c, 32);
+    r.set(0x28a0, 32);
+    assert_eq!(level(&mut r), Some(1));
+    // Neither the levels themselves nor the main CPU's interrupts count.
+    r.set(0x28a8, 0);
+    r.set(0x28ac, 32);
+    r.set(0x28a0, 0);
+    r.set(0x289e, 0);
+    r.set(0x28a2, 0);
+    r.set(0x28b4, 32);
+    r.set(0x28b8, 32);
+    r.set(0x28bc, 32);
+    assert_eq!(level(&mut r), Some(1));
+    // Clearing does, even of nothing.
+    r.set(0x28a4, 0);
+    assert_eq!(level(&mut r), Some(2));
+    // Letting the sound CPU go forgets the request until the next sample.
+    r.set(0x2c00, 1);
+    r.set(0x2c00, 0);
+    assert_eq!(level(&mut r), None);
+    r.render(1);
+    assert_eq!(level(&mut r), Some(2));
+}
+
+#[test]
 fn software_interrupt_priority_and_timer_prescaler_phase() {
     let mut r = Rig::new();
     r.set(0x28a0, 0x7ff);
