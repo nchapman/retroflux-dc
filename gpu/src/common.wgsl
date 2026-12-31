@@ -56,8 +56,9 @@ struct Varying {
 fn vertex(v: In) -> Varying {
     let z = v.pos.z;
     let ndc = v.pos.xy * 2.0 / g.size - 1.0;
+    // Beyond 1 it would be clipped, but nothing is too near to be seen.
     return Varying(
-        vec4f(ndc.x, -ndc.y, z * DEPTH_SCALE, 1.0),
+        vec4f(ndc.x, -ndc.y, min(z * DEPTH_SCALE, 1.0), 1.0),
         vec4f(v.uv0, v.uv1) * z,
         v.color0 * z, v.offset0 * z, v.color1 * z, v.offset1 * z,
         z, v.material);

@@ -1778,6 +1778,25 @@ fn opaque_polygons_replace_the_picture_in_the_first_pass_only() {
     assert_eq!(s.pixels[0] & 255, 0xc0);
 }
 
+/// Some games put their 2D pictures there.
+#[test]
+fn what_is_nearer_than_the_depth_buffer_reaches_is_drawn_in_front() {
+    let at = |z, gray| {
+        let mut t = flat(0, REPLACE, gray, 60.);
+        t.m.isp = 6 << 29;
+        for v in &mut t.v {
+            v.z = z;
+        }
+        t
+    };
+    let mut p = sized([2, 2]);
+    let s = draw(&mut p, vec![at(3.3e17, 0.25), at(1e6, 0.5)]);
+    assert_eq!(s.pixels[0] & 255, 0x40);
+    // All of them are as near as can be, so the last one shows.
+    let s = draw(&mut p, vec![at(3.3e17, 0.25), at(3.3e16, 0.5)]);
+    assert_eq!(s.pixels[0] & 255, 0x80);
+}
+
 #[test]
 fn compressed_mipmaps_are_twiddled_whatever_the_scan_order_bit_says() {
     let (p, mut v) = setup();
