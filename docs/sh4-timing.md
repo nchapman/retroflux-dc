@@ -49,6 +49,11 @@ These are normalized issue costs, not elapsed hardware cycles. In particular:
 - Flycast charges for a block before it runs it, so code finds the timers as
   they are at the end of the block, not at the last deadline. Other devices
   stay at the deadline. Generated code doesn't model this.
+- A timer that underflows is noticed at the first deadline that has something
+  to do, and counts what the CPU has issued beyond that deadline as well.
+- With addresses translated, the slot of a branch at the end of a page is
+  looked up when Flycast compiles the block, not each time it runs. We keep
+  those slots until the code or the page's write protection changes.
 - On direct RAM outside the boot region, the decoder follows up to five
   same-page BRA/NOP exits, including zero-word slots. Behind a conditional
   branch the taken chain sets the extra issue cost if present, otherwise the

@@ -63,14 +63,11 @@ pub(crate) struct Counter {
     /// The cycles its divider has seen, and how many bits of them it drops.
     pub phase: u32,
     pub shift: u32,
-    /// How many cycles it is ahead of the devices.
-    pub lead: u32,
 }
 
 impl Counter {
     /// How far it has counted some cycles after the devices were updated.
     fn counts(&self, cycles: u64) -> u64 {
-        let cycles = cycles.saturating_sub(self.lead.into());
         ((u64::from(self.phase) + cycles) >> self.shift) - u64::from(self.phase >> self.shift)
     }
 }

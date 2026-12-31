@@ -84,7 +84,12 @@ impl Board {
     pub(super) fn dispatch_bios(&mut self, cpu: &mut Cpu) -> Result<(), Fault> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::BiosTraps, 1);
-        self.with_bios(|bios, bus| bios.trap(cpu, bus))
+        self.mmu.interprets = true;
+        self.bios_thread = Some(cpu.kernel_thread());
+        let result = self.with_bios(|bios, bus| bios.trap(cpu, bus));
+        self.mmu.interprets = false;
+        self.bios_thread = None;
+        result
     }
     pub(super) fn bios_answer(&self, cpu: &Cpu) -> Option<Answer> {
         self.firmware.as_ref()?.bios.answer(cpu)

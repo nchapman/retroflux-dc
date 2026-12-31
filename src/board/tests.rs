@@ -858,6 +858,26 @@ fn tmu_counter_and_underflow_match_sampled_flycast_deadlines() {
 }
 
 #[test]
+fn a_timer_counts_what_was_issued_beyond_the_deadline() {
+    // 29 counts of 16 cycles take 16 more than a slice.
+    for (overshoot, underflows) in [(0, false), (15, false), (16, true)] {
+        let mut b = Board::default();
+        b.write16(0xffd0_0004, 0x4000).unwrap();
+        b.write32(TMU + 12, 28).unwrap();
+        b.write16(TMU + 16, 32).unwrap();
+        b.write8(TMU + 4, 1).unwrap();
+        b.set_overshoot(overshoot);
+        b.advance(448);
+        assert_eq!(b.interrupt().is_some(), underflows, "{overshoot}");
+        // It is late once, not from then on.
+        b.advance(15);
+        assert_eq!(b.interrupt().is_some(), underflows, "{overshoot}");
+        b.advance(1);
+        assert!(b.interrupt().is_some());
+    }
+}
+
+#[test]
 fn equal_priority_timers_follow_interrupt_source_order() {
     let mut b = Board::default();
     b.write16(0xffd0_0004, 0x4440).unwrap();

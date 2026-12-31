@@ -1099,6 +1099,108 @@ fn a_miss_that_the_tables_of_windows_ce_resolve_does_not_fault() {
     }
 }
 
+/// Have the tables of Windows CE map the page at 0x413000 with an entry.
+fn windows_ce_tables(cpu: &mut Cpu, board: &mut Board, entry: u32) {
+    const TABLES: u32 = START + 0x2_0000;
+    cpu.bank[4] = TABLES + 0x300;
+    for (at, value) in [
+        (TABLES, TABLES + 0x100),
+        (TABLES + 0x100 + 0x41 * 4, TABLES + 0x200),
+        (TABLES + 0x200, 1),
+        (TABLES + 0x20c + 3 * 4, entry),
+        (0xff00_0008, TABLES),
+    ] {
+        board.write32(at, value).unwrap();
+    }
+}
+
+#[test]
+fn a_slot_in_the_next_page_is_looked_for_until_its_block_is_compiled() {
+    const PAGE: u32 = 0x0041_3000;
+    const SLOT: u32 = CODE + 0x4000;
+    let phys = SLOT & 0x1fff_ffff;
+    // RTS at the end of a page, ADD #1,R2 in the next. JMP @R3; NOP gets there.
+    let (mut cpu, mut board) = program_at(SLOT - 2, &[0x000b, 0x7201]);
+    board.write32(CODE, 0x0009_432b).unwrap();
+    board.write32(CODE + 0x100, 0x0009_0009).unwrap();
+    (cpu.r[3], cpu.pr) = (PAGE - 2, CODE + 0x100);
+    let run = |cpu: &mut Cpu, board: &mut Board| {
+        // Turning translation on flushes nothing, but bit 2 does.
+        board.write32(0xff00_0010, 5).unwrap();
+        map_page_to(board, PAGE - 0x1000, phys - 0x1000);
+        windows_ce_tables(cpu, board, (phys | 0x17e) + 1);
+        cpu.pc = CODE;
+        cpu.timing = Timing::default();
+        let found = cpu.step_decoded(board).unwrap();
+        assert_eq!(cpu.pc, PAGE - 2);
+        cpu.r[2] = 0;
+        let ran = cpu.step_decoded(board).unwrap();
+        assert_eq!((cpu.pc, cpu.r[2]), (CODE + 0x100, 1));
+        (found, ran)
+    };
+    let (first, ran) = run(&mut cpu, &mut board);
+    assert!(first >= 164 && ran < 164);
+    assert_eq!(run(&mut cpu, &mut board), (first - 164, ran));
+    // Other code there has to be compiled.
+    board.write16(SLOT, 0x7301).unwrap();
+    board.write16(SLOT, 0x7201).unwrap();
+    assert_eq!(run(&mut cpu, &mut board).0, first);
+    assert_eq!(run(&mut cpu, &mut board).0, first - 164);
+}
+
+#[test]
+fn the_bios_finds_pages_in_the_tables_of_windows_ce() {
+    const PAGE: u32 = 0x0041_3000;
+    let phys = (CODE + 0x4000) & 0x1fff_ffff;
+    let poll = |entry: u32| {
+        let mut board = Board::retail(crate::gdrom::Drive::default());
+        let mut cpu = Cpu::default();
+        cpu.set_sr(0x4000_0000);
+        board.write16(0x8c00_10f0, 0x085b).unwrap();
+        for at in 0..4 {
+            board.write32(CODE + 0x4000 + 4 * at, 42).unwrap();
+        }
+        map_page(&mut board, 0x0100_0000);
+        windows_ce_tables(&mut cpu, &mut board, entry);
+        (cpu.pc, cpu.pr) = (0x8c00_10f0, CODE);
+        cpu.r[4..8].copy_from_slice(&[1, PAGE, 0, 1]);
+        let cost = cpu.step_decoded(&mut board).unwrap();
+        assert_eq!((cpu.pc, cpu.r[0]), (CODE, 0));
+        (cost, board.read32(CODE + 0x4000).unwrap())
+    };
+    let (cost, stored) = poll((phys | 0x17e) + 1);
+    assert_eq!(stored, 0);
+    // A page that is not there does not matter, nor take any time.
+    assert_eq!(poll(0), (cost - 164, 42));
+}
+
+#[test]
+fn the_bios_finds_as_many_pages_as_it_needs() {
+    const TABLES: u32 = START + 0x2_0000;
+    const TO: u32 = 0x0041_0000;
+    let phys = (START + 0x4_0000) & 0x1fff_ffff;
+    let mut board = Board::retail(crate::gdrom::Drive::default());
+    let mut cpu = Cpu::default();
+    cpu.set_sr(0x4000_0000);
+    board.write16(0x8c00_1004, 0x085b).unwrap();
+    map_page(&mut board, 0x0100_0000);
+    windows_ce_tables(&mut cpu, &mut board, 0);
+    for page in 0..6 {
+        let entry = ((phys + page * 4096) | 0x17e) + 1;
+        board.write32(TABLES + 0x20c + 4 * page, entry).unwrap();
+    }
+    // Read flash memory across six pages.
+    (cpu.pc, cpu.pr) = (0x8c00_1004, CODE);
+    cpu.r[4..8].copy_from_slice(&[0, TO, 6 * 4096, 1]);
+    let cost = cpu.step_decoded(&mut board).unwrap();
+    assert_eq!((cpu.pc, cpu.r[0]), (CODE, 0));
+    assert_eq!(cost / 164, 6);
+    for at in [0, 5 * 4096] {
+        let flash = board.read8(0xa020_0000 + at).unwrap();
+        assert_eq!(board.read8(START + 0x4_0000 + at), Ok(flash));
+    }
+}
+
 #[test]
 fn an_undefined_instruction_ends_its_block_which_costs_at_least_a_cycle() {
     // Not the loads after it.

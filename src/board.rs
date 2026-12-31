@@ -21,6 +21,7 @@ mod modem;
 mod onchip;
 mod poll;
 mod ram;
+mod slots;
 #[cfg(test)]
 mod tests;
 mod windows_ce;
@@ -53,6 +54,12 @@ pub(crate) struct Board {
     // All zero, except between loading an older state and draining it.
     caches: Box<[ram::CacheLine]>,
     mmu: Mmu,
+    slots: slots::Slots,
+    /// While the BIOS runs, what the kernel of Windows CE keeps in R4 of the
+    /// other bank.
+    bios_thread: Option<u32>,
+    /// What table walks for the BIOS cost. Never kept between instructions.
+    bios_walks: u32,
     chip: OnChip,
     holly: Holly,
     pub(crate) pvr: crate::pvr::Pvr,
@@ -68,8 +75,8 @@ pub(crate) struct Board {
     timer: ahead::Timer,
 }
 
-crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait,modem,clock}
- skip {boot,ahead,timer}
+crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,slots,chip,holly,pvr,drive,maple,maple_delay,maple_wait,modem,clock}
+ skip {boot,ahead,timer,bios_thread,bios_walks}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
 
@@ -96,6 +103,9 @@ impl Board {
             ocr: vec![0; 8192].into_boxed_slice(),
             caches: vec![ram::CacheLine::default(); ram::CACHE_LINES].into_boxed_slice(),
             mmu: Mmu::default(),
+            slots: slots::Slots::default(),
+            bios_thread: None,
+            bios_walks: 0,
             chip: OnChip::default(),
             holly: Holly::default(),
             pvr: crate::pvr::Pvr::default(),
@@ -183,7 +193,14 @@ impl Board {
             || self.cycles_to_maple() < cycles
             || self.holly.cycles_to_sound_end() < cycles
             || self.modem.cycles_to_callback() < cycles
+            || self.chip.cycles_to_timer() < cycles
             || self.cycles_to_bios() < cycles
+    }
+
+    /// The CPU has issued so many cycles beyond the deadline of the next
+    /// update. In Flycast only the timers know.
+    pub(crate) fn set_overshoot(&mut self, cycles: u32) {
+        self.chip.set_late(cycles);
     }
 
     pub(crate) fn advance_slice(&mut self, cycles: u32) -> bool {
@@ -215,7 +232,7 @@ impl Board {
             [self.cdda[i], self.cdda[i + 1]]
         });
         self.sample_sound_irq();
-        self.chip.advance(cycles);
+        self.chip.advance(cycles, dispatch);
         self.maple.advance_motor(cycles);
         self.advance_maple(cycles, dispatch);
         self.modem.advance(cycles, dispatch, self.clock);
@@ -417,7 +434,15 @@ impl Board {
         if addr as usize & (size - 1) == 0 && self.direct_mapping(addr) {
             return Ok(addr & 0x1fff_ffff);
         }
-        self.mmu.translate(addr, size, access)
+        let found = self.mmu.translate(addr, size, access);
+        // The BIOS goes on after a miss. It could not start again.
+        if let (Err(Fault::TlbRead | Fault::TlbWrite), Some(thread)) = (&found, self.bios_thread)
+            && self.resolve_miss(thread).is_some()
+        {
+            self.bios_walks += crate::sh4::TABLE_WALK;
+            return self.mmu.translate(addr, size, access);
+        }
+        found
     }
 
     fn read(&mut self, addr: u32, size: usize, access: Access) -> Result<u32, Fault> {
@@ -575,8 +600,15 @@ impl Bus for Board {
         self.mmu.fill_missed(data);
         Some(addr)
     }
+    fn take_walks(&mut self) -> u32 {
+        std::mem::take(&mut self.bios_walks)
+    }
+    fn compiled_slot(&self) -> Option<u16> {
+        self.slot()
+    }
     fn find_code(&mut self, pc: u32) -> Result<(), Fault> {
-        self.mmu.translate(pc, 2, Access::Fetch).map(|_| ())
+        self.mmu.translate(pc, 2, Access::Fetch)?;
+        self.find_slot(pc)
     }
     fn windows_ce_call(&mut self, call: u32, args: [u32; 2], thread: u32) -> (Option<u32>, u32) {
         self.answer_windows_ce(call, args, thread)

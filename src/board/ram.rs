@@ -229,6 +229,11 @@ impl Board {
             Some(phys) if phys & 0x1c00_0001 == RAM_AREA => phys,
             _ => return,
         };
+        self.protect_page(phys);
+    }
+
+    /// Notice the first write to the page of a block, unless there was one.
+    pub(super) fn protect_page(&mut self, phys: u32) {
         let page = (phys as usize & MASK) / PAGE;
         // Boot RAM is not write-protected.
         if phys >> 16 != 0x0c00 && self.code.pages[page] == 0 {

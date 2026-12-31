@@ -559,6 +559,8 @@ impl Dreamcast {
     fn reach_deadline(&mut self, stop_at_field: bool) -> Result<bool, String> {
         self.board.pvr.update_rate(self.cpu.chop());
         let dispatch = self.board.dispatches(SLICE as u32);
+        let overshoot = self.ticks.saturating_sub(self.next_slice);
+        self.board.set_overshoot(overshoot as u32);
         let field_end = self.board.advance_slice(SLICE as u32);
         self.board
             .clock_bios(SLICE as u32, dispatch)

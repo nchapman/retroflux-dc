@@ -108,7 +108,7 @@ impl Board {
             .min(self.pvr.cycles_to_callback());
         let within = self
             .cycles_to_maple()
-            .min(self.chip.cycles_to_underflow())
+            .min(self.chip.cycles_to_timer())
             .min(self.holly.cycles_to_sound_end())
             .min(self.modem.cycles_to_callback())
             .min(self.cycles_to_bios());
@@ -215,9 +215,7 @@ impl Board {
         let end = self.block_end();
         #[cfg(test)]
         ASKED.set(ASKED.get() + u32::from(end.is_err()));
-        let Some(end) = end? else {
-            return Ok(self.chip.read(addr));
-        };
+        let end = end?.unwrap_or(0);
         if let Some(count) = self.chip.count_after(addr, end) {
             return Ok(count);
         }
@@ -226,17 +224,16 @@ impl Board {
             self.ahead = false;
             return Err(Fault::Clock);
         }
-        self.chip.advance_to(end);
-        Ok(self.chip.read(addr))
+        Ok(self.chip.read_count(addr, end))
     }
 
-    /// Bring the timers to the end of the block before a write that changes how
-    /// they count.
+    /// Let a write that changes how the timers count do so at the end of the
+    /// block.
     pub(super) fn sync_timers(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
         if self.chip.sets_count(addr, value)
             && let Some(end) = self.block_end()?
         {
-            self.chip.advance_to(end);
+            self.chip.set_late(end);
         }
         Ok(())
     }

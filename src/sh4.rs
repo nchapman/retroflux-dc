@@ -164,7 +164,16 @@ pub(crate) trait Bus {
     fn resolve_miss(&mut self, _thread: u32) -> Option<u32> {
         None
     }
-    /// Look up the page of a block that is about to start.
+    /// What it cost the BIOS to find pages itself since the last time.
+    fn take_walks(&mut self) -> u32 {
+        0
+    }
+    /// The slot of the last branch of a block, if that is in the next page and
+    /// `find_code` has found it.
+    fn compiled_slot(&self) -> Option<u16> {
+        None
+    }
+    /// Look up the pages of a block that is about to start.
     fn find_code(&mut self, _pc: u32) -> Result<(), Fault> {
         Ok(())
     }
@@ -445,6 +454,33 @@ impl Cpu {
         op == 0x002b || matches!(op & 0xf0ff, 0x400e | 0x4007)
     }
 
+    /// What the kernel of Windows CE keeps about the running thread.
+    pub(crate) fn kernel_thread(&self) -> u32 {
+        self.bank[4]
+    }
+
+    pub(crate) fn is_delayed(op: u16) -> bool {
+        is_delayed(op)
+    }
+
+    /// Whether the block at an address goes on to the end of its page.
+    pub(crate) fn reaches_page_end(bus: &impl Bus, mut pc: u32) -> bool {
+        let mut cpu = Self::default();
+        while pc & 4095 != 4094 {
+            let Some(op) = bus.code_word(pc) else {
+                return false;
+            };
+            let cost = cpu.charge(bus, op);
+            let ends = is_delayed(op) || timing::ends_block(op) || !timing::defined(op);
+            if ends || cpu.timing.reaches_limit(cost) {
+                return false;
+            }
+            cpu.timing.retire(cost, false);
+            pc += 2;
+        }
+        true
+    }
+
     /// What the rest of a block costs from an instruction on, as `issue` will
     /// charge it, and which instruction ends it. `None` if there is no code.
     pub(crate) fn rest_of_block(
@@ -529,7 +565,18 @@ impl Cpu {
             let old = self.sr;
             // Flycast's ExecuteDelayslot_RTE treats slot exceptions as fatal.
             // Fetch with the old privilege, then expose SSR without swapping banks.
-            let slot = self.fetch(bus).map_err(|fault| {
+            let compiled = if BLOCK && self.pc & 4095 == 0 && bus.mapped() {
+                bus.compiled_slot()
+            } else {
+                None
+            };
+            let slot = if let Some(slot) = compiled {
+                self.pc = self.pc.wrapping_add(2);
+                Ok(slot)
+            } else {
+                self.fetch(bus)
+            };
+            let slot = slot.map_err(|fault| {
                 if restore {
                     Fault::FatalReturnSlot
                 } else {
@@ -607,14 +654,20 @@ impl Cpu {
                 self.raise(bus, self.pc, Fault::Read)?;
             }
         }
-        if self.pc & 1 == 0
-            && let Err(fault) = bus.find_code(self.pc)
-        {
+        // The page of the block, and at times that of the slot at its end.
+        for _ in 0..3 {
+            if self.pc & 1 != 0 {
+                break;
+            }
+            let Err(fault) = bus.find_code(self.pc) else {
+                break;
+            };
             let missed = matches!(fault, Fault::TlbRead);
             if missed && bus.resolve_miss(self.bank[4]).is_some() {
                 cost += TABLE_WALK;
             } else {
                 self.raise(bus, self.pc, fault)?;
+                break;
             }
         }
         Ok(cost)
@@ -639,7 +692,7 @@ impl Cpu {
         if self.pc & 1 != 0 {
             return self.find_block(bus);
         }
-        let cycles = self.retire_found::<BLOCK>(bus)?;
+        let cycles = self.retire_found::<BLOCK>(bus)? + bus.take_walks();
         if self.timing != Timing::default() || self.sleeping {
             return Ok(cycles);
         }

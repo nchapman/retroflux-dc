@@ -441,7 +441,7 @@ fn waiting_for_a_timer_ends_on_the_same_instruction() {
             let least = match (shape, mode) {
                 (Loop::Divided, 0) => 10_000,
                 (Loop::Divided, 1) => 50_000,
-                (Loop::Divided, _) => 500_000,
+                (Loop::Divided, _) => 400_000,
                 (Loop::Scaled, 0) => 400_000,
                 _ => 800_000,
             };

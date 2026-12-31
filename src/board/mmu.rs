@@ -29,7 +29,8 @@ crate::snapshot::record!(Mmu {
     instruction,
     pages
 } skip {
-    tea_before
+    tea_before,
+    interprets
 });
 
 impl Entry {
@@ -64,6 +65,9 @@ pub(super) struct Mmu {
     pages: Pages,
     // TEA before the last fault, in case that is resolved.
     tea_before: u32,
+    /// Flycast interprets what is running now, which leaves `Pages::data`
+    /// alone. Never so between instructions.
+    pub(super) interprets: bool,
 }
 
 // Flycast core/hw/sh4/modules/fastmmu.cpp, Copyright 2019 flyinghead,
@@ -187,6 +191,7 @@ impl Default for Mmu {
             instruction: [Entry::default(); 4],
             pages: Pages::default(),
             tea_before: 0,
+            interprets: false,
         }
     }
 }
@@ -473,7 +478,8 @@ impl Mmu {
         let data = matches!(access, Access::Read | Access::Write)
             && addr >> 31 == 0
             && addr as usize & (size - 1) == 0
-            && self.mapped();
+            && self.mapped()
+            && !self.interprets;
         if data && let Some(page) = self.pages.data.get(&(addr >> 12)) {
             return Ok(page | (addr & 0xfff));
         }
