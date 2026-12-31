@@ -110,6 +110,7 @@ impl Board {
             .cycles_to_maple()
             .min(self.chip.cycles_to_underflow())
             .min(self.holly.cycles_to_sound_end())
+            .min(self.modem.cycles_to_callback())
             .min(self.cycles_to_bios());
         (after / slice).min(within.saturating_sub(1) / slice)
     }

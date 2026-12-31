@@ -120,8 +120,12 @@ width, mirrors, writes and bounds. Calling the pinned handler at each byte
 offset 0–7 returned 2 at all four offsets in the first slot and 16 at all
 four in the second, including aligned halfword and longword reads. It ignores
 the low two address bits and access size.
-This is discovery only, not dialing,
-network access or an implementation of the modem's data registers. The modem
+
+The data registers from `00600400` on are in `src/board/modem.rs`: reset, the
+two self-tests of 50 ms each, DSP memory, settings, interrupts, module
+downloads, dial tone and dialing. Windows CE games look for the modem as they
+start, and carry on at another time if it does not answer. Nobody answers a
+call: the handshake, V.8 bis, V.42 and data transfer are left out. The modem
 source is based on nullDC nullExtDev, Copyright 2018 skmp, flyinghead,
 Reicast GPL-2.0-or-later, without warranty.
 

@@ -17,6 +17,7 @@ mod flash;
 mod holly;
 mod maple_bus;
 mod mmu;
+mod modem;
 mod onchip;
 mod poll;
 mod ram;
@@ -59,6 +60,7 @@ pub(crate) struct Board {
     pub(crate) maple: crate::maple::Maple,
     maple_delay: u32,
     maple_wait: bool,
+    modem: modem::Modem,
     /// The cycles that the devices have seen since power-on.
     clock: u64,
     // The CPU has passed deadlines that the devices have not.
@@ -66,7 +68,7 @@ pub(crate) struct Board {
     timer: ahead::Timer,
 }
 
-crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait,clock}
+crate::snapshot::record!(Board {firmware,flash,ram,vram,sound,cdda,cdda_pos,queues,ocr,code,caches,mmu,chip,holly,pvr,drive,maple,maple_delay,maple_wait,modem,clock}
  skip {boot,ahead,timer}
  check |b| b.cdda_pos<=b.cdda.len() && b.cdda_pos.is_multiple_of(2) && b.maple_delay<=CLOCK
  => crate::snapshot::invalid("board DMA or audio cursor"));
@@ -101,6 +103,7 @@ impl Board {
             maple: crate::maple::Maple::default(),
             maple_delay: 0,
             maple_wait: false,
+            modem: modem::Modem::default(),
             clock: 0,
             ahead: false,
             timer: ahead::Timer::default(),
@@ -179,6 +182,7 @@ impl Board {
             || self.pvr.cycles_to_callback() < cycles
             || self.cycles_to_maple() < cycles
             || self.holly.cycles_to_sound_end() < cycles
+            || self.modem.cycles_to_callback() < cycles
             || self.cycles_to_bios() < cycles
     }
 
@@ -214,6 +218,8 @@ impl Board {
         self.chip.advance(cycles);
         self.maple.advance_motor(cycles);
         self.advance_maple(cycles, dispatch);
+        self.modem.advance(cycles, dispatch, self.clock);
+        self.update_modem_irq();
         self.holly.advance(cycles, dispatch);
         let edges = self.pvr.advance_scheduled(cycles, dispatch, &mut self.vram);
         if edges & 16 != 0 {
@@ -284,9 +290,7 @@ impl Board {
                     self.holly.read(addr & 0xffff)
                 }
                 0x5f8000..=0x5f9fff if size == 4 => self.pvr.read(addr),
-                // The offline US modem exposes one ID byte per 32-bit slot:
-                // country, then Rockwell 33.6k. Register accesses start at +0x400.
-                0x600000..=0x6003ff => [2, 0x10][(off >> 2) & 1],
+                0x600000..=0x6007ff => self.modem.read(addr),
                 0x700000..=0x707fff => self.sound.settle().read(addr, size),
                 0x710000..=0x71000b => self.holly.read_rtc(addr & 15),
                 0x800000..=0xffffff => get(&self.sound.settle().wave, off & 0x1f_ffff, size),
@@ -323,6 +327,10 @@ impl Board {
                 }
                 0x5f6800..=0x5f7cff => self.write_system(addr & 0xffff, value),
                 0x5f8000..=0x5f9fff if size == 4 => self.pvr.write(addr, value, &mut self.vram),
+                0x600000..=0x6007ff => {
+                    self.modem.write(addr, value);
+                    self.update_modem_irq();
+                }
                 0x700000..=0x707fff => {
                     self.sound.settle().write(addr, size, value);
                     self.update_sound_irq();

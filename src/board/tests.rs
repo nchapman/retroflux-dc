@@ -66,7 +66,6 @@ fn us_modem_identification_repeats_only_in_the_read_only_id_window() {
         assert_eq!(board.read16(base + 2).unwrap(), 2);
         assert_eq!(board.read32(base + 4).unwrap(), 0x10);
     }
-    assert_eq!(board.read32(0x0060_0400).unwrap(), 0);
     assert_eq!(board.read32(0x0060_0800).unwrap(), 0);
 }
 
