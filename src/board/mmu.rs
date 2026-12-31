@@ -88,6 +88,27 @@ struct Pages {
     /// The page, address space and entry of the last match in the UTLB, until
     /// any entry there changes.
     matched: Option<(u32, Option<u8>, Entry)>,
+    /// Entries that `known` gave lately, by address and address space.
+    recent: Recent,
+}
+
+/// What `Pages::known` has for pages of 1 KiB, each in one place that others
+/// share. Only what was found is here.
+#[derive(Clone)]
+struct Recent(Box<[Option<Entry>; Self::COUNT]>);
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self(Box::new([None; Self::COUNT]))
+    }
+}
+
+impl Recent {
+    const COUNT: usize = 256;
+
+    fn place(addr: u32) -> usize {
+        (addr >> 10 ^ addr >> 18) as usize % Self::COUNT
+    }
 }
 
 /// Physical pages by page number, for the lower half of the address space.
@@ -157,15 +178,32 @@ impl Pages {
         if entry.data & 0x90 != 0 && self.count < Self::MOST {
             let key = Self::key(entry.tag, entry.data, entry.tag as u8);
             self.known.insert(key, entry.data);
+            self.recent = Recent::default();
             self.count += 1;
         }
     }
 
+    #[inline(always)]
     fn find_last(&self, addr: u32, asid: u8) -> Option<Entry> {
         self.last.filter(|last| {
             (last.tag ^ addr) & !last.offset_mask() == 0
                 && (last.data & 2 != 0 || last.tag as u8 == asid)
         })
+    }
+
+    /// Like `find`, which it remembers.
+    fn find_again(&mut self, addr: u32, asid: u8) -> Option<Entry> {
+        if let Some(last) = self.find_last(addr, asid) {
+            return Some(last);
+        }
+        let tag = (addr & !1023) | u32::from(asid);
+        let place = Recent::place(addr);
+        if let Some(entry) = self.recent.0[place].filter(|entry| entry.tag == tag) {
+            return Some(entry);
+        }
+        let found = self.find(addr, asid);
+        self.recent.0[place] = found.or(self.recent.0[place]);
+        found
     }
 
     // Neither looks at whether the page is valid, nor at who may use it.
@@ -222,6 +260,7 @@ impl crate::snapshot::Field for Pages {
         }
         self.data = DataPages::default();
         self.matched = None;
+        self.recent = Recent::default();
         for _ in 0..found {
             let (page, phys) = (r.read()?, r.read::<u32>()?);
             let ordered = self.data.used.last().is_none_or(|&last| last < page);
@@ -398,7 +437,7 @@ impl Mmu {
             } else {
                 Fault::TlbRead
             };
-            let found = self.pages.find(addr, self.registers[PTEH] as u8);
+            let found = self.pages.find_again(addr, self.registers[PTEH] as u8);
             self.pages.last = found.or(self.pages.last);
             return found.ok_or(miss);
         }
@@ -460,11 +499,18 @@ impl Mmu {
     /// Whether code is in the page that was found last, so that looking for it
     /// succeeds and changes nothing.
     pub(super) fn is_last_page(&self, addr: u32) -> bool {
-        let asid = self.registers[PTEH] as u8;
-        addr < 0x7c00_0000
-            && self.translating()
-            && self.mapped()
-            && self.pages.find_last(addr, asid).is_some()
+        self.in_last_page(addr).is_some()
+    }
+
+    /// Where code is, if that is in the page that was found last.
+    #[inline(always)]
+    pub(super) fn in_last_page(&self, addr: u32) -> Option<u32> {
+        if addr >= 0x7c00_0000 || !self.translating() || !self.mapped() {
+            return None;
+        }
+        let entry = self.pages.find_last(addr, self.registers[PTEH] as u8)?;
+        let mask = entry.offset_mask();
+        Some((entry.data & !mask) | (addr & mask))
     }
 
     /// Translate the address of code without a trace. `None` if that faults,

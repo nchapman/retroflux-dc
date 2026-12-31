@@ -50,14 +50,12 @@ impl crate::snapshot::Field for Slots {
 impl Board {
     /// A block starts, whose page has been found. Look for the slot of its last
     /// branch, if that is in the next page.
-    pub(super) fn find_slot(&mut self, pc: u32) -> Result<(), Fault> {
+    #[inline]
+    pub(super) fn find_slot(&mut self, pc: u32, phys: u32) -> Result<(), Fault> {
         self.slots.current = None;
-        if self.direct_mapping(pc) {
+        if self.direct_mapping(pc) || phys >> 26 != RAM_AREA >> 26 {
             return Ok(());
         }
-        let Some(phys) = self.code_phys(pc).filter(|at| at >> 26 == RAM_AREA >> 26) else {
-            return Ok(());
-        };
         let end = phys | (PAGE - 2);
         if !Cpu::is_delayed(self.ram_opcode(end)) || !Cpu::reaches_page_end(self, pc) {
             return Ok(());

@@ -623,8 +623,11 @@ impl Bus for Board {
         self.slot()
     }
     fn find_code(&mut self, pc: u32) -> Result<(), Fault> {
-        self.mmu.translate(pc, 2, Access::Fetch)?;
-        self.find_slot(pc)
+        let phys = match self.mmu.in_last_page(pc) {
+            Some(phys) if pc & 1 == 0 => phys,
+            _ => self.mmu.translate(pc, 2, Access::Fetch)?,
+        };
+        self.find_slot(pc, phys)
     }
     fn windows_ce_call(&mut self, call: u32, args: [u32; 2], thread: u32) -> (Option<u32>, u32) {
         self.answer_windows_ce(call, args, thread)

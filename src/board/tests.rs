@@ -991,6 +991,43 @@ fn pages_stay_mapped_until_a_flush_once_translation_is_in_use() {
 }
 
 #[test]
+fn code_is_found_where_its_page_was_mapped_last() {
+    let mut b = Board::default();
+    b.write32(CCN + 16, 1).unwrap();
+    let map = |b: &mut Board, page: u32, phys: u32| {
+        b.write32(CCN, page | 1).unwrap();
+        b.write32(CCN + 4, phys | 0x17c).unwrap();
+        b.cache(0x38, 0).unwrap();
+    };
+    // As the CPU looks for a block, which is what remembers pages.
+    let find = |b: &mut Board, page: u32| {
+        b.find_code(page)?;
+        b.fetch(page)
+    };
+    let (one, other) = (0x0040_0000, 0x0050_0000);
+    for page in 1..4 {
+        b.write32(RAM + (page << 12), page).unwrap();
+    }
+    map(&mut b, one, 0x0c00_1000);
+    map(&mut b, other, 0x0c00_2000);
+    // In turns, so that neither is the last page that was found.
+    for _ in 0..3 {
+        assert_eq!(find(&mut b, one), Ok(1));
+        assert_eq!(find(&mut b, other), Ok(2));
+    }
+    map(&mut b, one, 0x0c00_3000);
+    assert_eq!(find(&mut b, other), Ok(2));
+    assert_eq!(find(&mut b, one), Ok(3));
+    // Another address space, and a flush.
+    b.write32(CCN, 2).unwrap();
+    assert_eq!(find(&mut b, other), Err(Fault::TlbRead));
+    b.write32(CCN, 1).unwrap();
+    assert_eq!(find(&mut b, other), Ok(2));
+    b.write32(CCN + 16, 5).unwrap();
+    assert_eq!(find(&mut b, other), Err(Fault::TlbRead));
+}
+
+#[test]
 fn data_stays_reachable_in_another_address_space_above_32_mib() {
     let mut b = Board::default();
     b.write32(CCN + 16, 1).unwrap();

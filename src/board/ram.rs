@@ -422,7 +422,10 @@ impl Board {
             if !self.mmu.mapped() {
                 return None;
             }
-            let phys = self.mmu.code_page(addr)?;
+            let phys = match self.mmu.in_last_page(addr) {
+                Some(phys) => phys,
+                None => self.mmu.code_page(addr)?,
+            };
             return (phys >> 26 == RAM_AREA >> 26).then_some(phys);
         }
         // Only a fetch can raise the address error. Privilege is part of what
