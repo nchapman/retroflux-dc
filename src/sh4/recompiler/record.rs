@@ -664,7 +664,6 @@ impl<'b> Instruction<'_, 'b> {
 
     fn write_system(&self, slot: usize, value: Value<'b>) -> Done<'b> {
         match slot {
-            // Interrupts that this lets in arrive once devices next act.
             SR => {
                 self.check_status(value);
                 self.b.set(T, value & imm(1));
@@ -682,11 +681,14 @@ impl<'b> Instruction<'_, 'b> {
         }
     }
 
-    /// Leave it to the interpreter to swap registers and change what code can
-    /// do.
+    /// Leave it to the interpreter to swap registers, change what code can do
+    /// and let in interrupts. One may be waiting, and what follows can mask it
+    /// again before devices next act.
     fn check_status(&self, value: Value<'b>) {
-        let change = (value ^ self.b.get(SR)) & imm(PRIVILEGES);
-        self.here.interpret_if(!change.is_zero());
+        let old = self.b.get(SR);
+        let change = (value ^ old) & imm(PRIVILEGES);
+        let unmasked = old & (value ^ imm(!0)) & imm(MASKS);
+        self.here.interpret_if(!(change | unmasked).is_zero());
     }
 
     /// What follows depends on the mode, so it has to be known. It seldom

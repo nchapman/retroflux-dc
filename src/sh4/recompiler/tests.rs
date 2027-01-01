@@ -882,6 +882,57 @@ fn status_pops_read_a_device_only_once() {
 }
 
 #[test]
+fn a_moment_with_interrupts_let_in_takes_one_that_waits() {
+    const MASKED: u32 = 0x4000_00f0;
+    const OPEN: u32 = 0x4000_0000;
+    // LDC R8,SR and LDC.L @R8+,SR. What follows masks them again.
+    for (op, r8) in [(0x480e, OPEN), (0x4807, DATA)] {
+        let Some(mut compiler) = Recompiler::new() else {
+            return;
+        };
+        compiler
+            .compiler
+            .set_patience(retroflux_recompiler::Patience::NONE);
+        let mut board = Board::default();
+        let mut cpu = Cpu::default();
+        cpu.set_sr(MASKED);
+        board.status(cpu.sr);
+        (cpu.pc, cpu.vbr) = (CODE, VECTORS);
+        (cpu.r[8], cpu.r[9]) = (r8, MASKED);
+        board.write32(DATA, OPEN).unwrap();
+        for (i, word) in [op, 0x490e, 0xaffe, 9].into_iter().enumerate() {
+            board.write16(CODE + 2 * i as u32, word).unwrap();
+        }
+        for (i, word) in [0xaffe, 9].into_iter().enumerate() {
+            let at = VECTORS + 0x600 + 2 * i as u32;
+            board.write16(at, word).unwrap();
+        }
+        // An underflow of TMU0 that has already happened.
+        board.write16(0xffd0_0004, 0x8000).unwrap();
+        board.write16(0xffd8_0010, 0x120).unwrap();
+        board.refresh_direct_ram();
+        assert!(board.interrupt().is_some());
+
+        let mut horizon = Horizon {
+            next: u64::MAX,
+            quiet: 0,
+            slice: 448,
+            timed: 0,
+        };
+        let mut now = 0;
+        while now < 100 {
+            let (then, result) = compiler.run(&mut cpu, &mut board, &mut horizon, now, 100);
+            result.unwrap();
+            now = then;
+        }
+
+        assert!(compiler.stats().runs > 0);
+        assert_eq!((cpu.spc, cpu.ssr), (CODE + 2, OPEN), "{op:04x}");
+        assert_eq!(cpu.pc, VECTORS + 0x600, "{op:04x}");
+    }
+}
+
+#[test]
 fn short_loads_wait_until_devices_have_caught_up() {
     let (mut cpu, mut board) = (Cpu::default(), Board::default());
     board.write32(SOUND, 0x1234_5678).unwrap();

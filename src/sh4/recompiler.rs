@@ -62,6 +62,8 @@ const Q_BIT: u32 = 1 << 8;
 const M_BIT: u32 = 1 << 9;
 /// Privileged mode, the register bank and whether the FPU is off.
 const PRIVILEGES: u32 = 3 << 29 | 1 << 15;
+/// What keeps interrupts out: all of them, or those up to a level.
+const MASKS: u32 = 1 << 28 | 0xf0;
 
 // What blocks depend on besides their code. FPSCR, as far as it matters:
 /// It rounds toward zero.
