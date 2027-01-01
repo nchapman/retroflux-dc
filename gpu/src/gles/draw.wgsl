@@ -106,13 +106,16 @@ fn fragment(in: Varying) -> @location(0) vec4f {
     }
     let scale = select(1.0, in.z, gouraud(in.material));
     var c: vec4f;
+    var out = false;
     if TWO_VOLUME && shadow {
         c = shade(PCW, TSP1, TCW1, PUNCH, in.color1, in.offset1 / scale, t1, in.z, scale);
+        out = punched_out(PCW, TSP1, TCW1, in.color1.a, t1.a, scale, c.a);
     } else {
         c = shade(PCW, TSP0, TCW0, PUNCH, in.color0, in.offset0 / scale, t, in.z, scale);
+        out = punched_out(PCW, TSP0, TCW0, in.color0.a, t.a, scale, c.a);
     }
     if PUNCH {
-        if u32(floor(saturate(c.a) * 255.0 + 0.5)) < g.alpha_ref { discard; }
+        if out { discard; }
         c.a = 1.0;
     }
     if shadow && !TWO_VOLUME { c = vec4f(c.rgb * g.shadow_scale, c.a); }

@@ -1271,6 +1271,56 @@ fn linear_minification_follows_the_diagonal_of_a_slanted_footprint() {
 }
 
 #[test]
+fn punch_through_alpha_halfway_to_the_reference_rounds_like_flycast() {
+    // GL 4.1: the filter returns an alpha of 254.5 / 255 here. Flycast's test
+    // against 255 lets that through at a depth of 1, but not of 0.01, where
+    // dividing by the depth loses the last bit. From an arrow in Rush 2049.
+    for (z, drawn) in [(1f32, true), (0.01, false)] {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11), (0x11c, 255)]);
+        for texel in 0..32 * 32 {
+            let opaque = texel % 32 != 27;
+            let at = 0x40000 + 2 * texel;
+            v[at..at + 2].copy_from_slice(&(if opaque { 0xffffu16 } else { 0x7fff }).to_le_bytes());
+        }
+        // Only one of the two rows that are filtered has the clear texel.
+        let at = 0x40000 + 2 * (11 * 32 + 27);
+        v[at..at + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+        let header = [
+            0x8400000a,
+            7 << 29,
+            0x2010_0000 | 2 << 22 | 0x2000 | 3 << 6 | 2 << 3 | 2,
+            0x04008000,
+            0,
+            0,
+            0,
+            0,
+        ];
+        send(&mut p, &mut v, header);
+        for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.)] {
+            let vertex = [
+                if y == 0. { 0xe0000000 } else { 0xf0000000 },
+                x.to_bits(),
+                y.to_bits(),
+                z.to_bits(),
+                0x3f540859,
+                0x3ec082e7,
+                0xffffffff,
+                0,
+            ];
+            send(&mut p, &mut v, vertex);
+        }
+        send(&mut p, &mut v, [0; 8]);
+        render(&mut p, &mut v);
+        let pixel = p.image().unwrap().pixels[0] & 0xffffff;
+        if samples_like_apple(&mut p) {
+            assert_eq!(pixel != 0, drawn, "{pixel:06x} at {z}");
+        }
+    }
+}
+
+#[test]
 fn a_texture_without_smaller_levels_is_sampled_without_bias() {
     // GL 4.1, 2x anisotropy: red columns on both sides of a black one, which has
     // 0.8907 of the weight when a step right is 2.13 texels, and one down 1.6.

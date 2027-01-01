@@ -184,9 +184,10 @@ fn pixel(in: Varying) -> vec4f {
     let scale = select(1.0, in.z, gouraud(in.material));
     offset /= scale;
 
+    let base = c.a;
     c = shade(m.pcw, tsp, tcw, punch, c, offset, t, in.z, scale);
     if REJECTS && punch {
-        if u32(floor(saturate(c.a) * 255.0 + 0.5)) < g.alpha_ref { discard; }
+        if punched_out(m.pcw, tsp, tcw, base, t.a, scale, c.a) { discard; }
         c.a = 1.0;
     }
     if shadow && !second { c = vec4f(c.rgb * g.shadow_scale, c.a); }

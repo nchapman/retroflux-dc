@@ -119,6 +119,21 @@ fn clipped(pcw: u32, corners: u32, pos: vec2f) -> bool {
     return inside || outside;
 }
 
+// Whether the alpha test drops a punch through pixel of this shaded alpha.
+// An alpha halfway to the reference depends on the last bit. Apple's compiler
+// has Flycast's shader divide the texel by the depth, not the product, so do
+// that where nothing but the texel changes the alpha.
+fn punched_out(pcw: u32, tsp: u32, tcw: u32, base: f32, texel: f32, scale: f32, shaded: f32) -> bool {
+    let modulated = (pcw & 8u) != 0u && (tsp >> 6u & 3u) == 3u && (tcw >> 27u & 7u) != 4u;
+    // Its own alpha and the texel's, without a clamp or fog in place of a color.
+    let plain = (tsp >> 19u & 7u) == 2u && (tsp >> 22u & 3u) != 3u;
+    // Kept whole: split up, the compiler no longer rounds it the same way.
+    if modulated && plain {
+        return floor(base * (texel / scale) * 255.0 + 0.5) < f32(g.alpha_ref);
+    }
+    return floor(shaded * 255.0 + 0.5) < f32(g.alpha_ref);
+}
+
 // Combine a base and offset color with what the texture has there, if any. The
 // base is still multiplied by `scale`. Flycast's shader divides it first, but
 // Apple's compiler has the texture modulate it before that, which rounds
