@@ -15,7 +15,7 @@ impl Pvr {
     // transform_matrix.cpp getVideoShift and gles/postprocess.cpp.
     // Unit scale at 480 lines, 100% stretch. The display origin belongs to
     // presentation, not guest addressing or feedback from VRAM.
-    pub(super) fn position(&self, mut frame: Scanout) -> Option<Scanout> {
+    pub(super) fn position(&self, mut frame: Scanout, clip: [u32; 4]) -> Option<Scanout> {
         // retro_resize_renderer ignores transient unprogrammed dimensions.
         if frame.width < 4 || frame.height < 4 {
             return None;
@@ -39,6 +39,7 @@ impl Pvr {
             width: frame.width,
             height: frame.height,
             offset: [x, y],
+            clip,
             border: 0xff000000 | self.read(0x40),
         });
         Some(frame)
@@ -72,17 +73,43 @@ impl Pvr {
         limit.min(drawn)
     }
 
+    /// The part of the lines drawn that is shown: left, top, right and bottom.
+    // transform_matrix.cpp intersectTileAndFBScissor. The framebuffer clip
+    // counts pixels after scaling, and this picture has not been scaled.
+    // A scale of 0 lets nothing through there either.
+    fn display_clip(&self, target: &Surface, vram: &impl Words) -> [u32; 4] {
+        let scaler = self.read(0xf4);
+        let across = if scaler & 65536 != 0 { 2. } else { 1. };
+        let down = match scaler & 65535 {
+            1024 | 1025 => 1.,
+            n => n as f32 / 1024.,
+        };
+        let [left, top, right, bottom] = self
+            .region_clip(vram)
+            .unwrap_or([0, 0, target.width, target.height])
+            .map(|n| n as u32);
+        let (x, y) = (self.read(0x68), self.read(0x6c));
+        let unscaled = |n: u32, scale: f32| (n as f32 * scale).round() as u32;
+        [
+            unscaled(x & 2047, across).max(left),
+            unscaled(y & 1023, down).max(top),
+            unscaled((x >> 16 & 2047) + 1, across).min(right),
+            unscaled((y >> 16 & 1023) + 1, down).min(bottom),
+        ]
+    }
+
     // The default libretro renderer presents the full-color TA output, not
     // the packed, potentially interlaced framebuffer used for CPU readback.
-    pub(super) fn queue_display(&mut self, target: &Surface) {
+    pub(super) fn queue_display(&mut self, target: &Surface, vram: &impl Words) {
         if target.is_texture() {
             return;
         }
-        self.display.queued = self.position(Scanout {
+        let frame = Scanout {
             width: target.width,
             height: self.picture_height(target.height),
             pixels: target.pixels.clone(),
-        });
+        };
+        self.display.queued = self.position(frame, self.display_clip(target, vram));
         self.swap_display(self.read(0x50));
     }
 

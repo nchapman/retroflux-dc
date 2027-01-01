@@ -322,6 +322,7 @@ mod tests {
             width: 8,
             height: 8,
             offset: [0, 0],
+            clip: [0, 0, 8, 8],
             border: 0,
         });
         let has_buffer = || shown.shown().unwrap().0.buffer().is_some();

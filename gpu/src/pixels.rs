@@ -65,7 +65,10 @@ pub struct View {
     pub height: usize,
     /// How far to move everything to the right and down.
     pub offset: [i32; 2],
-    /// What that uncovers, as an 0xffRRGGBB word.
+    /// The part that is shown, before it moves: left, top, right and bottom,
+    /// without the last two.
+    pub clip: [u32; 4],
+    /// What is there instead of the rest, as an 0xffRRGGBB word.
     pub border: u32,
 }
 
@@ -73,17 +76,25 @@ impl View {
     fn of(&self, rows: &[u32]) -> Vec<u32> {
         let [right, down] = self.offset.map(|n| n as isize);
         let mut out = vec![self.border; self.width * self.height];
-        let columns = right.max(0) as usize..self.width.saturating_add_signed(right.min(0));
+        let [x0, y0, x1, y1] = self.clip.map(|n| n as usize);
+        // The columns to show, which have to stay inside after they have moved.
+        let start = x0.max(right.min(0).unsigned_abs());
+        let end = x1
+            .min(self.width)
+            .min(self.width.saturating_add_signed(-right));
+        if start >= end {
+            return out;
+        }
+        let first = start.strict_add_signed(right);
         for (y, to) in out.chunks_exact_mut(self.width).enumerate() {
-            let Some(from) = y.checked_add_signed(-down).filter(|&y| y < self.height) else {
+            let Some(from) = y
+                .checked_add_signed(-down)
+                .filter(|y| (y0..y1.min(self.height)).contains(y))
+            else {
                 continue;
             };
-            let from = &rows[from * self.width..][..self.width];
-            let Some(to) = to.get_mut(columns.clone()) else {
-                continue;
-            };
-            let hidden = right.min(0).unsigned_abs();
-            for (to, from) in to.iter_mut().zip(from.iter().skip(hidden)) {
+            let from = &rows[from * self.width..][start..end];
+            for (to, from) in to[first..].iter_mut().zip(from) {
                 *to = from | 0xff00_0000;
             }
         }
@@ -244,11 +255,12 @@ mod tests {
     #[test]
     fn a_view_moves_the_picture_and_fills_what_that_uncovers() {
         let rows: Vec<u32> = (1..=12).collect();
-        let view = |offset| {
+        let clipped = |offset, clip| {
             let view = View {
                 width: 3,
                 height: 3,
                 offset,
+                clip,
                 border: 0xff00_0000,
             };
             let ready = Pixels::from(rows.clone()).show(view);
@@ -257,6 +269,7 @@ mod tests {
             assert!(ready.iter().all(|c| c >> 24 == 255));
             ready.iter().map(|c| c & 0xff).collect::<Vec<_>>()
         };
+        let view = |offset| clipped(offset, [0, 0, 3, 3]);
         assert_eq!(view([0, 0]), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(view([1, 0]), [0, 1, 2, 0, 4, 5, 0, 7, 8]);
         assert_eq!(view([-1, 1]), [0, 0, 0, 2, 3, 0, 5, 6, 0]);
@@ -264,6 +277,13 @@ mod tests {
         for far in [3, 4, -3, -4] {
             assert_eq!(view([far, 0]), [0; 9]);
             assert_eq!(view([0, far]), [0; 9]);
+        }
+        let corner = [1, 1, 9, 9];
+        assert_eq!(clipped([0, 0], corner), [0, 0, 0, 0, 5, 6, 0, 8, 9]);
+        assert_eq!(clipped([-1, 0], corner), [0, 0, 0, 5, 6, 0, 8, 9, 0]);
+        assert_eq!(clipped([1, -1], corner), [0, 0, 5, 0, 0, 8, 0, 0, 0]);
+        for none in [[0; 4], [2, 0, 1, 3], [0, 3, 3, 3], [4, 0, 9, 3]] {
+            assert_eq!(clipped([0, 0], none), [0; 9]);
         }
     }
 

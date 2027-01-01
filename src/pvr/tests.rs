@@ -531,6 +531,46 @@ fn video_origin_shifts_the_picture_without_wrapping_or_mutating_vram() {
     assert_eq!(word(&v, 0), 1);
 }
 
+/// Rush 2049 cuts off the top and bottom like this.
+#[test]
+fn the_picture_shows_only_what_the_framebuffer_clip_lets_through() {
+    let shown = |writes: &[(u32, u32)]| {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        // Centered, so that the picture does not move.
+        regs(
+            &mut p,
+            &mut v,
+            &[(0x40, 0xabcdef), (0xec, 0xa4), (0xf0, 0x11)],
+        );
+        regs(&mut p, &mut v, writes);
+        for z in [1., 2.] {
+            strip(
+                &mut p,
+                &mut v,
+                [0x80000000, 7 << 29, REPLACE, 0],
+                0xffff0000,
+                z,
+            );
+        }
+        render(&mut p, &mut v);
+        let picture = p.image().unwrap().clone();
+        move |x: usize, y: usize| picture.pixels[y * picture.width + x] & 0xff_ffff
+    };
+    const BORDER: u32 = 0xabcdef;
+    let at = shown(&[(0x68, 9 << 16 | 2), (0x6c, 7 << 16 | 3)]);
+    assert_eq!([at(1, 3), at(2, 2), at(10, 3), at(2, 8)], [BORDER; 4]);
+    for (x, y) in [(2, 3), (9, 3), (2, 7), (9, 7)] {
+        assert_ne!(at(x, y), BORDER, "{x}, {y}");
+    }
+    // The clip comes after scaling, so here it stands for twice as much.
+    let at = shown(&[(0x68, 9 << 16 | 2), (0x6c, 7 << 16 | 3), (0xf4, 0x1_0800)]);
+    assert_eq!([at(3, 6), at(4, 5), at(20, 6), at(4, 16)], [BORDER; 4]);
+    for (x, y) in [(4, 6), (19, 6), (4, 15), (19, 15)] {
+        assert_ne!(at(x, y), BORDER, "{x}, {y}");
+    }
+}
+
 #[test]
 fn scanout_weaves_fields_or_picks_the_current_field_and_honors_blank() {
     let (mut p, mut v) = setup();

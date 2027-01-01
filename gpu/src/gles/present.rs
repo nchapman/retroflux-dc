@@ -1,6 +1,6 @@
 //! Shows a finished picture in the frame that a host lends.
 use super::{check, shaders, take_over};
-use crate::{Picture, Result, shaders::shader};
+use crate::{Picture, Result, View, shaders::shader};
 use retroflux_graphics::gles::{
     GlesContext, GlesFrame,
     glow::{self, HasContext},
@@ -82,23 +82,32 @@ impl Screen {
         take_over(gl)?;
         let source = [picture.width, picture.height];
         let shown: [u32; 2] = frame.extent().into();
-        let there = picture.pixels.shown().and_then(|(rows, view)| {
-            let place = [view.offset[0] as u32, view.offset[1] as u32, view.border];
-            Some((Some(rows.buffer()?), place))
-        });
+        let there = picture
+            .pixels
+            .shown()
+            .and_then(|(rows, view)| Some((Some(rows.buffer()?), view)));
         // SAFETY: the context is current, all of it was made to go together,
         // and the picture has as many pixels as it says.
         unsafe {
-            let (pixels, [right, down, border]) = there.unwrap_or_else(|| {
+            let (pixels, view) = there.unwrap_or_else(|| {
                 gl.bind_buffer(STORAGE, self.pixels);
                 let bytes = bytemuck::cast_slice(&picture.pixels);
                 gl.buffer_data_u8_slice(STORAGE, bytes, glow::STREAM_DRAW);
-                (self.pixels, [0; 3])
+                let all = View {
+                    width: picture.width as usize,
+                    height: picture.height as usize,
+                    offset: [0; 2],
+                    clip: [0, 0, picture.width, picture.height],
+                    border: 0,
+                };
+                (self.pixels, all)
             });
             gl.bind_buffer_base(STORAGE, 0, pixels);
             gl.bind_buffer(UNIFORM, self.sizes);
             let [[a, b], [c, d]] = [source, shown];
-            let sizes = [a, b, c, d, right, down, border, 0];
+            let [right, down] = view.offset.map(|n| n as u32);
+            let [x0, y0, x1, y1] = view.clip;
+            let sizes = [a, b, c, d, right, down, view.border, 0, x0, y0, x1, y1];
             gl.buffer_data_u8_slice(UNIFORM, bytemuck::cast_slice(&sizes), glow::STREAM_DRAW);
             gl.bind_buffer_base(UNIFORM, 0, self.sizes);
             gl.bind_framebuffer(glow::FRAMEBUFFER, frame.framebuffer());

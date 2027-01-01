@@ -356,7 +356,8 @@ impl Pvr {
                         vram.put_held();
                         let frame = self.scanout(vram);
                         self.refresh.resize(frame.width, frame.height);
-                        self.display.image = self.position(frame);
+                        let all = [0, 0, frame.width as u32, frame.height as u32];
+                        self.display.image = self.position(frame, all);
                         self.display.dirty = false;
                     }
                     // retro_rend_present only marks the field non-duplicate.
