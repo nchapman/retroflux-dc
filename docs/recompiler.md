@@ -116,9 +116,10 @@ Scores of 31 December 2026:
 | Interpreter, rendering 105% | 36 | 1 | 93.4% |
 
 `verify:fast` takes about two hours for all 474 windows, or several minutes for
-one game with `--case`. 470 are within the limit. Three more, in Quake 3 and KOF,
-are listed in [fast-timing.json](../suites/gameplay/fast-timing.json). **It fails
-for now** on Tennis 2K2 from frame 601, which is not explained.
+one game with `--case`. 470 are within the limit. The other four, in Quake 3, KOF
+and Tennis 2K2, are listed in
+[fast-timing.json](../suites/gameplay/fast-timing.json). The cause in Tennis 2K2
+is likely but not proven.
 
 **Fix** a difference if we can name its cause and a player would notice, it breaks
 a route that no timing error upsets, or the fix is small and makes the code
