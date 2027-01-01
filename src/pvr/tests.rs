@@ -571,6 +571,37 @@ fn the_picture_shows_only_what_the_framebuffer_clip_lets_through() {
     }
 }
 
+/// So do the cars of Rush 2049, for four lines.
+#[test]
+fn what_has_a_clip_of_its_own_ignores_that_of_the_framebuffer() {
+    const RED: u32 = 0xff_0000;
+    const GREEN: u32 = 0x00_ff00;
+    let shown = |corner: [u32; 2], mode: u32| {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        regs(
+            &mut p,
+            &mut v,
+            &[(0xec, 0xa4), (0xf0, 0x11), (0x6c, 7 << 16 | 3)],
+        );
+        let plain = [0x8000_0000, 7 << 29, REPLACE, 0];
+        strip(&mut p, &mut v, plain, 0xff00_0000 | RED, 1.);
+        let [right, bottom] = corner;
+        send(&mut p, &mut v, [1 << 29, 0, 0, 0, 0, 0, right, bottom]);
+        let own = [0x8000_0000 | mode << 16, 7 << 29, REPLACE, 0];
+        strip(&mut p, &mut v, own, 0xff00_0000 | GREEN, 2.);
+        render(&mut p, &mut v);
+        let picture = p.image().unwrap().clone();
+        [(5, 5), (5, 20), (40, 5), (40, 20)]
+            .map(|(x, y)| picture.pixels[y * picture.width + x] & 0xff_ffff)
+    };
+    assert_eq!(shown([0, 0], 2), [GREEN, GREEN, RED, 0]);
+    // One that covers everything counts as none, and so does one that only
+    // says what to leave out.
+    assert_eq!(shown([1, 0], 2), [GREEN, 0, GREEN, 0]);
+    assert_eq!(shown([0, 0], 3), [RED, 0, GREEN, 0]);
+}
+
 #[test]
 fn scanout_weaves_fields_or_picks_the_current_field_and_honors_blank() {
     let (mut p, mut v) = setup();

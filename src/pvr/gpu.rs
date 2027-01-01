@@ -11,6 +11,7 @@ use super::{
 use crate::timeline::{Span, span};
 use retroflux_dc_gpu::{Context, Frame, Painter};
 use retroflux_sdk::GraphicsError;
+pub(super) use scene::clips;
 use scene::{Scene, View};
 #[cfg(test)]
 pub(super) use server::NUDGE;
@@ -59,8 +60,10 @@ impl Drawer {
         let painter = self.painter.as_mut().expect("just prepared");
         let size = [target.width, target.height];
         let scene = &mut self.scene;
+        let clip = p.drawing_clip(target, vram, passes);
         let view = View {
             size,
+            cuts: clip.is_some(),
             stride: stride(p),
             casts: painter.casts(),
         };
@@ -79,7 +82,7 @@ impl Drawer {
         let (fog, palette) = tables.split_at_mut(128);
         fog.copy_from_slice(&p.regs[0x200 / 4..][..128]);
         palette.copy_from_slice(&p.regs[0x1000 / 4..][..1024]);
-        let globals = globals(p, size);
+        let globals = globals(p, size, clip);
         let dithers = painter.dithers() && !p.copies_screens && target.is_565_texture();
         let frame = Frame {
             size: size.map(|n| n as u32),
@@ -113,8 +116,8 @@ fn stride(p: &Pvr) -> usize {
 }
 
 /// Matches `Globals` in the shader.
-fn globals(p: &Pvr, size: [usize; 2]) -> [f32; 24] {
-    let mut out = [0.; 24];
+fn globals(p: &Pvr, size: [usize; 2], clip: Option<[u32; 4]>) -> [f32; 28] {
+    let mut out = [0.; 28];
     out[0] = size[0] as f32;
     out[1] = size[1] as f32;
     out[2] = f32::from_bits(size[0] as u32 / 32);
@@ -127,5 +130,7 @@ fn globals(p: &Pvr, size: [usize; 2]) -> [f32; 24] {
     out[21] = (p.read(0x74) & 255) as f32 / 256.;
     out[22] = f32::from_bits(p.read(0x108) & 3);
     out[23] = f32::from_bits(stride(p) as u32);
+    let clip = clip.unwrap_or([0, 0, size[0] as u32, size[1] as u32]);
+    out[24..].copy_from_slice(&clip.map(|n| n as f32));
     out
 }

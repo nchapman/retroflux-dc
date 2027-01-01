@@ -13,6 +13,7 @@ struct Globals {
     shadow_scale: f32,
     palette_format: u32,
     stride: u32,
+    clip: vec4f,       // left, top, right and bottom, for what has none itself
 }
 // Edge planes hold the same coefficients for both triangles that share an
 // edge, so a pixel is always inside exactly one of them.
@@ -103,14 +104,19 @@ fn in_shadow(list: u32, pos: vec2f, z: f32) -> bool {
     return shadow;
 }
 
-// The user clip rectangle, in tiles, removes this pixel.
+// The user clip rectangle, in tiles, removes this pixel, or the one for all
+// does. Like Flycast, this has the former replace the latter if it keeps what
+// is inside, and ignores it if it covers everything.
 fn clipped(pcw: u32, corners: u32, pos: vec2f) -> bool {
+    let outside = any(pos < g.clip.xy) || any(pos >= g.clip.zw);
     let mode = pcw >> 16u & 3u;
-    if mode < 2u { return false; }
+    if mode < 2u { return outside; }
     let tile = vec2u(pos) / 32u;
     let clip = vec4u(corners, corners >> 8u, corners >> 16u, corners >> 24u) & vec4u(255u);
+    if all(clip.xy == vec2u()) && all(vec2f(clip.zw + 1u) * 32.0 >= g.size) { return outside; }
     let inside = all(tile >= clip.xy) && all(tile <= clip.zw);
-    return inside != (mode == 2u);
+    if mode == 2u { return !inside; }
+    return inside || outside;
 }
 
 // Combine a base and offset color with what the texture has there, if any. The

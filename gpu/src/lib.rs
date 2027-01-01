@@ -175,7 +175,7 @@ pub struct Picture {
 }
 
 /// Bytes of a frame's `globals` and `tables`.
-const GLOBALS: usize = 96;
+const GLOBALS: usize = 112;
 const TABLES: usize = (128 + 1024) * 4;
 
 impl Frame<'_> {

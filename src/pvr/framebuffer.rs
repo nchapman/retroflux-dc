@@ -1,4 +1,4 @@
-use super::{Pvr, Words, narrow};
+use super::{Pvr, Words, gpu::clips, narrow, ta::Pass};
 
 mod state;
 use retroflux_dc_gpu::{Later, Pixels, View};
@@ -9,6 +9,16 @@ pub(crate) struct Scanout {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Pixels,
+}
+
+/// The smallest rectangle that has both.
+fn around(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 impl Pvr {
@@ -98,9 +108,43 @@ impl Pvr {
         ]
     }
 
+    /// The clips in a picture to show that reach beyond that of the framebuffer,
+    /// as one: left, top, right and bottom.
+    // transform_matrix.cpp getTileClip drops what it has in common with the
+    // base scissor, so the clip of a header replaces it.
+    fn own_clip(target: &Surface, all: [u32; 4], passes: &[Pass]) -> Option<[u32; 4]> {
+        passes
+            .iter()
+            .flat_map(|pass| pass.triangles.headers())
+            .filter(|m| {
+                m.list & 1 == 0 && m.pcw >> 16 & 3 == 2 && clips(m, [target.width, target.height])
+            })
+            .map(|m| {
+                let [left, top, right, bottom] = m.clip;
+                [left * 32, top * 32, (right + 1) * 32, (bottom + 1) * 32]
+            })
+            .filter(|own| own[0] < all[0] || own[1] < all[1] || own[2] > all[2] || own[3] > all[3])
+            .reduce(around)
+    }
+
+    /// What to cut everything to that has no clip of its own, if `queue_display`
+    /// cannot do that afterwards because something else reaches further.
+    pub(super) fn drawing_clip(
+        &self,
+        target: &Surface,
+        vram: &impl Words,
+        passes: &[Pass],
+    ) -> Option<[u32; 4]> {
+        if target.is_texture() {
+            return None;
+        }
+        let all = self.display_clip(target, vram);
+        Self::own_clip(target, all, passes).map(|_| all)
+    }
+
     // The default libretro renderer presents the full-color TA output, not
     // the packed, potentially interlaced framebuffer used for CPU readback.
-    pub(super) fn queue_display(&mut self, target: &Surface, vram: &impl Words) {
+    pub(super) fn queue_display(&mut self, target: &Surface, vram: &impl Words, passes: &[Pass]) {
         if target.is_texture() {
             return;
         }
@@ -109,7 +153,9 @@ impl Pvr {
             height: self.picture_height(target.height),
             pixels: target.pixels.clone(),
         };
-        self.display.queued = self.position(frame, self.display_clip(target, vram));
+        let all = self.display_clip(target, vram);
+        let clip = Self::own_clip(target, all, passes).map_or(all, |own| around(all, own));
+        self.display.queued = self.position(frame, clip);
         self.swap_display(self.read(0x50));
     }
 

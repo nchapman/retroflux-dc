@@ -322,7 +322,7 @@ impl Pvr {
             };
             let mut surface = Surface::new(&renderer);
             seat.draw(&renderer, &mut mirror, &passes, &mut surface);
-            renderer.queue_display(&surface, &mirror);
+            renderer.queue_display(&surface, &mirror, &passes);
             surface.resolve(&renderer, &mirror);
             let packing = span(Span::RenderPack);
             let (packed, packed_buf) = if copies_screens {

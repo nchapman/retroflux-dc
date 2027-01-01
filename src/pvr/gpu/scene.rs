@@ -72,6 +72,8 @@ pub(super) struct View {
     /// The painter can draw volumes, so that not every pixel must look for
     /// those that reach it.
     pub casts: bool,
+    /// Whatever has no clip of its own must be cut to the one for all.
+    pub cuts: bool,
 }
 
 /// What a pass is made of.
@@ -223,7 +225,7 @@ impl Scene {
             blend,
             depth: depth as u8,
             write,
-            rejects: m.list == 4 || side != Side::Both || clips(m, view.size),
+            rejects: m.list == 4 || side != Side::Both || view.cuts || clips(m, view.size),
             shadowed: bins != NO_BINS,
             two_volume: m.pcw & TWO_VOLUME != 0 && bins != NO_BINS,
             mark: (self.deferred && m.list != 2).then_some(m.pcw & SHADOW != 0),
@@ -468,7 +470,7 @@ fn in_clip(m: &Material, [x, y]: [usize; 2]) -> bool {
 }
 
 /// The user clip rectangle removes something.
-fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
+pub(in super::super) fn clips(m: &Material, [width, height]: [usize; 2]) -> bool {
     let [a, b, c, d] = m.clip.map(|n| n as usize);
     m.pcw >> 16 & 3 >= 2 && (a, b) != (0, 0)
         || m.pcw >> 16 & 3 >= 2 && ((c + 1) * 32 < width || (d + 1) * 32 < height)
