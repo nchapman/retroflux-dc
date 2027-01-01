@@ -1,0 +1,17 @@
+{
+  "routes": {"shared-dc": 40},
+  "known": [
+    {"route": "shared-dc/dynamite-cop", "why": "Timing decides how an enemy fights from frame 4798. The four timing errors do not change it, but the interpreter drifts in the same place with CPU cost 102 if that starts at frame 4300, 4500 or 4600. CPU cost 98 does not. The recompiler drifts with blocks of 16 or more instructions, and passes with blocks of 4. Which wait or interrupt tips it is not traced."},
+    {"route": "shared-dc/fatal-fury-mark-of-the-wolves", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 1503."},
+    {"route": "shared-dc/gauntlet-legends", "why": "Not explained. Small timing errors make the interpreter drift too. No picture is off, but it slips 12 frames."},
+    {"route": "shared-dc/kao-the-kangaroo", "why": "Not explained. Small timing errors make the interpreter drift too. Just over the limit, with 1.1% of pictures off. First off at frame 1140."},
+    {"route": "shared-dc/kof-dream-match-1999", "why": "The game shuffles the order of the other team by timing, and small timing errors give the interpreter other orders too. First off at frame 1208."},
+    {"route": "shared-dc/marvel-vs-capcom-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3437. It passes if it takes over at frame 2500 or later."},
+    {"route": "shared-dc/quake-3-arena", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 2000."},
+    {"route": "shared-dc/rush-2049", "why": "Not explained. Small timing errors make the interpreter drift too. Both errors in CPU cost get stuck in the same way. First off at frame 2415."},
+    {"route": "shared-dc/sf3-third-strike", "why": "Not explained. Small timing errors make the interpreter drift too. It plays as the interpreter does with CPU cost 99. First off at frame 1928."},
+    {"route": "shared-dc/tennis-2k2", "why": "Not explained. 0.8% of pictures are off and it slips 43 frames. None of the four timing errors does that, but the interpreter drifts too with the sound clock at 101% or the ARM7 at 105%. First off at frame 1140."},
+    {"route": "shared-dc/trickstyle", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 2525."},
+    {"route": "shared-dc/vigilante-8-second-offense", "why": "Not explained. Small timing errors make the interpreter drift too. CPU cost 101 gets stuck too. First off at frame 897."}
+  ]
+}

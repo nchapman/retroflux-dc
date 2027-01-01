@@ -1,0 +1,9 @@
+{
+  "tolerance": 0.001,
+  "windows": {"shared-dc": 474},
+  "known": [
+    {"case": "quake-3-arena", "first": 6601, "limit": 0.4, "why": "Timing. Worst at frame 7149. With CPU cost 99 from frame 7000 or 7100 the interpreter goes off at frame 7146, as the recompiler does, and slips 545 frames against 543. What tips it is not traced."},
+    {"case": "kof-dream-match-1999", "first": 2401, "limit": 0.01, "why": "Timing. Worst at frame 2926. The interpreter also drifts with CPU cost 99 or 101 and rendering 95 or 105, from frames 2400 and 2900. What tips it is not traced."},
+    {"case": "kof-dream-match-1999", "first": 3001, "limit": 0.003, "why": "Timing. Worst at frame 3568. The interpreter also drifts with CPU cost 99 or 101 and rendering 95 or 105, from frames 3000 and 3500. What tips it is not traced."}
+  ]
+}

@@ -718,6 +718,7 @@ dependencies = [
  "retroflux-test-host",
  "retroflux-trace",
  "retroflux-worker",
+ "serde",
  "serde_json",
  "tempfile",
 ]

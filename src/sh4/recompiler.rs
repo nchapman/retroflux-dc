@@ -6,6 +6,8 @@
 //! - A block runs to its end, so interrupts and devices can be late by one.
 //! - Devices catch up when a program looks at them, and otherwise when one of
 //!   them is due.
+//! - An interrupt from the sound hardware can be a sample late.
+//! - Code that only waits for a timer can pass many deadlines at once.
 //! - Issue pairing starts afresh with each block, and blocks end elsewhere.
 //! - A store queue that overwrites the rest of its own block shows once that
 //!   runs again.

@@ -11,6 +11,8 @@ pub(crate) const OPTION: CoreOption = CoreOption::new(
         "exact",
         "sh4-cost-95",
         "sh4-cost-105",
+        "sh4-cost-99",
+        "sh4-cost-101",
         "render-95",
         "render-105",
         "arm-95",
@@ -75,6 +77,8 @@ impl Dreamcast {
             }
             "sh4-cost-95" => self.sh4_cost = Clock::new(95),
             "sh4-cost-105" => self.sh4_cost = Clock::new(105),
+            "sh4-cost-99" => self.sh4_cost = Clock::new(99),
+            "sh4-cost-101" => self.sh4_cost = Clock::new(101),
             "render-95" => self.board.pvr.render_clock = Clock::new(95),
             "render-105" => self.board.pvr.render_clock = Clock::new(105),
             "arm-95" => self.board.sound.settle().arm_budget = 486,
@@ -186,8 +190,8 @@ mod tests {
             let mut expected = baseline;
             match value {
                 "exact" => (),
-                "sh4-cost-95" | "sh4-cost-105" => {
-                    let percent = if value == "sh4-cost-95" { 95 } else { 105 };
+                "sh4-cost-95" | "sh4-cost-99" | "sh4-cost-101" | "sh4-cost-105" => {
+                    let percent: u32 = value["sh4-cost-".len()..].parse().unwrap();
                     let scaled = (baseline[0] - initial) * 100 / percent;
                     // The checkpoint and two run boundaries can split a loop.
                     assert!(

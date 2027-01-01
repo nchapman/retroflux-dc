@@ -46,8 +46,9 @@ not a reason to stop or ask for the next task.
 - Never special-case games, weaken comparisons or change pins to pass.
   Acceptance requires every frozen case on every agreed channel through the
   final frame. Probes, subsets and reference self-matches aren't parity.
-  This holds for the interpreter, which is the reference. The recompiler may be
-  loose about time, never about results: it has [checks of its own](docs/recompiler.md#what-has-to-be-right).
+  This holds for the interpreter: it must match Flycast exactly. The recompiler
+  must match the interpreter, exactly in results and closely in time. See
+  [how close](docs/recompiler.md#how-accurate-is-accurate-enough).
   Report revision, lock digest, matched/differing/blocked counts and the first
   mismatch with replay command. Missing coverage is blocked.
 - Keep ROMs, saves, recordings, binaries, private paths, endpoints and

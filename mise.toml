@@ -61,6 +61,24 @@ description = "Build the release candidate and replay all acceptance suites with
 depends = ["build:export"]
 run = "sh tools/lab.sh --local retroflux.local.toml verify"
 
+[tasks."verify:fast"]
+description = "Fail if the recompiler strays further from the interpreter than agreed, from exact states"
+depends = ["build:export"]
+run = """
+cargo build --release --locked -p retroflux-dc-libretro --features timing-controls --target-dir target/lab
+case $(uname) in Darwin) ext=dylib ;; *) ext=so ;; esac
+lib=libretroflux_dc_libretro.$ext
+python3 -B tools/fast_timing.py --exact "target/lab/release/$lib" --candidate "target/release/$lib"
+"""
+
+[tasks."verify:drift"]
+description = "Fail if a game newly plays differently on the recompiler, with presses timed to the game (40 routes)"
+depends = ["lock"]
+run = """
+cargo build --release --locked --features timing-controls --example aligned --target-dir target/controls
+python3 -B tools/drift.py --player target/controls/release/examples/aligned
+"""
+
 [tasks.test]
 depends = ["lock"]
 # Work counters keep the block interpreter and the sound worker out, so test
@@ -143,4 +161,6 @@ run = [
     "RUSTDOCFLAGS='-D warnings -D missing-docs' cargo doc --locked --workspace --all-features --no-deps",
     { task = "build" },
     { task = "test" },
+    "cargo test --locked --features timing-controls --example aligned",
+    "python3 -B -m unittest discover -s tools -p 'test_*.py'",
 ]

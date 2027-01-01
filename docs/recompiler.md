@@ -60,6 +60,75 @@ most of what makes generated code fast.
 | Cycle totals | Worked out while translating, so nearly free. A game that is charged too little does more work in each field, and runs slower |
 | Order | Device accesses happen in program order, and code that is overwritten is never run |
 
+### How accurate is accurate enough
+
+There are two claims, checked separately, as in our PlayStation core:
+
+1. **The interpreter matches Flycast** on every frame of every acceptance case.
+   `mise run verify` checks that, and it is not met yet. It shows that we match
+   Flycast, not a real console.
+2. **The recompiler matches the interpreter closely enough.** What it computes is
+   exact. Its timing may differ, but should be no worse than an interpreter with
+   a tiny timing error:
+   - Routes that none of the four small timing errors upset pass
+     `mise run verify:drift`, or have an explained exception in
+     [drift.json](../suites/gameplay/drift.json).
+   - Over all routes, about as many pass as with a 1% error in CPU cost, and no
+     more get stuck. The task does not check this: compare the scores that
+     `tools/drift.py --output` writes.
+   - `mise run verify:fast`, which also compares sound, stays within its limits.
+   - Players see no crash, hang, broken picture or bad sound that the interpreter
+     does not have too.
+
+The recompiler is never excused by a difference between the interpreter and
+Flycast, nor held to Flycast directly.
+
+`verify:drift` replays each whole recording, compares each picture with the
+interpreter's to find where the game is, and gives each press when the game is
+where it was recorded. A route passes if at most 1% of its pictures are off, by
+the mean or in the worst of 48 areas, it is never more than 7 frames ahead or
+behind, and it gets to the end with no press repeated or given up. These limits
+come from the PlayStation core and were set before the first run here.
+
+| Group | Meaning |
+| --- | --- |
+| Clean | The recompiler passes |
+| Suspect | It drifts, and no timing error makes the interpreter drift. Look here first |
+| Fragile | A timing error makes the interpreter drift too, so this route cannot tell |
+| No evidence | No timing error changes a picture, or the route passes without its presses |
+
+To find where a drift begins, add `--takeover 700,1100` to `tools/drift.py`: the
+recompiler then starts from the interpreter's state after each of those frames.
+
+All eight replays of the 40 routes take about 50 minutes. Keep the scores with
+`--output`. After a change to the recompiler alone, `--interpreter-scores` takes
+the interpreter's from that file, and only the recompiler plays again, in about
+five minutes. Any other change needs the full run.
+
+Scores of 31 December 2026:
+
+| | Routes that pass | Stuck | Pictures exact |
+| --- | --- | --- | --- |
+| Recompiler | 28 | 3 | 80.8% |
+| Interpreter, CPU cost 99% | 28 | 3 | 78.9% |
+| Interpreter, CPU cost 101% | 27 | 4 | 80.2% |
+| Interpreter, rendering 95% | 35 | 1 | 93.9% |
+| Interpreter, rendering 105% | 36 | 1 | 93.4% |
+
+`verify:fast` takes about two hours for all 474 windows, or several minutes for
+one game with `--case`. 470 are within the limit. Three more, in Quake 3 and KOF,
+are listed in [fast-timing.json](../suites/gameplay/fast-timing.json). **It fails
+for now** on Tennis 2K2 from frame 601, which is not explained.
+
+**Fix** a difference if we can name its cause and a player would notice, it breaks
+a route that no timing error upsets, or the fix is small and makes the code
+simpler or more correct. Unless a player would notice, **leave** it if a tiny
+timing error upsets the interpreter as much, or if the fix needs a special case,
+a tuned constant or measurable speed. Nothing here allows special cases for a
+game.
+
+### The checks
+
 These checks take the place of matching digests. Each finds what the others miss.
 
 1. **Random programs** through both engines, with the toolkit's `Lockstep`:
