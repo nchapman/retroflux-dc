@@ -20,8 +20,10 @@ permissions:
 jobs:
   release:
     if: ${{ !github.event.deleted }}
-    uses: nchapman/retroflux-sdk/.github/workflows/package-release.yml@98eee69f27833200c69f220af166a36c08170bc6
+    uses: nchapman/retroflux-sdk/.github/workflows/package-release.yml@d8d51d9d1b6ef8e4c197e51a0093dd13b701de80
     with:
       tag: ${{ inputs.tag || github.ref_name }}
       publish: ${{ github.event_name == 'push' || inputs.publish }}
-      recipe: '98eee69f27833200c69f220af166a36c08170bc6'
+      # Run `mise run pgo:check` before tagging: a stale profile stops the release.
+      pgo: true
+      recipe: 'd8d51d9d1b6ef8e4c197e51a0093dd13b701de80'

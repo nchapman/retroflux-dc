@@ -68,6 +68,17 @@ window and at the first event that must stop it.
   unpublished packages, including this workspace and the pinned SDK. Review
   those manually and resolve distribution rights separately.
 
+## Releases
+
+Pushing a `vX.Y.Z` tag that matches the workspace version builds and publishes
+packages for Linux x86-64 and ARM64, macOS ARM64, Windows x86-64 and Android
+ARM64. `exclude_targets` in `retroflux.toml` leaves out 32-bit ARM. To rehearse
+an existing tag without publishing, start the Release workflow by hand.
+
+Run `mise run pgo:check` before tagging. Releases are built with
+[the play profile](profiling.md#the-play-profile-of-releases), and a stale one
+stops them.
+
 ## Comparing throughput
 
 From the root of a trusted Git checkout with a committed lockfile:

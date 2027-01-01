@@ -17,7 +17,7 @@ and known differences, the [port plan](PLAN.md) for scope and the
 [roadmap](ROADMAP.md) for what comes next.
 
 `src/system.rs` owns the machine, `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux-sdk/blob/98eee69f27833200c69f220af166a36c08170bc6/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux-sdk/blob/d8d51d9d1b6ef8e4c197e51a0093dd13b701de80/CORE_SDK.md),
 `libretro/` exports the same implementation, and `gpu/` holds all driver calls.
 The checks need no ROM or reference core, but drawing needs a Vulkan driver, or
 one for OpenGL ES 3.1 on Linux.
@@ -43,7 +43,10 @@ install or sibling checkout is needed. For a trusted development build, set
 The SDK and Lab are pinned together. Keep `Cargo.lock` under version control.
 See [quality checks](docs/quality.md) for coverage, dependency audits,
 advisory lints and ROM-free benchmark comparisons.
-`mise run build:export` builds the locked workspace in release mode. Try the
+`mise run build:export` builds the locked workspace in release mode. Releases
+also use [a play profile](docs/profiling.md#the-play-profile-of-releases), which
+makes most games 5–8% faster on a small ARM64 board. See
+[releases](docs/quality.md#releases) for the platforms they cover. Try the
 export with the Retroflux frontend on PATH (Linux: use `.so`):
 
 ```sh

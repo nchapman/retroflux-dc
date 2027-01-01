@@ -115,7 +115,59 @@ a machine does not replay the frontend's AV history or earlier disc I/O.
 Never compare these digests with power-on captures. Always recheck the
 complete replay before accepting an optimization.
 
-## Optional static profile-guided build
+## The play profile of releases
+
+Releases are built around `libretro/pgo.txt.gz`, a record of which code runs
+while the frozen suites play. It holds function names and counts, no game data.
+Ordinary builds ignore it. See the SDK's
+[guide](https://github.com/nchapman/retroflux-sdk/blob/d8d51d9d1b6ef8e4c197e51a0093dd13b701de80/docs/pgo.md).
+
+```sh
+rustup component add llvm-tools          # once
+mise run pgo:check                       # does it still match the source?
+mise run pgo:record                      # replace it; needs the local suites
+RETROFLUX_PGO=1 mise run build:export    # build as a release does
+```
+
+Run the check before tagging, and record again when it fails or after large
+changes to hot code: the compiler silently ignores the profile for a function
+whose branches changed. CI runs the check too, but only reports a stale
+profile. A release stops on one.
+
+Recording plays every route on the recompiler and on the interpreter, and
+compares nothing. All 80 replays took 53 minutes on an M4 Max, three at a
+time. If one fails, nothing is stored and all have to run again. To try the
+recorder, name a game: `mise run pgo:record -- --case gunbird-2 --jobs 2`.
+This **replaces** the profile with one of that game alone, so don't commit it.
+
+The profile was recorded on an ARM64 Mac. It doesn't cover the OpenGL ES
+renderer, because Macs draw with Vulkan, nor code that the recompiler
+generates. The SDK uses it for every target without a profile of its own.
+There is none for x86-64 yet, and the gain there has not been measured.
+
+On an Orange Pi with a Mali-G31 and OpenGL ES, pictures per second in
+Retroflux, means of two alternating 8-second runs from saved states:
+
+| Game | Ordinary | With the profile | Change |
+| --- | ---: | ---: | ---: |
+| Marvel vs. Capcom 2 | 52.3 | 56.3 | +7.6% |
+| Virtua Tennis | 41.7 | 44.3 | +6.2% |
+| Soulcalibur | 51.8 | 54.7 | +5.7% |
+| Crazy Taxi 2 | 44.7 | 47.0 | +5.2% |
+| Power Stone | 51.6 | 51.9 | +0.6% |
+
+On the Mac, both builds gave the same pictures, sound and AV changes over all
+40 routes in both CPU modes. That was not checked on other platforms.
+
+The recorder adds `-vp-static-alloc=false` to the SDK's flags. Without it LLVM
+runs out of room for the interpreter's call targets and prints a warning for
+each one it can't count: gigabytes of text, which made replays time out. See
+[retroflux-sdk#11](https://github.com/nchapman/retroflux-sdk/issues/11).
+
+## Train on chosen windows
+
+For experiments, this builds a private native release from windows you pick.
+It is separate from the profile above.
 
 Use Lab's hotspot reports to select representative training windows. Reserve
 **different** windows for timing. Install `llvm-tools-preview` for the pinned

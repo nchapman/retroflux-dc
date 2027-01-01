@@ -17,7 +17,17 @@ run = "cargo build --locked --workspace"
 [tasks."build:export"]
 description = "Build the native core and libretro candidate in target/release"
 depends = ["lock"]
-run = "cargo build --release --locked --workspace"
+run = "sh tools/pgo.sh export"
+
+[tasks."pgo:record"]
+description = "Replay trusted local suites in both CPU modes and replace the play profile (libretro/pgo.txt.gz)"
+depends = ["lock"]
+run = "sh tools/pgo.sh record"
+
+[tasks."pgo:check"]
+description = "Fail if the source has changed too much for its play profile"
+depends = ["lock"]
+run = "sh tools/pgo.sh check"
 
 [tasks."build:pgo"]
 description = "Train an isolated native release: NEW_DIRECTORY CHD WINDOW [CHD WINDOW ...]"

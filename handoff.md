@@ -35,7 +35,7 @@ Known differences from Flycast in the diagnostic recordings:
 - Sampled audio of Power Stone, Virtua Tennis and Dynamite Cop mostly matches once shifted by up to four samples. Soulcalibur and Marvel vs. Capcom 2 drift further apart, for reasons not known yet.
 - Soulcalibur's fight goes differently from about frame 2,100. Its randomness follows timing, so it also differs between our own interpreter and recompiler.
 
-**Build the export and the profiled program together**, as `tools/build-pgo.sh` does. Built separately, the crate hash changes, LLVM silently ignores the whole profile, and the export loses 12% while driving.
+Releases now use [a play profile of all 40 routes](docs/profiling.md#the-play-profile-of-releases) instead. The table's builds came from `tools/build-pgo.sh`, which remains for experiments. **Build its export and profiled program together**, as the script does. Built separately, the crate hash changes, LLVM silently ignores the whole profile, and the export loses 12% while driving.
 
 ### The GPU
 
@@ -59,6 +59,8 @@ The goal is 60 fps in play on a board that has only OpenGL ES. Pictures per seco
 | Virtua Tennis | 42.2 | 20.8 | 50 | 23 |
 | Power Stone | 34.6 | 38.2 | 36 | 34 |
 
+These are ordinary builds. The play profile of releases adds 5 to 8% in Marvel vs. Capcom 2, Virtua Tennis, Soulcalibur and Crazy Taxi 2, and almost nothing in Power Stone. See [the measurements](docs/profiling.md#the-play-profile-of-releases).
+
 Dynamite Cop is left out: its saved state was taken while the game was paused, so it needs a new one. These need the toolkit's EGL fences, from [retroflux#51](https://github.com/nchapman/retroflux/pull/51).
 
 Open, in order:
@@ -67,6 +69,7 @@ Open, in order:
 2. Retroflux is slower than RetroArch with this core. Sound is off in RetroArch, which may be part of it.
 3. Gunbird 2 is slightly behind Flycast in Retroflux, with sound underruns.
 4. What limits Virtua Tennis is not known.
+5. The play profile was recorded on a Mac, so it has no data for the OpenGL ES renderer. Recording on the board may gain more. Not tried.
 
 At `ea38d6d`, still pictures of ten games in play, drawn on the board with OpenGL ES, match those drawn with Vulkan on a Mac except for thin lines at edges.
 
@@ -94,7 +97,7 @@ Ruled out, measured: Power Stone's shadows, as that scene has none, and the scal
 
 ### Caches are not emulated
 
-As in Flycast, memory is coherent. See the Caches section of `docs/sh4-probe.md`. Video and audio of the full replay did not change; only saved RAM did. Older states still load: their dirty lines go to memory first.
+As in Flycast, memory is coherent. See the Caches section of `docs/sh4-probe.md`. Video and audio of the full replay did not change; only saved RAM did. A core refuses states of another version, so those saved by 0.1.0 don't load.
 
 ### What worked
 
@@ -152,4 +155,4 @@ mise run profile -- --window "$SONIC_CHD" .retroflux/windows/sonic-val.bin "$SON
 - Full replay expected Rust digest on an Apple M4 Max, with `DC_CPU=interpreter`: `667465d6cbd6f529cfa58e3651c6aae15db9f57ea02bd814c15a0bfc33ff7b46`. It includes GPU-drawn pictures, so another GPU or driver may differ. It replaced `acd430a8…4c6b` when cache emulation was removed, `47758a70…0d37` when table fog and other drawing errors were fixed, and `602a8d24…79d4` before the software renderer was removed. `examples/profile_replay.rs` hashes normalized video, audio, AV and configuration events plus final serialized state, RAM, battery and RTC. Preserve exact snapshot wire format. Average `trials[0]` for the route and `[4500:4920]` for driving; report medians across alternating runs without concurrent builds.
 - Checked on ten discs at `ea38d6d`: `mise run follow` finds no difference between generated code and the interpreter, and `export_parity` finds none between the SDK and the export in video, audio, RAM, reset, states and battery saves.
 - Before landing code: run `mise run check`, full workspace tests, `mise run build:export`, `mise run test:parity`, benchmarks and review. Use separate Cargo target directories for worktrees.
-- **Flycast acceptance is separate.** At this handoff `verify` returned `no project suites match this selection`. On macOS `mise run verify` now runs `shared-dc`. See `docs/gl-investigation.md` and `suites/gameplay/README.md`. Do not claim Flycast parity from Rust digest matches. Do not substitute scripted input or change the pinned reference to manufacture a pass.
+- **Flycast acceptance is separate.** On macOS `mise run verify` runs `shared-dc`. See `docs/gl-investigation.md` and `suites/gameplay/README.md`. Do not claim Flycast parity from Rust digest matches. Do not substitute scripted input or change the pinned reference to manufacture a pass.

@@ -39,6 +39,9 @@ jobs:
           mise exec -- cargo install --locked --version 0.9.1 cargo-llvm-cov
           mise run coverage
       - run: mise run build:export
+      # Recording needs private games, so a stale profile only blocks releases.
+      - run: mise run pgo:check
+        continue-on-error: true
       - name: Exercise the ROM-free export and validate its metadata
         run: |
           core=target/release/libretroflux_dc_libretro.so
