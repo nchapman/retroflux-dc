@@ -102,6 +102,9 @@ pub struct Painter {
     globals: Buffer,
     tables: Buffer,
     vertices: Buffer,
+    /// Which of those each corner is, see [`share`].
+    indices: Buffer,
+    shared: Vec<u32>,
     materials: Buffer,
     volumes: Buffer,
     bins: Buffer,
@@ -209,6 +212,8 @@ impl Painter {
             globals: Buffer::new(Usage::UNIFORM_BUFFER, Access::Write),
             tables: storage(Access::Write),
             vertices: Buffer::new(Usage::VERTEX_BUFFER, Access::Write),
+            indices: Buffer::new(Usage::INDEX_BUFFER, Access::Write),
+            shared: Vec::new(),
             materials: storage(Access::Write),
             volumes: storage(Access::Write),
             bins: storage(Access::Write),
@@ -241,6 +246,7 @@ impl Painter {
             (&mut self.globals, GLOBALS),
             (&mut self.tables, TABLES),
             (&mut self.vertices, 1 << 20),
+            (&mut self.indices, 1 << 17),
             (&mut self.materials, 1 << 16),
             (&mut self.volumes, 1 << 14),
             (&mut self.bins, 1 << 14),
@@ -391,10 +397,12 @@ impl Painter {
         let commands = self.drawing.begin(device)?;
         self.plan(device, frame)?;
         let stock = self.stock.as_ref().expect("made with the painter");
+        share(bytemuck::cast_slice(frame.vertices), &mut self.shared);
         self.globals.write(0, frame.globals);
         self.tables.write(0, frame.tables);
         for (buffer, bytes) in [
             (&mut self.vertices, frame.vertices),
+            (&mut self.indices, bytemuck::cast_slice(&self.shared)),
             (&mut self.materials, frame.materials),
             (&mut self.volumes, frame.volumes),
             (&mut self.bins, frame.bins),
@@ -443,7 +451,7 @@ impl Painter {
         }
         self.textures.begin(&mut Loader(device, stock), palette);
         self.pieces.clear();
-        let vertices: &[[u32; VERTEX / 4]] = bytemuck::cast_slice(frame.vertices);
+        let vertices: &[Vertex] = bytemuck::cast_slice(frame.vertices);
         let materials: &[Material] = bytemuck::cast_slice(frame.materials);
         for (step, what) in frame.steps.iter().enumerate() {
             let Step::Draw(state, range) = what else {
@@ -599,6 +607,7 @@ impl Painter {
             &mut self.globals,
             &mut self.tables,
             &mut self.vertices,
+            &mut self.indices,
             &mut self.materials,
             &mut self.volumes,
             &mut self.bins,
@@ -867,7 +876,7 @@ impl Painter {
                             &[],
                         );
                         let count = range.end - range.start;
-                        device.cmd_draw(commands, count, 1, range.start, 0);
+                        device.cmd_draw_indexed(commands, count, 1, range.start, 0, 0);
                     }
                 }
                 if state.feeds_itself() {
@@ -895,7 +904,7 @@ impl Painter {
         state: State,
         piece: &Piece,
     ) {
-        let vertices: &[[u32; VERTEX / 4]] = bytemuck::cast_slice(frame.vertices);
+        let vertices: &[Vertex] = bytemuck::cast_slice(frame.vertices);
         let corners = |start: u32| {
             [0, 1, 2].map(|i| {
                 let [x, y, ..] = vertices[start as usize + i];
@@ -933,7 +942,7 @@ impl Painter {
                         &sets,
                         &[],
                     );
-                    device.cmd_draw(commands, end - start, 1, start, 0);
+                    device.cmd_draw_indexed(commands, end - start, 1, start, 0, 0);
                     device.cmd_end_render_pass(commands);
                 }
             }
@@ -982,6 +991,7 @@ impl Painter {
                 &[],
             );
             device.cmd_bind_vertex_buffers(commands, 0, &[self.vertices.handle], &[0]);
+            device.cmd_bind_index_buffer(commands, self.indices.handle, 0, vk::IndexType::UINT32);
         }
     }
 
@@ -1059,6 +1069,21 @@ impl Painter {
 /// device.
 fn blends_itself(state: State) -> bool {
     !state.uses_secondary() && state.blend & !3 != REPLACE
+}
+
+type Vertex = [u32; VERTEX / 4];
+
+/// For each corner of each triangle, the vertex to draw it with: that of the
+/// triangle before, if it has the same. Flycast draws strips, which share them,
+/// and a GPU may interpolate a little differently between copies.
+fn share(vertices: &[Vertex], indices: &mut Vec<u32>) {
+    indices.clear();
+    indices.reserve(vertices.len());
+    for (i, vertex) in vertices.iter().enumerate() {
+        let triangle = i / 3 * 3;
+        let same = (triangle.saturating_sub(3)..triangle).find(|&j| vertices[j] == *vertex);
+        indices.push(same.map_or(i as u32, |j| indices[j]));
+    }
 }
 
 type Corners = [[f32; 2]; 3];
@@ -1408,6 +1433,21 @@ mod tests {
 
     fn corners(of: [usize; 3]) -> Corners {
         of.map(|i| SQUARE[i])
+    }
+
+    #[test]
+    fn a_strip_shares_the_vertices_that_its_triangles_have_in_common() {
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(|n| [n; VERTEX / 4]);
+        let mut other = b;
+        other[VERTEX / 4 - 1] = 9;
+        let mut indices = vec![7];
+        share(&[a, b, c, c, b, d, c, d, e], &mut indices);
+        assert_eq!(indices, [0, 1, 2, 2, 1, 5, 2, 5, 8]);
+        // One differs in its material, and the last comes too late.
+        share(&[a, b, c, a, other, d, b, d, e], &mut indices);
+        assert_eq!(indices, [0, 1, 2, 0, 4, 5, 6, 5, 8]);
+        share(&[], &mut indices);
+        assert!(indices.is_empty());
     }
 
     #[test]
