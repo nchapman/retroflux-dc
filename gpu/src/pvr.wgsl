@@ -89,6 +89,58 @@ fn bias(tsp: u32, tcw: u32) -> f32 {
     }
 }
 
+// A device may interpolate a little differently if there is more to interpolate,
+// so what has one set of parameters passes on no more than Flycast does.
+struct Varying {
+    // Later passes compare for equal depth, possibly in another pipeline.
+    @invariant @builtin(position) pos: vec4f,
+    @location(0) uv: vec3f,                     // and the reciprocal depth
+    @location(1) color: vec4f,
+    @location(2) offset: vec4f,
+    // The material, then both colors of the first vertex for flat shading.
+    @location(3) @interpolate(flat) whole: vec3u,
+}
+struct VaryingBoth {
+    @invariant @builtin(position) pos: vec4f,
+    @location(0) uv: vec3f,
+    @location(1) color: vec4f,
+    @location(2) offset: vec4f,
+    @location(3) @interpolate(flat) whole: vec3u,
+    @location(4) uv1: vec2f,
+    @location(5) color1: vec4f,
+    @location(6) offset1: vec4f,
+    @location(7) @interpolate(flat) whole1: vec2u,
+}
+
+fn passed_on(v: In) -> Varying {
+    let z = v.pos.z;
+    return Varying(
+        place(v.pos), vec3f(v.uv0 * z, z), v.color0 * z, v.offset0 * z,
+        vec3u(v.material, pack4x8unorm(v.color0), pack4x8unorm(v.offset0)));
+}
+
+@vertex
+fn vertex(v: In) -> Varying { return passed_on(v); }
+
+@vertex
+fn vertex_both(v: In) -> VaryingBoth {
+    let one = passed_on(v);
+    let z = v.pos.z;
+    return VaryingBoth(
+        one.pos, one.uv, one.color, one.offset, one.whole,
+        v.uv1 * z, v.color1 * z, v.offset1 * z,
+        vec2u(pack4x8unorm(v.color1), pack4x8unorm(v.offset1)));
+}
+
+// One set of parameters at a pixel. Gouraud colors are still multiplied by the
+// reciprocal depth, and flat ones never were.
+struct Side { uv: vec2f, color: vec4f, offset: vec4f }
+
+fn side(material: u32, uv: vec2f, color: vec4f, offset: vec4f, whole: vec2u) -> Side {
+    if gouraud(material) { return Side(uv, color, offset); }
+    return Side(uv, unpack4x8unorm(whole.x), unpack4x8unorm(whole.y));
+}
+
 struct Pixel {
     @location(0) color: vec4f,
     @builtin(frag_depth) depth: f32,
@@ -102,7 +154,21 @@ fn log_depth(z: f32) -> f32 {
 
 @fragment
 fn fragment(in: Varying) -> Pixel {
-    return Pixel(blended(pixel(in), vec2u(in.pos.xy)), log_depth(in.z));
+    let only = side(in.whole.x, in.uv.xy / in.uv.z, in.color, in.offset, in.whole.yz);
+    return finished(in.pos.xy, in.uv.z, in.whole.x, only, only);
+}
+
+@fragment
+fn fragment_both(in: VaryingBoth) -> Pixel {
+    let z = in.uv.z;
+    let outside = side(in.whole.x, in.uv.xy / z, in.color, in.offset, in.whole.yz);
+    let inside = side(in.whole.x, in.uv1 / z, in.color1, in.offset1, in.whole1);
+    return finished(in.pos.xy, z, in.whole.x, outside, inside);
+}
+
+fn finished(pos: vec2f, z: f32, material: u32, outside: Side, inside: Side) -> Pixel {
+    let color = pixel(pos, z, material, outside, inside);
+    return Pixel(blended(color, vec2u(pos)), log_depth(z));
 }
 
 // Apple's OpenGL driver blends for a 565 target in half floats. It rounds the
@@ -139,9 +205,8 @@ fn half(c: vec4f) -> vec4f {
     return bitcast<vec4f>((bits + 0xfffu + even) & vec4u(0xffffe000u));
 }
 
-fn pixel(in: Varying) -> vec4f {
-    let m = materials[in.material];
-    let uv = in.uv / in.z;
+fn pixel(pos: vec2f, z: f32, material: u32, outside: Side, inside: Side) -> vec4f {
+    let m = materials[material];
     // Take every sample before anything else can branch. All pixels that share
     // derivatives have the same material.
     let textured = (m.pcw & 8u) != 0u;
@@ -149,20 +214,20 @@ fn pixel(in: Varying) -> vec4f {
     var t1 = vec4f();
     if textured {
         if numbered(m.tsp0, m.tcw0) {
-            t = looked_up(m.tsp0, m.tcw0, uv.xy);
+            t = looked_up(m.tsp0, m.tcw0, outside.uv);
         } else {
-            t = textureSampleBias(texture0, sampler0, uv.xy, bias(m.tsp0, m.tcw0));
+            t = textureSampleBias(texture0, sampler0, outside.uv, bias(m.tsp0, m.tcw0));
         }
-        if TWO_VOLUME { t1 = textureSampleBias(texture1, sampler1, uv.zw, bias(m.tsp1, m.tcw1)); }
+        if TWO_VOLUME { t1 = textureSampleBias(texture1, sampler1, inside.uv, bias(m.tsp1, m.tcw1)); }
     }
 
     if REJECTS {
-        if clipped(m.pcw, m.clip, in.pos.xy) { discard; }
+        if clipped(m.pcw, m.clip, pos) { discard; }
     }
     let punch = (m.flags & 7u) == 4u;
     var shadow = false;
     if SHADOWED {
-        shadow = in_shadow(m.bins, in.pos.xy, in.z);
+        shadow = in_shadow(m.bins, pos, z);
         if REJECTS {
             let side = m.flags >> 3u & 3u;
             if side != 0u && shadow != (side == 2u) { discard; }
@@ -171,26 +236,26 @@ fn pixel(in: Varying) -> vec4f {
 
     var tsp = m.tsp0;
     var tcw = m.tcw0;
-    var c = in.color0;
-    var offset = in.offset0;
+    var c = outside.color;
+    var offset = outside.offset;
     let second = TWO_VOLUME && shadow;
     if second {
         tsp = m.tsp1;
         tcw = m.tcw1;
-        c = in.color1;
-        offset = in.offset1;
+        c = inside.color;
+        offset = inside.offset;
         t = t1;
     }
-    let scale = select(1.0, in.z, gouraud(in.material));
+    let scale = select(1.0, z, gouraud(material));
     offset /= scale;
 
     let base = c.a;
-    c = shade(m.pcw, tsp, tcw, punch, c, offset, t, in.z, scale);
+    c = shade(m.pcw, tsp, tcw, punch, c, offset, t, z, scale);
     if REJECTS && punch {
         if punched_out(m.pcw, tsp, tcw, base, t.a, scale, c.a) { discard; }
         c.a = 1.0;
     }
     if shadow && !second { c = vec4f(c.rgb * g.shadow_scale, c.a); }
-    if SECONDARY { return textureLoad(accumulation, vec2u(in.pos.xy), 0); }
+    if SECONDARY { return textureLoad(accumulation, vec2u(pos), 0); }
     return c;
 }

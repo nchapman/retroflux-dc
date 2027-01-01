@@ -9,6 +9,7 @@ use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
 };
 use retroflux_graphics::vulkan::ash::{Device, vk};
+use std::ffi::CStr;
 
 /// What a shader may declare: every Vulkan device has these, enabled or not.
 const CAPABILITIES: [spv::Capability; 2] = [spv::Capability::Shader, spv::Capability::ImageQuery];
@@ -52,19 +53,15 @@ pub(crate) fn module(device: &Device, code: &[u32]) -> Result<vk::ShaderModule> 
     Ok(unsafe { device.create_shader_module(&info, None)? })
 }
 
-/// Each source has one entry point for a stage, always under the same name.
 pub(crate) fn stage(
     module: vk::ShaderModule,
     stage: vk::ShaderStageFlags,
-) -> vk::PipelineShaderStageCreateInfo<'static> {
-    let name = match stage {
-        vk::ShaderStageFlags::VERTEX => c"vertex",
-        _ => c"fragment",
-    };
+    entry: &CStr,
+) -> vk::PipelineShaderStageCreateInfo<'_> {
     vk::PipelineShaderStageCreateInfo::default()
         .stage(stage)
         .module(module)
-        .name(name)
+        .name(entry)
 }
 
 #[cfg(test)]
@@ -92,6 +89,8 @@ mod tests {
             for (stage, entry) in [
                 (ShaderStage::Vertex, "vertex"),
                 (ShaderStage::Fragment, "fragment"),
+                (ShaderStage::Vertex, "vertex_both"),
+                (ShaderStage::Fragment, "fragment_both"),
             ] {
                 check(&compile(&DRAW, stage, entry, &constants).unwrap());
             }

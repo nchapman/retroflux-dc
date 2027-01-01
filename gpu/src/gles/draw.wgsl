@@ -65,6 +65,30 @@ fn bias(tsp: u32, tcw: u32) -> f32 {
     }
 }
 
+struct Varying {
+    // Later passes compare for equal depth, possibly in another pipeline.
+    @invariant @builtin(position) pos: vec4f,
+    @location(0) uv: vec4f,
+    @location(1) color0: vec4f,
+    @location(2) offset0: vec4f,
+    @location(3) color1: vec4f,
+    @location(4) offset1: vec4f,
+    @location(5) z: f32,
+    @location(6) @interpolate(flat) material: u32,
+}
+
+@vertex
+fn vertex(v: In) -> Varying {
+    let z = v.pos.z;
+    // Flat colors are the same at every vertex, and stay exact unscaled.
+    let k = select(1.0, z, gouraud(v.material));
+    return Varying(
+        place(v.pos),
+        vec4f(v.uv0, v.uv1) * z,
+        v.color0 * k, v.offset0 * k, v.color1 * k, v.offset1 * k,
+        z, v.material);
+}
+
 @fragment
 fn fragment(in: Varying) -> @location(0) vec4f {
     let w = 1.0 / in.z;

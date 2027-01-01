@@ -84,6 +84,7 @@ pub(crate) fn every_state() -> impl Iterator<Item = [(&'static str, u32); 4]> {
             shadowed: bit(2),
             two_volume: bit(3),
             mark: None,
+            culls: false,
         };
         constants(state)
     })

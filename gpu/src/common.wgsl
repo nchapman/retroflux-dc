@@ -41,30 +41,10 @@ struct In {
     @location(7) material: u32,
 }
 // Attributes are multiplied by reciprocal depth and vary linearly on screen.
-struct Varying {
-    // Later passes compare for equal depth, possibly in another pipeline.
-    @invariant @builtin(position) pos: vec4f,
-    @location(0) uv: vec4f,
-    @location(1) color0: vec4f,
-    @location(2) offset0: vec4f,
-    @location(3) color1: vec4f,
-    @location(4) offset1: vec4f,
-    @location(5) z: f32,
-    @location(6) @interpolate(flat) material: u32,
-}
-
-@vertex
-fn vertex(v: In) -> Varying {
-    let z = v.pos.z;
-    // Flat colors are the same at every vertex, and stay exact unscaled.
-    let k = select(1.0, z, gouraud(v.material));
-    let ndc = v.pos.xy * 2.0 / g.size - 1.0;
+fn place(pos: vec3f) -> vec4f {
+    let ndc = pos.xy * 2.0 / g.size - 1.0;
     // Beyond 1 it would be clipped, but nothing is too near to be seen.
-    return Varying(
-        vec4f(ndc.x, -ndc.y, min(z * DEPTH_SCALE, 1.0), 1.0),
-        vec4f(v.uv0, v.uv1) * z,
-        v.color0 * k, v.offset0 * k, v.color1 * k, v.offset1 * k,
-        z, v.material);
+    return vec4f(ndc.x, -ndc.y, min(pos.z * DEPTH_SCALE, 1.0), 1.0);
 }
 
 // `z` is already 1/W, which shrinks with distance along with the table index.

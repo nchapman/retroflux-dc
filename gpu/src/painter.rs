@@ -128,6 +128,14 @@ impl Painter {
         self.api() == Api::Gles
     }
 
+    /// Whether it takes [`Frame::indices`](crate::Frame::indices), and has the
+    /// device cull. If not, each vertex is its triangle's own, with the colors
+    /// of the last one for flat shading.
+    #[must_use]
+    pub fn shares(&self) -> bool {
+        self.api() == Api::Vulkan
+    }
+
     /// Whether it can do what [`Frame::dithers`](crate::Frame::dithers) asks for.
     #[must_use]
     pub fn dithers(&self) -> bool {

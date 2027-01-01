@@ -187,9 +187,14 @@ checkpoint. Texture targets and explicit cycle stepping stay synchronous.
 `gpu/scene.rs` turns the triangle lists into one vertex buffer and as few draws
 as possible. Each triangle carries a flat index to its material, so a draw ends
 only where blending, depth or another fixed-function state changes: typically
-about three draws per frame. It culls by direction, with corners snapped to
-1/256 of a pixel as the device has them, but like Flycast not by size. It
-applies minimum-Z sorting, keeps opaque and punch-through before translucent
+about three draws per frame. Triangles are culled by direction, but like Flycast
+not by size: by the device on Vulkan, and for OpenGL ES here, with corners
+snapped to 1/256 of a pixel as the device has them. For Vulkan, each corner of a
+strip is one vertex that all of its triangles index, wherever sorting puts them.
+Flycast shares them too, and on a Mac the derivatives that pick a texture's
+samples depend on which vertices neighbors share, and on how much there is to
+interpolate. So polygons with one set of parameters pass on no more than
+Flycast's do. The scene applies minimum-Z sorting, keeps opaque and punch-through before translucent
 geometry, and draws a two-volume polygon once per side when the sides blend
 differently.
 

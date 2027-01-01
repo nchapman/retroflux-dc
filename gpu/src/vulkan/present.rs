@@ -116,13 +116,14 @@ impl Screen {
             device,
             (self.layout, self.pass),
             &[
-                shaders::stage(modules[0], Stage::VERTEX),
-                shaders::stage(modules[1], Stage::FRAGMENT),
+                shaders::stage(modules[0], Stage::VERTEX, c"vertex"),
+                shaders::stage(modules[1], Stage::FRAGMENT, c"fragment"),
             ],
             &Default::default(),
             &Default::default(),
             vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(vk::ColorComponentFlags::RGBA),
+            false,
         )?;
         Ok(())
     }

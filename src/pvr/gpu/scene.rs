@@ -13,6 +13,8 @@ const MAX_BINS: usize = 1 << 20;
 
 /// No shadow volumes reach this material.
 const NO_BINS: u32 = u32::MAX;
+/// No vertex stands for a corner yet.
+const NOT_MADE: u32 = u32::MAX;
 /// Bin entries that end a group of volume triangles.
 const INCLUDE: u32 = u32::MAX - 1;
 const EXCLUDE: u32 = u32::MAX;
@@ -41,6 +43,12 @@ type Point = [u32; 12];
 #[derive(Default)]
 pub(super) struct Scene {
     pub vertices: Vec<Point>,
+    /// Which of those each corner is, if the painter shares them.
+    pub indices: Vec<u32>,
+    /// Which corner of a strip each corner of the pass's triangles is.
+    corners: Vec<[u32; 3]>,
+    /// The vertex that was last made for each of those.
+    made: Vec<u32>,
     pub materials: Vec<Shading>,
     /// Where the triangles of each are.
     pub runs: Vec<Run>,
@@ -72,6 +80,8 @@ pub(super) struct View {
     /// The painter can draw volumes, so that not every pixel must look for
     /// those that reach it.
     pub casts: bool,
+    /// The painter takes indices and culls.
+    pub shares: bool,
     /// Whatever has no clip of its own must be cut to the one for all.
     pub cuts: bool,
 }
@@ -87,6 +97,7 @@ struct Kinds {
 impl Scene {
     pub fn build(&mut self, view: View, background: &[Triangle], passes: &[Pass]) {
         self.vertices.clear();
+        self.indices.clear();
         self.materials.clear();
         self.runs.clear();
         self.volumes.clear();
@@ -117,6 +128,11 @@ impl Scene {
     fn pass(&mut self, view: View, background: &[Triangle], pass: &Pass) {
         self.open = None;
         let kinds = self.kinds(view, background, pass);
+        if view.shares {
+            let count = strip_corners(&pass.triangles, &mut self.corners);
+            self.made.clear();
+            self.made.resize(count as usize, NOT_MADE);
+        }
         let lists = [0, 1, 2, 3, 4].map(|list| pass.triangles.list(list));
         self.deferred = kinds.deferred;
         // Who looks for a volume from its own pixels.
@@ -132,11 +148,11 @@ impl Scene {
             }
         });
         for t in background {
-            self.triangle(view, pass, bins, t);
+            self.triangle(view, pass, bins, t, None);
         }
         for list in [0, 4] {
             for &i in lists[list] {
-                self.triangle(view, pass, bins, &pass.triangles[i as usize]);
+                self.triangle(view, pass, bins, &pass.triangles[i as usize], Some(i));
             }
         }
         if self.deferred {
@@ -151,12 +167,12 @@ impl Scene {
             }));
             order.sort_by(|a, b| a.0.total_cmp(&b.0));
             for &(_, i) in &order {
-                self.triangle(view, pass, bins, &pass.triangles[i as usize]);
+                self.triangle(view, pass, bins, &pass.triangles[i as usize], Some(i));
             }
             self.order = order;
         } else {
             for &i in lists[2] {
-                self.triangle(view, pass, bins, &pass.triangles[i as usize]);
+                self.triangle(view, pass, bins, &pass.triangles[i as usize], Some(i));
             }
         }
     }
@@ -180,8 +196,14 @@ impl Scene {
         }
     }
 
-    fn triangle(&mut self, view: View, pass: &Pass, bins: [u32; 2], t: &Triangle) {
-        if !drawn(&t.m, &t.v) {
+    /// Draw this, the `n`th of the pass unless it is the background.
+    fn triangle(&mut self, view: View, pass: &Pass, bins: [u32; 2], t: &Triangle, n: Option<u32>) {
+        let visible = if view.shares {
+            t.v.iter().all(|v| (v.x + v.y + v.z).is_finite())
+        } else {
+            drawn(&t.m, &t.v)
+        };
+        if !visible {
             return;
         }
         // Most of them continue a strip.
@@ -190,7 +212,7 @@ impl Scene {
             && let Some(Step::Draw(_, range)) = self.steps.last_mut()
         {
             range.end += 3;
-            self.add(t);
+            self.add(view, t, n);
             return;
         }
         self.open = None;
@@ -203,14 +225,22 @@ impl Scene {
         let two_volume = m.pcw & TWO_VOLUME != 0 && bins != NO_BINS;
         if two_volume && m.tsp[0] >> 24 != m.tsp[1] >> 24 {
             // Blending is fixed for a draw, so each side needs its own.
-            self.draw(view, pass, bins, Side::Lit, t);
-            self.draw(view, pass, bins, Side::Shadowed, t);
+            self.draw(view, pass, bins, Side::Lit, t, n);
+            self.draw(view, pass, bins, Side::Shadowed, t, n);
         } else {
-            self.draw(view, pass, bins, Side::Both, t);
+            self.draw(view, pass, bins, Side::Both, t, n);
         }
     }
 
-    fn draw(&mut self, view: View, pass: &Pass, bins: u32, side: Side, t: &Triangle) {
+    fn draw(
+        &mut self,
+        view: View,
+        pass: &Pass,
+        bins: u32,
+        side: Side,
+        t: &Triangle,
+        n: Option<u32>,
+    ) {
         let m = &t.m;
         let (depth, write) = depth_state(m, pass.autosort);
         if depth == 0 {
@@ -229,6 +259,7 @@ impl Scene {
             shadowed: bins != NO_BINS,
             two_volume: m.pcw & TWO_VOLUME != 0 && bins != NO_BINS,
             mark: (self.deferred && m.list != 2).then_some(m.pcw & SHADOW != 0),
+            culls: view.shares && m.isp >> 28 & 1 != 0,
         };
         let [a, b, c, d] = m.clip;
         let shading = [
@@ -257,7 +288,7 @@ impl Scene {
         }
         let start = self.vertices.len() as u32;
         let end = start + 3;
-        self.add(t);
+        self.add(view, t, n);
         if side == Side::Both && !state.feeds_itself() {
             self.open = Some(*m);
         }
@@ -284,7 +315,7 @@ impl Scene {
 
     /// Add the vertices of a triangle that has the last material.
     #[inline]
-    fn add(&mut self, t: &Triangle) {
+    fn add(&mut self, view: View, t: &Triangle, n: Option<u32>) {
         if let Some(Run { bounds, .. }) = self.runs.last_mut() {
             let [left, top, right, bottom] = bounds;
             for v in &t.v {
@@ -293,10 +324,42 @@ impl Scene {
             }
         }
         let material = self.materials.len() as u32 - 1;
+        if view.shares {
+            self.add_shared(t, n, material);
+            return;
+        }
         // Flat shading takes the last vertex, whatever the winding.
         let shade = |i| &t.v[if t.m.pcw & 2 == 0 { 2 } else { i }];
         self.vertices
             .extend_from_slice(&[0, 1, 2].map(|i| point(&t.v[i], shade(i), material)));
+    }
+
+    /// Flycast draws indexed strips, and a device may filter a texture a little
+    /// differently depending on which vertices neighbors have in common. So a
+    /// corner of a strip stays one vertex, even if sorting moved its triangles.
+    fn add_shared(&mut self, t: &Triangle, n: Option<u32>, material: u32) {
+        let start = self.vertices.len() as u32;
+        let run = self.runs.last().map_or(0, |run| run.start);
+        // Flat shading takes the last vertex, which the device wants first. It
+        // drops what goes counterclockwise, so turn what the guest wants so.
+        let order = if t.m.isp >> 27 & 3 == 3 {
+            [2, 1, 0]
+        } else {
+            [2, 0, 1]
+        };
+        for (own, i) in (start..).zip(order) {
+            self.vertices.push(point(&t.v[i], &t.v[i], material));
+            let made = n.map(|n| &mut self.made[self.corners[n as usize][i] as usize]);
+            self.indices.push(match made {
+                // One of an earlier run has another material.
+                Some(made) if *made != NOT_MADE && *made >= run => *made,
+                Some(made) => {
+                    *made = own;
+                    own
+                }
+                None => own,
+            });
+        }
     }
 
     /// The factors and buffers to blend with, as in the TSP word.
@@ -445,6 +508,28 @@ impl Scene {
         self.bins.extend(tiles.into_iter().flatten());
         base as u32
     }
+}
+
+/// Number the corners of strips, so that each triangle has two in common with the
+/// one that it continues. Returns how many there are.
+fn strip_corners(triangles: &[Triangle], corners: &mut Vec<[u32; 3]>) -> u32 {
+    corners.clear();
+    let (mut count, mut odd, mut last) = (0, false, [0; 3]);
+    corners.extend(triangles.iter().map(|t| {
+        if t.continues_strip {
+            // Every other one is turned to face the same way, see the parser.
+            let [a, b, c] = last;
+            last = if odd { [a, c, count] } else { [c, b, count] };
+            odd = !odd;
+            count += 1;
+        } else {
+            last = [count, count + 1, count + 2];
+            odd = false;
+            count += 3;
+        }
+        last
+    }));
+    count
 }
 
 fn depth_state(m: &Material, autosort: bool) -> (u32, bool) {
@@ -601,6 +686,105 @@ mod tests {
         let all = |corners| [0, 1, 2, 3].map(|mode| face(mode, corners));
         assert_eq!(all(turns_negative), [[0, 1], [1, 1], [2, 0], [3, 1]]);
         assert_eq!(all(turns_positive), [[0, 1], [1, 1], [2, 1], [3, 0]]);
+    }
+
+    const SHARES: View = View {
+        size: [64, 64],
+        stride: 0,
+        casts: false,
+        shares: true,
+        cuts: false,
+    };
+
+    /// A strip as the parser leaves it, whose corners are as deep as given.
+    fn strip(m: Material, depths: &[f32]) -> Vec<Triangle> {
+        let corner = |i: usize| Vertex {
+            x: (i / 2 * 8) as f32,
+            y: (i % 2 * 8) as f32,
+            z: depths[i],
+            ..Vertex::default()
+        };
+        (0..depths.len() - 2)
+            .map(|i| Triangle {
+                m,
+                continues_strip: i > 0,
+                v: if i % 2 == 1 {
+                    [i + 1, i, i + 2].map(corner)
+                } else {
+                    [i, i + 1, i + 2].map(corner)
+                },
+            })
+            .collect()
+    }
+
+    /// Where the corners of each triangle are, and how many vertices they use.
+    fn built(triangles: Vec<Triangle>, autosort: bool) -> (Vec<[u32; 3]>, usize) {
+        let mut pass = Pass::default();
+        pass.triangles = triangles.into();
+        pass.autosort = autosort;
+        let mut scene = Scene::default();
+        scene.build(SHARES, &[], &[pass]);
+        let mut used = scene.indices.clone();
+        used.sort_unstable();
+        used.dedup();
+        (scene.indices.as_chunks().0.to_vec(), used.len())
+    }
+
+    #[test]
+    fn a_strip_has_one_vertex_for_each_corner() {
+        let m = Material {
+            isp: 7 << 29,
+            ..Material::default()
+        };
+        let (indices, used) = built(strip(m, &[1.; 6]), false);
+        assert_eq!(indices, [[0, 1, 2], [3, 0, 2], [6, 0, 3], [9, 6, 3]]);
+        assert_eq!(used, 6);
+        // Neither another strip nor another material shares them.
+        let mut both = strip(m, &[1.; 4]);
+        both.extend(strip(m, &[1.; 4]));
+        both[1].m.tsp = [1; 2];
+        assert_eq!(built(both, false).1, 6 + 4);
+    }
+
+    #[test]
+    fn sorting_does_not_part_the_triangles_of_a_strip() {
+        let m = Material {
+            list: 2,
+            ..Material::default()
+        };
+        // The last of them is the farthest.
+        assert_eq!(built(strip(m, &[5., 4., 3., 2., 1.]), true).1, 5);
+    }
+
+    #[test]
+    fn what_the_guest_culls_goes_counterclockwise() {
+        for mode in 0..4 {
+            let m = Material {
+                isp: 7 << 29 | mode << 27,
+                ..Material::default()
+            };
+            let mut pass = Pass::default();
+            pass.triangles = strip(m, &[1.; 4]).into();
+            let mut scene = Scene::default();
+            scene.build(SHARES, &[], &[pass]);
+            let Step::Draw(state, _) = &scene.steps[0] else {
+                panic!("{:?}", scene.steps)
+            };
+            assert_eq!(state.culls, mode >= 2);
+            for (t, of) in strip(m, &[1.; 4])
+                .iter()
+                .zip(scene.indices.as_chunks::<3>().0)
+            {
+                let [a, b, c] = of.map(|i| {
+                    let [x, y, ..] = scene.vertices[i as usize];
+                    [x, y].map(f32::from_bits)
+                });
+                let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if mode >= 2 {
+                    assert_eq!(area > 0., drawn(&t.m, &t.v), "{mode}");
+                }
+            }
+        }
     }
 
     #[test]

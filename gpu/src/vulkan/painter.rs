@@ -92,7 +92,8 @@ pub struct Painter {
     /// By whether the target is deep, then whether to clear the color, then the
     /// depth.
     passes: [[[vk::RenderPass; 2]; 2]; 2],
-    vertex: vk::ShaderModule,
+    /// For one set of parameters, and for both.
+    vertex: [vk::ShaderModule; 2],
     fragments: HashMap<[u32; 5], vk::ShaderModule>,
     /// By fixed state, and whether the target is deep.
     pipelines: HashMap<(State, bool), vk::Pipeline>,
@@ -102,9 +103,7 @@ pub struct Painter {
     globals: Buffer,
     tables: Buffer,
     vertices: Buffer,
-    /// Which of those each corner is, see [`share`].
     indices: Buffer,
-    shared: Vec<u32>,
     materials: Buffer,
     volumes: Buffer,
     bins: Buffer,
@@ -213,7 +212,6 @@ impl Painter {
             tables: storage(Access::Write),
             vertices: Buffer::new(Usage::VERTEX_BUFFER, Access::Write),
             indices: Buffer::new(Usage::INDEX_BUFFER, Access::Write),
-            shared: Vec::new(),
             materials: storage(Access::Write),
             volumes: storage(Access::Write),
             bins: storage(Access::Write),
@@ -275,8 +273,10 @@ impl Painter {
                 }
             }
         }
-        let vertex = shaders::compile(&DRAW, ShaderStage::Vertex, "vertex", &[])?;
-        self.vertex = shaders::module(device, &vertex)?;
+        for (module, entry) in self.vertex.iter_mut().zip(["vertex", "vertex_both"]) {
+            let code = shaders::compile(&DRAW, ShaderStage::Vertex, entry, &[])?;
+            *module = shaders::module(device, &code)?;
+        }
         let pool = vk::CommandPoolCreateInfo::default()
             .queue_family_index(context.family())
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -393,16 +393,16 @@ impl Painter {
     fn start(&mut self, context: &VkContext, frame: &Frame<'_>) -> Result<()> {
         frame.check();
         assert!(!frame.dithers || self.deepens, "ask `dithers` first");
+        assert_eq!(frame.indices.len() * VERTEX, frame.vertices.len());
         let device = self.device(context);
         let commands = self.drawing.begin(device)?;
         self.plan(device, frame)?;
         let stock = self.stock.as_ref().expect("made with the painter");
-        share(bytemuck::cast_slice(frame.vertices), &mut self.shared);
         self.globals.write(0, frame.globals);
         self.tables.write(0, frame.tables);
         for (buffer, bytes) in [
             (&mut self.vertices, frame.vertices),
-            (&mut self.indices, bytemuck::cast_slice(&self.shared)),
+            (&mut self.indices, bytemuck::cast_slice(frame.indices)),
             (&mut self.materials, frame.materials),
             (&mut self.volumes, frame.volumes),
             (&mut self.bins, frame.bins),
@@ -635,7 +635,7 @@ impl Painter {
             for &pipeline in self.pipelines.values() {
                 device.destroy_pipeline(pipeline, None);
             }
-            for &module in self.fragments.values().chain([&self.vertex]) {
+            for &module in self.fragments.values().chain(&self.vertex) {
                 device.destroy_shader_module(module, None);
             }
             for pass in self.passes.into_iter().flatten().flatten() {
@@ -741,16 +741,25 @@ impl Painter {
             factors => u32::from(factors),
         };
         let fixed = [a, b, c, d, ("BLEND", how)];
+        let (vertex, entry, fragment_entry) = if state.two_volume {
+            (c"vertex_both", "fragment_both", c"fragment_both")
+        } else {
+            (c"vertex", "fragment", c"fragment")
+        };
         let fragment = match self.fragments.entry(fixed.map(|(_, on)| on)) {
             Entry::Occupied(module) => *module.get(),
             Entry::Vacant(place) => {
-                let code = shaders::compile(&DRAW, ShaderStage::Fragment, "fragment", &fixed)?;
+                let code = shaders::compile(&DRAW, ShaderStage::Fragment, entry, &fixed)?;
                 *place.insert(shaders::module(device, &code)?)
             }
         };
         let stages = [
-            shaders::stage(self.vertex, vk::ShaderStageFlags::VERTEX),
-            shaders::stage(fragment, vk::ShaderStageFlags::FRAGMENT),
+            shaders::stage(
+                self.vertex[usize::from(state.two_volume)],
+                vk::ShaderStageFlags::VERTEX,
+                vertex,
+            ),
+            shaders::stage(fragment, vk::ShaderStageFlags::FRAGMENT, fragment_entry),
         ];
         let bindings = [vk::VertexInputBindingDescription::default().stride(VERTEX as u32)];
         let (float2, bytes) = (vk::Format::R32G32_SFLOAT, vk::Format::R8G8B8A8_UNORM);
@@ -794,6 +803,7 @@ impl Painter {
                 } else {
                     REPLACE
                 }),
+                state.culls,
             )?,
         );
         Ok(())
@@ -1072,19 +1082,6 @@ fn blends_itself(state: State) -> bool {
 }
 
 type Vertex = [u32; VERTEX / 4];
-
-/// For each corner of each triangle, the vertex to draw it with: that of the
-/// triangle before, if it has the same. Flycast draws strips, which share them,
-/// and a GPU may interpolate a little differently between copies.
-fn share(vertices: &[Vertex], indices: &mut Vec<u32>) {
-    indices.clear();
-    indices.reserve(vertices.len());
-    for (i, vertex) in vertices.iter().enumerate() {
-        let triangle = i / 3 * 3;
-        let same = (triangle.saturating_sub(3)..triangle).find(|&j| vertices[j] == *vertex);
-        indices.push(same.map_or(i as u32, |j| indices[j]));
-    }
-}
 
 type Corners = [[f32; 2]; 3];
 
@@ -1370,13 +1367,21 @@ pub(crate) fn create_pipeline(
     input: &vk::PipelineVertexInputStateCreateInfo<'_>,
     depth: &vk::PipelineDepthStencilStateCreateInfo<'_>,
     blend: vk::PipelineColorBlendAttachmentState,
+    culls: bool,
 ) -> Result<vk::Pipeline> {
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
-    let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .line_width(1.)
+        .front_face(vk::FrontFace::CLOCKWISE)
+        .cull_mode(if culls {
+            vk::CullModeFlags::BACK
+        } else {
+            vk::CullModeFlags::NONE
+        });
     let samples = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let blends = [blend];
@@ -1433,21 +1438,6 @@ mod tests {
 
     fn corners(of: [usize; 3]) -> Corners {
         of.map(|i| SQUARE[i])
-    }
-
-    #[test]
-    fn a_strip_shares_the_vertices_that_its_triangles_have_in_common() {
-        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(|n| [n; VERTEX / 4]);
-        let mut other = b;
-        other[VERTEX / 4 - 1] = 9;
-        let mut indices = vec![7];
-        share(&[a, b, c, c, b, d, c, d, e], &mut indices);
-        assert_eq!(indices, [0, 1, 2, 2, 1, 5, 2, 5, 8]);
-        // One differs in its material, and the last comes too late.
-        share(&[a, b, c, a, other, d, b, d, e], &mut indices);
-        assert_eq!(indices, [0, 1, 2, 0, 4, 5, 6, 5, 8]);
-        share(&[], &mut indices);
-        assert!(indices.is_empty());
     }
 
     #[test]

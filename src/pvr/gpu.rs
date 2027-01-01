@@ -66,6 +66,7 @@ impl Drawer {
             cuts: clip.is_some(),
             stride: stride(p),
             casts: painter.casts(),
+            shares: painter.shares(),
         };
         scene.packed_textures.clear();
         if !p.copies_screens {
@@ -89,6 +90,7 @@ impl Drawer {
             globals: bytemuck::cast_slice(&globals),
             tables: bytemuck::cast_slice(&tables),
             vertices: bytemuck::cast_slice(&scene.vertices),
+            indices: &scene.indices,
             materials: bytemuck::cast_slice(&scene.materials),
             runs: &scene.runs,
             volumes: bytemuck::cast_slice(&scene.volumes),

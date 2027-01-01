@@ -1347,6 +1347,7 @@ mod tests {
                 shadowed: false,
                 two_volume: false,
                 mark: Some(true),
+                culls: false,
             };
             steps.push(Step::Draw(state, start..start + 3));
         }
@@ -1376,6 +1377,7 @@ mod tests {
             globals: bytemuck::cast_slice(&globals),
             tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),
             vertices: &vertices,
+            indices: &[],
             materials: &materials,
             runs: &runs,
             volumes: &[],
@@ -1445,6 +1447,7 @@ mod tests {
             globals: bytemuck::cast_slice(&[0u32; GLOBALS / 4]),
             tables: bytemuck::cast_slice(&[0u32; TABLES / 4]),
             vertices: nothing,
+            indices: &[],
             materials: nothing,
             runs: &[],
             volumes: nothing,

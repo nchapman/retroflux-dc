@@ -83,6 +83,9 @@ pub struct State {
     pub two_volume: bool,
     /// Whether the volumes drawn after it can shadow it, if any are.
     pub mark: Option<bool>,
+    /// The device drops triangles whose corners go counterclockwise. Only for
+    /// a painter that [`shares`](Painter::shares).
+    pub culls: bool,
 }
 
 impl State {
@@ -158,6 +161,10 @@ pub struct Frame<'a> {
     pub tables: &'a [u8],
     /// [`VERTEX`] bytes each.
     pub vertices: &'a [u8],
+    /// For each of those, the one to draw in its place, which may be another
+    /// triangle's. Flat shading takes the first corner. Empty unless the painter
+    /// [`shares`](Painter::shares).
+    pub indices: &'a [u32],
     /// `Material` each.
     pub materials: &'a [u8],
     /// Where the triangles of each material are.
@@ -195,6 +202,8 @@ impl Frame<'_> {
         assert!(!self.size.contains(&0));
         assert_eq!(self.globals.len(), GLOBALS);
         assert_eq!(self.tables.len(), TABLES);
+        let count = self.vertices.len() / VERTEX;
+        assert!(self.indices.iter().all(|&i| (i as usize) < count));
         for step in self.steps {
             if let Step::Draw(_, range) | Step::Cast(_, range) | Step::Darken(range) = step {
                 let end = range.end as usize * VERTEX;
