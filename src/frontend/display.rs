@@ -78,10 +78,10 @@ impl<S> Display<S> {
 }
 
 impl Renderer<VkContext, Picture> for Display<VkScreen> {
-    const REQUIREMENTS: VkRequirements = VkRequirements::GRAPHICS_COMPUTE;
+    const REQUIREMENTS: VkRequirements = VkRequirements::GRAPHICS_COMPUTE.with_sampler_anisotropy();
 
     fn create(context: &VkContext) -> Result<Self, GraphicsError> {
-        Self::new(Context::Vulkan(context, Features::default()), || {
+        Self::new(Context::Vulkan(context, Features::of(context)), || {
             VkScreen::new(context)
         })
     }
@@ -92,7 +92,7 @@ impl Renderer<VkContext, Picture> for Display<VkScreen> {
 
     fn destroy(mut self, context: &VkContext) {
         self.maker
-            .release(Context::Vulkan(context, Features::default()));
+            .release(Context::Vulkan(context, Features::of(context)));
         self.screen.destroy(context);
     }
 }
@@ -196,7 +196,7 @@ impl Lender {
                 if let Some((display, context)) = access.get::<VkContext, Display<VkScreen>>() {
                     (
                         &mut display.maker,
-                        Context::Vulkan(context, Features::default()),
+                        Context::Vulkan(context, Features::of(context)),
                     )
                 } else if let Some((display, context)) =
                     access.get::<GlesContext, Display<GlesScreen>>()

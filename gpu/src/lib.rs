@@ -31,6 +31,7 @@ pub use retroflux_graphics::{
 pub use texture::Texture;
 pub use vulkan::Screen as VkScreen;
 
+use retroflux_graphics::Acceleration;
 use retroflux_sdk::GraphicsError;
 use std::ops::Range;
 
@@ -40,12 +41,22 @@ type Result<T> = std::result::Result<T, GraphicsError>;
 /// to play on.
 const SOFTWARE_GPU: &str = "RETROFLUX_DC_SOFTWARE_GPU";
 
-/// What a Vulkan device was asked for beyond what every one has. A host does not
-/// say, so with its device this is empty.
+/// What a Vulkan device can be used for beyond what every one has.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Features {
     /// `samplerAnisotropy`.
     pub anisotropy: bool,
+}
+
+impl Features {
+    /// Those that the host enabled on its device. Drivers without a GPU take
+    /// far more than two samples, and blur what has its natural size.
+    pub fn of(context: &VkContext) -> Self {
+        Self {
+            anisotropy: context.sampler_anisotropy()
+                && context.acceleration() != Acceleration::Software,
+        }
+    }
 }
 
 /// Bytes of video memory.

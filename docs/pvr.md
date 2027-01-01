@@ -236,10 +236,9 @@ polygons, where Flycast leaves such volumes unclipped.
 
 The recordings set `reicast_anisotropic_filtering=4`, which is 2x: Flycast's
 libretro options hold the position in the list of choices, not the number. We
-ask for the same on a Vulkan device of our own. A device that belongs to the
-host has it off, because the SDK neither asks for `samplerAnisotropy` nor tells
-whether it is on, so slanted textures are blurrier there and differ from the
-reference.
+ask for the same on every Vulkan device. A host can decline, and a software
+driver goes without, so slanted textures are blurrier there and differ from
+the reference.
 
 `retroflux_dc_screen_copy` decides whether a rendered screen also goes to VRAM.
 It does by default, as on the console. Flycast only does that with framebuffer

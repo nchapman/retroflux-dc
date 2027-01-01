@@ -229,7 +229,7 @@ impl Machine for Session<'_> {
         let (ram, queues, code_map) = self.board.parts();
         Parts {
             registers: self.cpu.regs.words(),
-            regions: [ram, queues],
+            regions: [ram, queues, &mut []],
             code_map,
         }
     }

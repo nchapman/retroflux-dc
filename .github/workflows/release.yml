@@ -20,8 +20,8 @@ permissions:
 jobs:
   release:
     if: ${{ !github.event.deleted }}
-    uses: nchapman/retroflux-sdk/.github/workflows/package-release.yml@89f5a67b81629aa1133f30fd260a24df1c7f2566
+    uses: nchapman/retroflux-sdk/.github/workflows/package-release.yml@98eee69f27833200c69f220af166a36c08170bc6
     with:
       tag: ${{ inputs.tag || github.ref_name }}
       publish: ${{ github.event_name == 'push' || inputs.publish }}
-      recipe: '89f5a67b81629aa1133f30fd260a24df1c7f2566'
+      recipe: '98eee69f27833200c69f220af166a36c08170bc6'

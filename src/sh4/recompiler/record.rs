@@ -400,7 +400,7 @@ impl<'b> Instruction<'_, 'b> {
             width,
             region,
             // One program copies to RAM and to the queues with the same loop.
-            extra: (write && !refused).then_some([0; 2]),
+            extra: (write && !refused).then_some([0; 3]),
             clock: self.here.clock,
             note: 0,
             retry: Some(self.here.retry(false)),
