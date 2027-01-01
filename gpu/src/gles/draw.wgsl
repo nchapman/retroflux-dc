@@ -52,7 +52,11 @@ fn filtered(palette: u32, numbers: vec4f, part: vec2f) -> vec4f {
     return mix(above, below, part.y);
 }
 
-fn bias(tsp: u32) -> f32 {
+// Like Flycast, only for what has smaller levels. Else a bias would still spread
+// the samples of an anisotropic filter.
+fn bias(tsp: u32, tcw: u32) -> f32 {
+    let planar = (tcw >> 26u & 1u) != 0u && (tcw >> 30u) != 3u;
+    if (tcw >> 31u) == 0u || planar { return 0.0; }
     switch tsp >> 8u & 15u {
         case 1u: { return -4.0; }
         case 2u: { return -2.0; }
@@ -78,7 +82,7 @@ fn fragment(in: Varying) -> @location(0) vec4f {
         } else if NUMBERS0 == 1u {
             t = color(here.palette0, textureSampleLevel(texture0, sampler0, uv.xy, 0.0).r);
         } else {
-            t = textureSampleBias(texture0, sampler0, uv.xy, bias(TSP0));
+            t = textureSampleBias(texture0, sampler0, uv.xy, bias(TSP0, TCW0));
         }
         if TWO_VOLUME {
             if NUMBERS1 == 2u {
@@ -88,7 +92,7 @@ fn fragment(in: Varying) -> @location(0) vec4f {
             } else if NUMBERS1 == 1u {
                 t1 = color(here.palette1, textureSampleLevel(texture1, sampler1, uv.zw, 0.0).r);
             } else {
-                t1 = textureSampleBias(texture1, sampler1, uv.zw, bias(TSP1));
+                t1 = textureSampleBias(texture1, sampler1, uv.zw, bias(TSP1, TCW1));
             }
         }
     }

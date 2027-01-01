@@ -76,7 +76,11 @@ fn looked_up(tsp: u32, tcw: u32, uv: vec2f) -> vec4f {
     return mix(above, below, part.y);
 }
 
-fn bias(tsp: u32) -> f32 {
+// Like Flycast, only for what has smaller levels. Else a bias would still spread
+// the samples of an anisotropic filter.
+fn bias(tsp: u32, tcw: u32) -> f32 {
+    let planar = (tcw >> 26u & 1u) != 0u && (tcw >> 30u) != 3u;
+    if (tcw >> 31u) == 0u || planar { return 0.0; }
     switch tsp >> 8u & 15u {
         case 1u: { return -4.0; }
         case 2u: { return -2.0; }
@@ -147,9 +151,9 @@ fn pixel(in: Varying) -> vec4f {
         if numbered(m.tsp0, m.tcw0) {
             t = looked_up(m.tsp0, m.tcw0, uv.xy);
         } else {
-            t = textureSampleBias(texture0, sampler0, uv.xy, bias(m.tsp0));
+            t = textureSampleBias(texture0, sampler0, uv.xy, bias(m.tsp0, m.tcw0));
         }
-        if TWO_VOLUME { t1 = textureSampleBias(texture1, sampler1, uv.zw, bias(m.tsp1)); }
+        if TWO_VOLUME { t1 = textureSampleBias(texture1, sampler1, uv.zw, bias(m.tsp1, m.tcw1)); }
     }
 
     if REJECTS {

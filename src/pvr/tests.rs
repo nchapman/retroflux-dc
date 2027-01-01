@@ -1271,6 +1271,54 @@ fn linear_minification_follows_the_diagonal_of_a_slanted_footprint() {
 }
 
 #[test]
+fn a_texture_without_smaller_levels_is_sampled_without_bias() {
+    // GL 4.1, 2x anisotropy: red columns on both sides of a black one, which has
+    // 0.8907 of the weight when a step right is 2.13 texels, and one down 1.6.
+    // Flycast sets a bias only for textures that have smaller levels.
+    for bias in 0..4 {
+        let (mut p, mut v) = setup();
+        init(&mut p, &mut v);
+        regs(&mut p, &mut v, &[(0xec, 0xa4), (0xf0, 0x11)]);
+        for row in 0..8 {
+            for column in [0, 2] {
+                let at = 0x40000 + 2 * (row * 128 + column);
+                v[at..at + 2].copy_from_slice(&0xf800u16.to_le_bytes());
+            }
+        }
+        let header = [
+            0x80000008,
+            7 << 29,
+            REPLACE | 0x2020 | bias << 8,
+            0x0c008000,
+            0,
+            0,
+            0,
+            0,
+        ];
+        send(&mut p, &mut v, header);
+        for (x, y) in [(0f32, 0f32), (64., 0.), (0., 32.)] {
+            let vertex = [
+                if y == 0. { 0xe0000000 } else { 0xf0000000 },
+                x.to_bits(),
+                y.to_bits(),
+                1f32.to_bits(),
+                ((1.5 + (x - 0.5) * 2.13) / 128.).to_bits(),
+                ((4. + (y - 0.5) * 1.6) / 8.).to_bits(),
+                0xffffffff,
+                0,
+            ];
+            send(&mut p, &mut v, vertex);
+        }
+        send(&mut p, &mut v, [0; 8]);
+        render(&mut p, &mut v);
+        let red = p.image().unwrap().pixels[0] >> 16 & 255;
+        if samples_like_apple(&mut p) {
+            assert!(red.abs_diff(28) <= 1, "{red}: bias={bias}");
+        }
+    }
+}
+
+#[test]
 fn linear_filter_weighs_unquantized_channels() {
     let (mut p, mut v) = setup();
     let tolerance = u8::from(!samples_like_apple(&mut p));
