@@ -5,7 +5,9 @@ A Sega Dreamcast emulator core in Rust, ported from
 It recompiles SH-4 code, or interprets it where that is not possible, interprets
 the ARM7, draws on the GPU with Vulkan or OpenGL ES 3.1 and starts discs without BIOS files.
 
-[Download the v0.1.0 technical preview](https://github.com/nchapman/retroflux-dc/releases/tag/v0.1.0).
+[Download the v0.2.0 technical preview](https://github.com/nchapman/retroflux-dc/releases/tag/v0.2.0).
+Linux ARM64 requires glibc 2.28 or newer. There is no 32-bit ARM package.
+Back up your VMU saves before upgrading; v0.1.0 snapshots are incompatible.
 Verify the ZIP against `SHA256SUMS`. Extract the library and its `.info` file
 for your libretro frontend, then open your own Dreamcast CHD. The Android
 library is not an APK. For complete source and offline build instructions,
