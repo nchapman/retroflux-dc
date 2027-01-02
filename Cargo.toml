@@ -17,7 +17,7 @@ retroflux-dc-gpu = { path = "gpu" }
 retroflux-test-host = { git = "https://github.com/nchapman/retroflux-sdk.git", rev = "d8d51d9d1b6ef8e4c197e51a0093dd13b701de80" }
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-2.0-only"
 publish = false

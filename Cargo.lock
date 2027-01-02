@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-dc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-dc-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "khronos-egl",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-dc-libretro"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "retroflux-dc",
  "retroflux-libretro-export",
